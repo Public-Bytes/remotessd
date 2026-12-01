@@ -63,6 +63,6 @@ Each prints `PASS ...` or `FAIL ...` on its last line and exits non-zero on fail
 | `bigfile.sh` | A 1 GiB file edited in place and with 1 MiB inserted: each change uploads at most `UPLOAD_MAX` (10 MB), and the other mount reads the exact new sha256. |
 | `workloads.sh` | npm install with install scripts and a native binary, `npm test`, `cargo build`/`test`, `pytest`. |
 | `pjdfstest.sh` | POSIX conformance (pjdfstest, as root), compared with a local disk. Only ownership, hard-link and xattr failures are expected. |
-| `bench.sh mount\|local` | git clone, npm install (empty and again), git status and grep (cold after a remount with an empty cache, then warm); prints when each step finished and, on the mount, when its writes were all uploaded, with requests and load average. |
+| `bench.sh mount\|local` | git clone, npm install (empty and again), git status and grep (cold after a remount with an empty cache, then warm); prints when each step finished and, on the mount, when its writes were all uploaded, with requests and load average; keeps the mount's counters for each step, with the time spent per FUSE request, in `$WORK/bench-<tag>-<step>-stats.json`. |
 
 `crash-writer.py`, `crash-verify.py` and `pjd-compare.py` are helpers of the scripts above.
