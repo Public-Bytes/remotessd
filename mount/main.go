@@ -2381,7 +2381,8 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		// A lock file renamed into place (git's refs and index) also waits there for everything
 		// journaled before it, so another computer never sees a ref or index ahead of the files it
 		// names; until then the lock stays held on the drive.
-		nm, err := n.f.j.rename(from, to, src, isLock(from) && n.f.lockBarrier, callerPid(ctx))
+		bar := isLock(from) && n.f.lockBarrier && !n.f.symref(from, to, src)
+		nm, err := n.f.j.rename(from, to, src, bar, callerPid(ctx))
 		if err != nil {
 			return syscall.EIO
 		}
@@ -2450,6 +2451,19 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		n.f.mu.Unlock()
 	}
 	return 0
+}
+
+// symref reports a git HEAD-like file being renamed into place as a symbolic ref ("ref: refs/...").
+// It names a ref, not objects, so like config it needs no barrier: git clone rewrites HEAD between
+// fetching the pack and checking out, and the next HEAD.lock would otherwise wait for the whole pack
+// to upload before the checkout could start.
+func (f *FS) symref(from, to string, src *Meta) bool {
+	if !strings.HasSuffix(baseOf(to), "HEAD") || gitRepo(from) == "" || src.Size < 5 || src.Size > 4096 {
+		return false
+	}
+	b := make([]byte, 5)
+	k, err := f.readContent(from, src, b, 0, false)
+	return err == nil && k == 5 && string(b) == "ref: "
 }
 
 func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
