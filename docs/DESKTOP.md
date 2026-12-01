@@ -32,7 +32,9 @@ Any static file host works. The drive Worker can serve it from R2: requests to `
 `RELEASES` (`do-proto/src/releases.js`). `RELEASES_PREFIX` defaults to `releases/`; the bundled
 wrangler configs bind `RELEASES` to the chunk bucket, so the files sit under `releases/` next to the
 chunks. Versioned files are served with a one-year immutable cache, `latest` pointers, `install.sh`
-and the update feed with a one-minute cache. Range requests are supported.
+and the update feed with a one-minute cache. Range requests are supported, including several ranges in
+one request (`multipart/byteranges`), which the AppImage updater uses to download only the blocks that
+changed between versions.
 
 To serve `install.sh` at `https://remotessd.com/install.sh`, have the website return the same file as
 `<release base>/install.sh` (copy it at deploy time or proxy that one path).
