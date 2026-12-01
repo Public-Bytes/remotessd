@@ -12,6 +12,7 @@ import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
 import { signIn, hintFor } from "./signin.js";
 import { joinApi, joinTxt } from "./join.js";
+import { releases } from "./releases.js";
 
 export { hintFor };
 
@@ -185,6 +186,7 @@ export default {
     try {
       if (u.pathname.startsWith("/api/")) return await api(req, env, u);
       if (u.pathname === "/join.txt") return joinTxt(env, u);
+      if (u.pathname.startsWith("/releases/") || u.pathname === "/install.sh") return await releases(req, env, u);
     } catch (e) {
       console.log(JSON.stringify({ apiError: String(e && e.stack || e).slice(0, 500) }));
       return J({ errno: "EIO", error: "internal error" }, 500);

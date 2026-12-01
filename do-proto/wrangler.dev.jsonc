@@ -27,7 +27,7 @@
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt"]
+    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh"]
   },
   "vars": {
     "DEV": "1",
@@ -41,6 +41,8 @@
   },
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],
-  "r2_buckets": [{ "binding": "CHUNKS", "bucket_name": "remotessd-test-chunks" }],
+  // RELEASES serves /releases/* and /install.sh from objects under RELEASES_PREFIX (default "releases/");
+  // it may be the chunk bucket or a bucket of its own.
+  "r2_buckets": [{ "binding": "CHUNKS", "bucket_name": "remotessd-test-chunks" }, { "binding": "RELEASES", "bucket_name": "remotessd-test-chunks" }],
   "d1_databases": [{ "binding": "DB", "database_name": "remotessd-test-db", "database_id": "<your D1 database id>", "migrations_dir": "migrations-accounts" }]
 }

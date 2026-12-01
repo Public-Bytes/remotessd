@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 // remotessd: command-line client for a remoteSSD drive. Node 20+ (watch needs 22+), no dependencies.
 // Run `remotessd help` for usage. Exit codes are listed in HELP below.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, createReadStream, statSync, renameSync, unlinkSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, createReadStream, statSync, renameSync, unlinkSync, chmodSync, openSync, closeSync, accessSync, constants as FS } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, resolve, delimiter } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const VERSION = "0.1.0";
 const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
+const DEFAULT_RELEASES = "https://app.remotessd.com/releases";
 
 const EXIT = { OK: 0, ERROR: 1, USAGE: 2, NOTFOUND: 3, CONFLICT: 4, AUTH: 5, NETWORK: 6, QUOTA: 7 };
 const HELP = `remotessd ${VERSION}: use a remoteSSD drive from scripts.
@@ -33,10 +37,18 @@ Usage: remotessd <command> [options]
   mkdir [-p] PATH                               create a folder; -p creates parents and accepts an existing folder
   search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
   watch [--json]                                print changes made to the drive as they happen
+  mount [DIR] [--foreground]                    show the drive as a folder (Linux; default ~/remoteSSD). Installs
+                                                remotessd-mount if needed and runs it in the background
+  mount --enable [DIR] | --disable              mount now and at every login (systemd user service), or stop that
+  mount --status                                show the mount's pending uploads, conflicts and last error
+  unmount [DIR]                                 unmount; waits until pending uploads reach the drive
 
 Settings come from ~/.config/remotessd/config.json (written by login), overridden by
 REMOTESSD_URL, REMOTESSD_DRIVE and REMOTESSD_KEY. The URL defaults to ${DEFAULT_URL} and the
 drive to "-" (the drive the key belongs to). Agents: see https://remotessd.com/join.txt
+mount downloads remotessd-mount from REMOTESSD_RELEASES (default ${DEFAULT_RELEASES}) unless it
+is on PATH or REMOTESSD_MOUNT_BIN names it, into REMOTESSD_INSTALL_DIR (default ~/.local/bin,
+or /usr/local/bin as root).
 
 Exit codes: 0 ok, 1 other error, 2 bad usage, 3 not found, 4 conflict (safe write refused,
 already exists, folder not empty), 5 key refused, 6 network or server error, 7 request limit reached.`;
@@ -345,14 +357,206 @@ async function rmTree(c, dir) {
   await c.json("rmdir", { path: dir });
 }
 
+// ---------- mount (Linux, through the native remotessd-mount client) ----------
+const UNIT = "remotessd-mount.service";
+const cacheBase = () => join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "remotessd");
+// The desktop app uses the same cache folder per drive, so either one sees the other's mount and status.
+function mountPaths(cfg, dir) {
+  const drive = driveOf(cfg);
+  return { drive, dir: resolve(dir || join(homedir(), "remoteSSD")), cache: join(cacheBase(), `mount-${drive}`), log: join(cacheBase(), `mount-${drive}.log`) };
+}
+const unescapeMnt = (s) => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+function isMounted(dir) {
+  try { return readFileSync("/proc/self/mountinfo", "utf8").split("\n").some((l) => unescapeMnt(l.split(" ")[4] || "") === dir); } catch { return false; }
+}
+function which(name) {
+  for (const d of (process.env.PATH || "").split(delimiter).concat(process.env.REMOTESSD_INSTALL_DIR || [], join(homedir(), ".local/bin"), "/usr/local/bin")) {
+    if (!d) continue;
+    try { accessSync(join(d, name), FS.X_OK); return join(d, name); } catch {}
+  }
+  return null;
+}
+const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", ...opts });
+const systemctl = (...a) => run("systemctl", ["--user", ...a]);
+
+// A mount whose program died leaves the folder answering "Transport endpoint is not connected".
+function clearStale(dir) {
+  if (!isMounted(dir)) return;
+  try { statSync(dir); } catch (e) { if (e.code === "ENOTCONN" || e.code === "EIO") run(which("fusermount3") || "fusermount3", ["-uz", dir]); }
+}
+
+// Finds remotessd-mount, or downloads it from the release host and checks it against SHA256SUMS
+// (the same steps as install.sh).
+async function mountBin() {
+  const env = process.env.REMOTESSD_MOUNT_BIN;
+  if (env) { if (!existsSync(env)) throw new Fail(EXIT.USAGE, `REMOTESSD_MOUNT_BIN: ${env} not found`); return env; }
+  const found = which("remotessd-mount");
+  if (found) return found;
+  const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+  if (!arch) throw new Fail(EXIT.ERROR, `no remotessd-mount build for ${process.arch}`);
+  const base = (process.env.REMOTESSD_RELEASES || DEFAULT_RELEASES).replace(/\/+$/, "");
+  const get = async (u) => {
+    let r;
+    try { r = await fetch(u); } catch (e) { throw new Fail(EXIT.NETWORK, `${u}: ${e.cause?.code || e.message}`); }
+    if (!r.ok) throw new Fail(EXIT.NETWORK, `${u}: HTTP ${r.status}`);
+    return Buffer.from(await r.arrayBuffer());
+  };
+  const version = process.env.REMOTESSD_VERSION || (await get(`${base}/mount/latest`)).toString().trim();
+  if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Fail(EXIT.ERROR, `bad version "${version}" from ${base}`);
+  const file = `remotessd-mount-linux-${arch}`;
+  process.stderr.write(`installing remotessd-mount ${version} from ${base}\n`);
+  const [bin, sums] = await Promise.all([get(`${base}/mount/${version}/${file}`), get(`${base}/mount/${version}/SHA256SUMS`)]);
+  const want = sums.toString().split("\n").map((l) => l.trim().split(/\s+\*?/)).find((x) => x[1] === file)?.[0];
+  const got = createHash("sha256").update(bin).digest("hex");
+  if (!want || want !== got) throw new Fail(EXIT.ERROR, `checksum mismatch for ${file}; not installed`);
+  const dir = process.env.REMOTESSD_INSTALL_DIR || (process.getuid?.() === 0 ? "/usr/local/bin" : join(homedir(), ".local/bin"));
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, "remotessd-mount");
+  writeFileSync(dest + ".new", bin, { mode: 0o755 });
+  renameSync(dest + ".new", dest);
+  process.stderr.write(`installed ${dest}\n`);
+  return dest;
+}
+
+function fuseCheck() {
+  if (process.platform !== "linux") throw new Fail(EXIT.USAGE, "mount runs on Linux; on a Mac, use the remoteSSD desktop app");
+  if (!which("fusermount3") || !existsSync("/dev/fuse"))
+    throw new Fail(EXIT.ERROR, "FUSE 3 is missing: install the fuse3 package (e.g. sudo apt-get install fuse3) and make sure /dev/fuse exists");
+}
+
+const unitActive = () => systemctl("is-active", "--quiet", UNIT).status === 0;
+function unitFile(cfg, p) {
+  const q = (s) => `"${String(s).replace(/(["\\])/g, "\\$1")}"`;
+  const env = ["REMOTESSD_CONFIG_DIR", "REMOTESSD_URL", "REMOTESSD_DRIVE", "REMOTESSD_MOUNT_BIN", "REMOTESSD_RELEASES", "XDG_CACHE_HOME"]
+    .filter((k) => process.env[k]).map((k) => `Environment=${q(`${k}=${process.env[k]}`)}\n`).join("");
+  return `[Unit]
+Description=remoteSSD drive at ${p.dir}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+${env}ExecStart=${q(process.execPath)} ${q(fileURLToPath(import.meta.url))} mount --foreground ${q(p.dir)}
+ExecStopPost=-${q(which("fusermount3") || "/usr/bin/fusermount3")} -uz ${q(p.dir)}
+# Stopping signals only the CLI, which passes it on; the mount then uploads what is pending (up to its
+# -drain-timeout of 2 minutes) before it exits.
+KillMode=mixed
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+// Waits for a mount process to exit after its folder was unmounted; it uploads pending changes first.
+async function waitExit(pid, cache) {
+  const t0 = Date.now();
+  let said = false;
+  while (pid && Date.now() - t0 < 150_000) {
+    try { process.kill(pid, 0); } catch { return true; }
+    if (!said && Date.now() - t0 > 1000) {
+      let st = {};
+      try { st = JSON.parse(readFileSync(join(cache, "status.json"), "utf8")); } catch {}
+      process.stderr.write(`uploading ${st.pending ?? "pending"} changes before stopping...\n`);
+      said = true;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return !pid;
+}
+const mountPid = (cache) => Number((() => { try { return readFileSync(join(cache, "lock"), "utf8").trim(); } catch { return ""; } })()) || 0;
+
+const mountCmds = {
+  async mount(argv, cfg) {
+    const { opts, pos } = parseArgs(argv, { foreground: "bool", enable: "bool", disable: "bool", status: "bool" });
+    if (opts.disable) {
+      systemctl("disable", "--now", UNIT);
+      const f = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd/user", UNIT);
+      try { unlinkSync(f); } catch {}
+      systemctl("daemon-reload");
+      return void process.stderr.write("the drive is no longer mounted at login\n");
+    }
+    fuseCheck();
+    if (!cfg.key) throw new Fail(EXIT.USAGE, "not logged in: run `remotessd login` first");
+    const p = mountPaths(cfg, pos[0]);
+    if (opts.status) {
+      const r = run(await mountBin(), ["-status", "-cache", p.cache], { stdio: "inherit" });
+      process.exitCode = r.status ?? EXIT.ERROR; return;
+    }
+    const bin = await mountBin();
+    if (opts.enable) {
+      if (isMounted(p.dir) && !unitActive()) await mountCmds.unmount([p.dir], cfg);
+      const dir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd/user");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, UNIT), unitFile(cfg, p));
+      for (const a of [["daemon-reload"], ["enable", UNIT], ["restart", UNIT]]) {
+        const r = systemctl(...a);
+        if (r.status !== 0) throw new Fail(EXIT.ERROR, `systemctl --user ${a.join(" ")}: ${(r.stderr || r.error?.message || "").trim()}`);
+      }
+      for (let i = 0; i < 60 && !isMounted(p.dir); i++) await new Promise((r) => setTimeout(r, 250));
+      if (!isMounted(p.dir)) throw new Fail(EXIT.ERROR, `the service started but ${p.dir} is not mounted; see: journalctl --user -u ${UNIT}`);
+      process.stderr.write(`mounted ${p.dir}; it will be mounted again at every login (systemd user service ${UNIT}).\n`);
+      if (!/Linger=yes/.test(run("loginctl", ["show-user", String(process.getuid?.() ?? ""), "-p", "Linger"]).stdout || ""))
+        process.stderr.write(`to mount it at boot, before you log in: loginctl enable-linger\n`);
+      return;
+    }
+    clearStale(p.dir);
+    if (isMounted(p.dir)) return void process.stderr.write(`${p.dir} is already mounted\n`);
+    mkdirSync(p.dir, { recursive: true });
+    mkdirSync(p.cache, { recursive: true, mode: 0o700 });
+    const args = ["-drive", driveOf(cfg), "-mount", p.dir, "-cache", p.cache, "-stats", "127.0.0.1:0"];
+    const env = { ...process.env, DRIVE_URL: cfg.url, DRIVE_KEY: cfg.key };
+    if (opts.foreground) {
+      const child = spawn(bin, args, { env, stdio: "inherit" });
+      for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => child.kill("SIGTERM"));
+      const code = await new Promise((r) => child.on("exit", (c, sig) => r(c ?? (sig ? 1 : 0))));
+      process.exitCode = code; return;
+    }
+    const log = openSync(p.log, "a", 0o600);
+    const child = spawn(bin, args, { env, stdio: ["ignore", log, log], detached: true });
+    closeSync(log);
+    let exited = null;
+    child.on("exit", (c) => { exited = c ?? 1; });
+    child.unref();
+    for (let i = 0; i < 80 && exited == null && !isMounted(p.dir); i++) await new Promise((r) => setTimeout(r, 250));
+    if (!isMounted(p.dir)) {
+      const tail = (() => { try { return readFileSync(p.log, "utf8").trim().split("\n").slice(-5).join("\n"); } catch { return ""; } })();
+      throw new Fail(EXIT.ERROR, `mount failed${tail ? ":\n" + tail : ""}\n(log: ${p.log})`);
+    }
+    process.stderr.write(`mounted ${p.dir} (log: ${p.log}). Unmount with: remotessd unmount\n`);
+  },
+  async unmount(argv, cfg) {
+    const { pos } = parseArgs(argv, {});
+    const p = mountPaths(cfg, pos[0]);
+    if (unitActive() && (systemctl("cat", UNIT).stdout || "").includes(p.dir)) {
+      process.stderr.write("stopping the systemd user service (pending uploads finish first)...\n");
+      const r = systemctl("stop", UNIT);
+      if (r.status !== 0) throw new Fail(EXIT.ERROR, `systemctl --user stop ${UNIT}: ${(r.stderr || "").trim()}`);
+      process.stderr.write(`unmounted ${p.dir}. It mounts again at next login; to stop that: remotessd mount --disable\n`);
+      return;
+    }
+    if (!isMounted(p.dir)) return void process.stderr.write(`${p.dir} is not mounted\n`);
+    const pid = mountPid(p.cache);
+    const r = run(which("fusermount3") || "fusermount3", ["-u", p.dir]);
+    if (r.status !== 0) throw new Fail(EXIT.ERROR, `unmount failed: ${(r.stderr || "").trim()} (close programs using ${p.dir} and try again)`);
+    await waitExit(pid, p.cache);
+    let st = {};
+    try { st = JSON.parse(readFileSync(join(p.cache, "status.json"), "utf8")); } catch {}
+    process.stderr.write(st.pending ? `unmounted ${p.dir}; ${st.pending} changes are still waiting and upload at the next mount\n` : `unmounted ${p.dir}; all changes are on the drive\n`);
+  },
+};
+mountCmds.umount = mountCmds.unmount;
+
 async function main() {
   const [cmd, ...argv] = process.argv.slice(2);
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { out(HELP + "\n"); return; }
   if (cmd === "--version" || cmd === "version") { out(VERSION + "\n"); return; }
   const fn = cmds[cmd];
-  if (cmd === "mount") throw new Fail(EXIT.USAGE, "this CLI does not mount; the mount needs the native client: curl -fsSL https://remotessd.com/install.sh | sh");
-  if (!fn) throw new Fail(EXIT.USAGE, `unknown command "${cmd}"; run remotessd help`);
+  if (!fn && !mountCmds[cmd]) throw new Fail(EXIT.USAGE, `unknown command "${cmd}"; run remotessd help`);
   if (cmd === "login") return fn(argv);
+  if (mountCmds[cmd]) return mountCmds[cmd](argv, loadCfg());
   const cfg = loadCfg();
   await fn(argv, client(cfg), cfg);
 }
