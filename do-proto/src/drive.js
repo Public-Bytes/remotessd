@@ -112,7 +112,6 @@ export class RemotessdDrive extends DurableObject {
         hash TEXT, inline INTEGER NOT NULL DEFAULT 0, data BLOB, mtime INTEGER NOT NULL, saved INTEGER NOT NULL, ended INTEGER NOT NULL,
         by TEXT, cid TEXT, how TEXT, bytes INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS versions_path ON versions(path, vid);
-      CREATE INDEX IF NOT EXISTS versions_packed ON versions(hash) WHERE inline=1 AND data IS NULL;
       CREATE TABLE IF NOT EXISTS conf(k TEXT PRIMARY KEY, v TEXT);`);
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
@@ -124,7 +123,7 @@ export class RemotessdDrive extends DurableObject {
     for (const c of ["by", "cid", "how"]) if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} TEXT`);
     // used: last write or (at most hourly) read, which orders the hot set.
     if (!cols.includes("used")) this.sql.exec("ALTER TABLE files ADD COLUMN used INTEGER NOT NULL DEFAULT 0");
-    if (!this.sql.exec("SELECT 1 FROM conf WHERE k='schema' AND v='2'").toArray().length) this.ctx.storage.transactionSync(() => this.migrate());
+    if (!this.sql.exec("SELECT 1 FROM conf WHERE k='schema' AND v='3'").toArray().length) this.ctx.storage.transactionSync(() => this.migrate());
     // at: when the chunk was last stored or asked for; dead: marked unused, to be deleted from R2.
     const ccols = this.sql.exec("PRAGMA table_info(chunks)").toArray().map((c) => c.name);
     if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
@@ -140,10 +139,11 @@ export class RemotessdDrive extends DurableObject {
     // Clients ping the change feed to detect a dead connection; answer without waking the object.
     try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
   }
-  // Schema 2 writes fewer SQLite rows per change (each row written is billed, and an index entry is a row):
+  // Schema 3 writes fewer SQLite rows per change (each row written is billed, and an index entry is a row):
   // - files_parent is gone (files_parent_path covers it), and so are versions_ended (cleanup walks versions
-  //   in vid order, which is the order they ended in) and versions_inline (offload starts after the last
-  //   version it moved, meter 'offvid').
+  //   in vid order, which is the order they ended in), versions_inline (offload starts after the last
+  //   version it moved, meter 'offvid') and versions_packed (a pack finds content packed recently in
+  //   memory instead, see writePack()).
   // - The bytes of the hot set (meter 'hot') are counted in memory and written with the usage, not by
   //   triggers on every change; 'hot' is -1 while a newer count is only in memory, and a drive that stopped
   //   in that state counts again when it starts (loadCounters()).
@@ -157,14 +157,17 @@ export class RemotessdDrive extends DurableObject {
     const pending = one("SELECT MIN(vid) AS m FROM versions WHERE inline=1 AND data IS NOT NULL").m;
     set("offvid", pending != null ? pending - 1 : one("SELECT MAX(vid) AS m FROM versions").m || 0);
     for (const t of ["files", "versions"]) {
-      const used = Math.max(one("SELECT seq FROM sqlite_sequence WHERE name=?", t).seq || 0, one(`SELECT MAX(${t === "files" ? "id" : "vid"}) AS m FROM ${t}`).m || 0);
-      set(t === "files" ? "idnext" : "vidnext", used + 1);
+      const k = t === "files" ? "idnext" : "vidnext", seq = one("SELECT seq FROM sqlite_sequence WHERE name=?", t).seq || 0;
+      // A drive migrated before already holds SEQ_MAX there and its own mark in meter.
+      const used = Math.max(seq < Number.MAX_SAFE_INTEGER ? seq : 0, (one("SELECT v FROM meter WHERE k=?", k).v || 1) - 1, one(`SELECT MAX(${t === "files" ? "id" : "vid"}) AS m FROM ${t}`).m || 0);
+      set(k, used + 1);
       this.sql.exec("DELETE FROM sqlite_sequence WHERE name=?", t);
       this.sql.exec(`INSERT INTO sqlite_sequence(name,seq) VALUES(?,${SEQ_MAX})`, t);
     }
     this.sql.exec(`DROP TRIGGER IF EXISTS files_hot_i; DROP TRIGGER IF EXISTS files_hot_d; DROP TRIGGER IF EXISTS files_hot_u;
-      DROP INDEX IF EXISTS files_cold; DROP INDEX IF EXISTS files_parent; DROP INDEX IF EXISTS versions_ended; DROP INDEX IF EXISTS versions_inline;`);
-    this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('schema','2')");
+      DROP INDEX IF EXISTS files_cold; DROP INDEX IF EXISTS files_parent; DROP INDEX IF EXISTS versions_ended; DROP INDEX IF EXISTS versions_inline;
+      DROP INDEX IF EXISTS versions_packed;`);
+    this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('schema','3')");
   }
   loadCounters() {
     const m = Object.fromEntries(this.sql.exec("SELECT k,v FROM meter WHERE k IN ('hot','idnext','vidnext','offvid')").toArray().map((r) => [r.k, r.v]));
@@ -173,7 +176,9 @@ export class RemotessdDrive extends DurableObject {
     this.countsDirty = this.countsLost; // written at the next flush
     this.offvid = m.offvid || 0;
     // Every id below the reserved mark may have been handed out before a restart.
-    this.ids = { idnext: { next: m.idnext || 1, top: m.idnext || 1 }, vidnext: { next: m.vidnext || 1, top: m.vidnext || 1 } };
+    const mark = (k, t, c) => Number.isSafeInteger(m[k]) && m[k] > 0 ? m[k] : (this.sql.exec(`SELECT MAX(${c}) AS m FROM ${t}`).toArray()[0].m || 0) + ID_BLOCK;
+    const id = mark("idnext", "files", "id"), vid = mark("vidnext", "versions", "vid");
+    this.ids = { idnext: { next: id, top: id }, vidnext: { next: vid, top: vid } };
   }
   newId(k) {
     const s = this.ids[k];
@@ -825,7 +830,8 @@ export class RemotessdDrive extends DurableObject {
   }
   // Writes one pack for rows ([{ data, chunks }]) and returns, per row, { h, chunks } (its new chunk list,
   // JSON) or null for a row left for the next pack. Not stored again: a row that already points into a pack
-  // with the same size (a file that came back into the hot set), content packed recently (PACK_DEDUP_AGE)
+  // with the same size (a file that came back into the hot set), content packed recently by this instance
+  // into a pack still younger than PACK_DEDUP_AGE (no index on content hashes: it would cost a row per save)
   // and content met earlier in this pack. The pack is recorded in the chunks table before it is written
   // (live and young), so cleanup can't mark it in between; the caller switches its rows after the write.
   // A row that changed meanwhile leaves the pack unreferenced, and the next chunk cleanup removes it.
@@ -838,11 +844,7 @@ export class RemotessdDrive extends DurableObject {
       if (!b.length) { refs.push({ h, chunks: "[]" }); continue; }
       const c = r.chunks && r.chunks !== "[]" ? JSON.parse(r.chunks) : [];
       let ref = c.length === 1 && c[0].length === 3 && c[0][1] === b.length ? r.chunks : byHash.get(h) || null;
-      if (!ref) {
-        const old = this.q("SELECT v.chunks FROM versions v JOIN chunks c ON c.key=json_extract(v.chunks,'$[0][0]') WHERE v.hash=? AND v.inline=1 AND v.data IS NULL AND v.chunks!='[]' AND c.dead=0 AND c.at>? LIMIT 1", h, Date.now() - PACK_DEDUP_AGE)[0];
-        if (old && JSON.parse(old.chunks)[0][1] === b.length) ref = old.chunks;
-      }
-      if (!ref && this.packed && this.packed.has(h)) { // packed recently as a current file
+      if (!ref && this.packed && this.packed.has(h)) { // packed recently (by this instance)
         const p = this.packed.get(h), k = JSON.parse(p)[0][0];
         if (this.q("SELECT 1 FROM chunks WHERE key=? AND dead=0 AND at>?", k, Date.now() - PACK_DEDUP_AGE).length) ref = p;
       }
