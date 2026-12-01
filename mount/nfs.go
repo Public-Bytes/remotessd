@@ -46,6 +46,7 @@ type nfsFS struct {
 	open map[string]*nfsOpen // files open for writing, by path
 	rd   map[string]*nfsOpen // files open for reading, by path: one handle across READ calls, so
 	// the node sees sequential reads as such
+	trace func(p string, off int64, n int) // with REMOTESSD_NFS_TRACE: what clients read, per file
 }
 
 type nfsOpen struct {
@@ -468,6 +469,9 @@ func (f *nfsFile) ReadAt(p []byte, off int64) (int, error) {
 	n := copy(p, b)
 	res.Done()
 	f.x.f.cnt.misc("nfsReadBytes", int64(n))
+	if f.x.trace != nil {
+		f.x.trace(f.name, off, n)
+	}
 	if !st.Ok() {
 		return n, errOf(st)
 	}
@@ -660,7 +664,11 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	port := ln.Addr().(*net.TCPAddr).Port
 	os.WriteFile(portFile, []byte(strconv.Itoa(port)+"\n"), 0o600)
 	x := newNFSFS(f, ttl)
-	if os.Getenv("REMOTESSD_NFS_TRACE") != "" {
+	switch os.Getenv("REMOTESSD_NFS_TRACE") {
+	case "":
+	case "reads":
+		x.traceReads()
+	default:
 		nfs.Log.SetLevel(nfs.TraceLevel)
 	}
 	srv := &nfs.Server{Handler: newNFSHandler(x, cacheDir)}
@@ -671,9 +679,11 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 		os.MkdirAll(mnt, 0o755)
 		ac := strconv.Itoa(max(1, int(ttl/time.Second)))
 		// locallocks: locks work between programs on this computer only, as on Linux. noresvport: a
-		// user can't bind the reserved ports the client would otherwise use.
+		// user can't bind the reserved ports the client would otherwise use. Small reads and little
+		// client read-ahead: Finder previews read the start of every file shown, and each byte the
+		// client reads ahead is downloaded; the server reads ahead itself once a read is sequential.
 		opts := "vers=3,tcp,port=" + strconv.Itoa(port) + ",mountport=" + strconv.Itoa(port) +
-			",noresvport,locallocks,hard,intr,rsize=1048576,wsize=1048576,readahead=4,dsize=65536" +
+			",noresvport,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
 			",acregmin=" + ac + ",acregmax=" + ac + ",acdirmin=" + ac + ",acdirmax=" + ac
 		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", mnt).CombinedOutput()
 		if e != nil {
@@ -691,6 +701,35 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 		return nil
 	}
 	return unmount, func() { <-done; x.release("/") }, nil
+}
+
+// traceReads logs, every 10 seconds, how many bytes clients read from each file and the furthest
+// offset read, to see what Finder, Quick Look and other programs read.
+func (x *nfsFS) traceReads() {
+	type rs struct{ bytes, end int64 }
+	var mu sync.Mutex
+	m := map[string]*rs{}
+	x.trace = func(p string, off int64, n int) {
+		mu.Lock()
+		r := m[p]
+		if r == nil {
+			r = &rs{}
+			m[p] = r
+		}
+		r.bytes += int64(n)
+		r.end = max(r.end, off+int64(n))
+		mu.Unlock()
+	}
+	go func() {
+		for range time.Tick(10 * time.Second) {
+			mu.Lock()
+			for p, r := range m {
+				log.Printf("read %s: %d bytes, up to offset %d", p, r.bytes, r.end)
+			}
+			m = map[string]*rs{}
+			mu.Unlock()
+		}
+	}()
 }
 
 // nfsMounted reports whether mnt is already an NFS mount (left by a server that crashed).

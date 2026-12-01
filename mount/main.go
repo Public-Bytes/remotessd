@@ -2638,13 +2638,10 @@ func (n *node) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int6
 	seq := off == 0 || off == h.lastEnd
 	p := n.path()
 	if n.f.nfs {
-		// Over NFS, Finder's previews and Quick Look read the start (or end) of every file shown, and
-		// the server can't tell them from a program reading whole files. So read-ahead, in the file
-		// and in its folder, starts only once a file is read sequentially past its first chunks.
+		// Over NFS, Finder's previews and Quick Look read parts of every file shown (some read whole
+		// files), and the server can't tell which program reads. So there is no folder read-ahead,
+		// and read-ahead in a file starts only with its second sequential read.
 		seq = off > 0 && off == h.lastEnd
-		if seq && off >= 2*cdcMax {
-			n.f.noteRead(p)
-		}
 	} else if off == 0 {
 		n.f.noteRead(p)
 	}
