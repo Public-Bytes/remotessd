@@ -324,8 +324,7 @@ func (a *API) meta(method, op string, q url.Values, body []byte) (*Meta, error) 
 // own item's answer, so nothing is acknowledged before the drive has it.
 // At most max batch requests are in flight; while they are, new items queue up and form the next
 // batch. Priority items (someone waits for them, or hot journal records) go in batches of their own
-// ahead of the queue, with 2 more requests in flight, so a backlog never delays them by more than
-// one request.
+// ahead of the queue, with 2 more requests in flight, so they don't wait behind a backlog.
 type bItem struct {
 	hdr   map[string]any
 	data  []byte // bytes of an inline file
