@@ -155,20 +155,74 @@ The Mac app is one universal (Apple silicon and Intel) `remoteSSD.app` with `rem
 - The cache folder is `~/Library/Caches/remotessd/mount-<drive>`, the mount folder `~/remoteSSD`.
 - Updates: electron-updater reads `<release base>/desktop/mac/latest-mac.yml` and installs the zip.
 
-Build on a Mac with Go and Node:
+Build on a Mac with Go, Node and Xcode's command line tools:
 
 ```sh
 cd desktop && npm ci
 sh scripts/prepare-mount-mac.sh            # universal remotessd-mount into bin/darwin-universal
-npm run dist:mac                           # dist/remoteSSD-<version>-universal.dmg and .zip
+npm run dist:mac                           # dist/remoteSSD-<version>-universal.dmg and .zip, latest-mac.yml
 mkdir -p ../dist/releases/desktop/mac && cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
 ```
 
-`dist:mac` signs with the Developer ID Application identity in the keychain, with the hardened runtime
-and `resources/mac/entitlements.plist` (JIT for V8), and notarizes when `APPLE_API_KEY`,
-`APPLE_API_KEY_ID` and `APPLE_API_ISSUER` (or `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and
-`APPLE_TEAM_ID`) are set; electron-builder staples the ticket. Updates on macOS only install over a
-signed app.
+#### Signing
+
+`dist:mac` signs the app, every binary inside it (Electron's frameworks and helper apps, and
+`Contents/Resources/bin/remotessd-mount`) and the DMG with a Developer ID Application certificate,
+with the hardened runtime, a secure timestamp and `resources/mac/entitlements.plist` (JIT for V8; the
+helper inherits the same entitlements). Nothing about the identity is in `package.json`; it comes
+from the environment:
+
+| Variable | Meaning |
+| --- | --- |
+| `CSC_NAME` | The certificate's name without the `Developer ID Application:` prefix, e.g. `Example Inc (ABCDE12345)` |
+| `CSC_KEYCHAIN` | Keychain that holds it, if not the login keychain, e.g. `~/Library/Keychains/build.keychain-db` |
+| `CSC_LINK`, `CSC_KEY_PASSWORD` | Alternatively, a `.p12` file (path or base64) and its password, for CI |
+
+A separate build keychain has to be unlocked for the build, and its key needs a partition list that
+lets `codesign` use it without a prompt (needed once after a key is imported):
+
+```sh
+security unlock-keychain "$CSC_KEYCHAIN"
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$CSC_KEYCHAIN"
+CSC_KEYCHAIN="$CSC_KEYCHAIN" CSC_NAME="Example Inc (ABCDE12345)" npm run dist:mac
+security lock-keychain "$CSC_KEYCHAIN"
+```
+
+#### Notarization
+
+With an App Store Connect API key in the environment, electron-builder submits the app to Apple's
+notary service, waits for the result and staples the ticket to the app before it builds the zip and
+the DMG:
+
+| Variable | Meaning |
+| --- | --- |
+| `APPLE_API_KEY` | Path of the `AuthKey_<key id>.p8` file |
+| `APPLE_API_KEY_ID` | The key's ID |
+| `APPLE_API_ISSUER` | The issuer ID shown above the key list in App Store Connect (Users and Access, Integrations) |
+
+(`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` work instead of the API key.) Without
+them the build is signed but not notarized, and Gatekeeper refuses it on other Macs.
+
+The DMG is notarized and stapled on its own afterwards. Stapling changes the file, so update the
+DMG's entry in `latest-mac.yml` (the updater itself only downloads the zip):
+
+```sh
+xcrun notarytool submit dist/remoteSSD-<version>-universal.dmg \
+  --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+xcrun stapler staple dist/remoteSSD-<version>-universal.dmg
+```
+
+Check a release before publishing it:
+
+```sh
+codesign --verify --deep --strict --verbose=2 dist/mac-universal/remoteSSD.app
+spctl -a -vvv -t execute dist/mac-universal/remoteSSD.app       # accepted, source=Notarized Developer ID
+spctl -a -t open --context context:primary-signature -v dist/remoteSSD-<version>-universal.dmg
+xcrun stapler validate dist/mac-universal/remoteSSD.app
+xcrun stapler validate dist/remoteSSD-<version>-universal.dmg
+```
+
+Updates on macOS only install over an app signed by the same team.
 
 ### Tests
 
