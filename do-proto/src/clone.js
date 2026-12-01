@@ -107,6 +107,8 @@ export class GitRemote {
     let r = await this.get(this.url + "/info/refs?service=git-upload-pack");
     if (r.status === 404 && !this.url.endsWith(".git")) { const u2 = this.url + ".git"; const r2 = await this.get(u2 + "/info/refs?service=git-upload-pack"); if (r2.ok) { this.url = u2; r = r2; } }
     if (r.status === 404) throw new GitError("repository not found (or private: pass a token)");
+    // Hosts that redirect to the canonical address (GitLab adds .git) expect the POST there too.
+    if (r.ok && r.url && r.url.startsWith("https://")) this.url = r.url.replace(/\/info\/refs\?.*$/, "");
     if (!r.ok) throw new GitError(`git server answered HTTP ${r.status}`);
     if (!/x-git-upload-pack-advertisement/.test(r.headers.get("content-type") || "")) throw new GitError("not a Git smart-HTTP server");
     const p = new PktReader(r.body);
@@ -621,7 +623,7 @@ export class CloneJob extends DurableObject {
       if (Date.now() > this.deadline) return "more";
       const part = rows.slice(i, i + BATCH);
       const r = await drive.op("clone_apply", { job: c.job, path: c.path, mtime: T0, rows: part, chunks: i === done ? chunks : [],
-        bytes: part.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), estimate: i === done ? estimate : 0, usd: this.spent() }, { internal: true });
+        bytes: part.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), estimate: i === 0 ? estimate : 0, usd: this.spent() }, { internal: true });
       if (r.status !== 200) throw new GitError(r.error || r.errno || "the drive refused the files");
       this.st.ops = (this.st.ops || 0) + r.ops;
       done = i + part.length; this.set("applied", done);
