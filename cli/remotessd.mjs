@@ -43,6 +43,12 @@ Usage: remotessd <command> [options]
   undelete PATH                                 bring back a deleted file with its last content
   deleted [--json] [--limit N] [DIR]            list files deleted in the last 30 days under DIR (default /)
   search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
+  clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]
+                                                clone a Git repository into the drive on the server side;
+                                                PATH defaults to /<repo name>. Waits and shows progress
+                                                unless --no-wait. --depth 0 = full history (default 1).
+                                                --token-stdin reads a token for a private repository
+  clone-status [JOB] [--json]                   show a clone job, or the recent ones
   watch [--json]                                print changes made to the drive as they happen
   mount [DIR] [--foreground]                    show the drive as a folder (Linux; default ~/remoteSSD). Installs
                                                 remotessd-mount if needed and runs it in the background
@@ -199,6 +205,38 @@ async function download(c, path, dest, sel = {}, st = null) {
 
 // ---------- commands ----------
 const cmds = {
+  async clone(argv, c) {
+    const { opts, pos } = parseArgs(argv, { ref: "value", depth: "value", "token-stdin": "bool", "no-wait": "bool", json: "bool" });
+    need(pos, 1, "clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]");
+    const url = pos[0];
+    const name = (url.replace(/\/+$/, "").split("/").pop() || "repo").replace(/\.git$/, "");
+    const body = { url, path: rpath(pos[1] || "/" + name), ref: opts.ref, depth: opts.depth != null ? Number(opts.depth) : undefined };
+    if (opts["token-stdin"]) body.token = (await readStdin()).toString().trim();
+    let j = await c.json("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, body.path);
+    const t0 = Date.now();
+    if (!opts["no-wait"]) {
+      const tty = process.stderr.isTTY;
+      while (j.state !== "done" && j.state !== "failed") {
+        await new Promise((r) => setTimeout(r, 1500));
+        j = await c.json("clone", { job: j.job }, {}, body.path);
+        const what = j.phase === "downloading" ? `${((j.received || 0) / 1e6).toFixed(1)} MB`
+          : j.phase === "indexing" ? `${j.objectsDone || 0}/${j.objects || "?"} objects` : j.files ? `${j.filesDone || 0}/${j.files} files` : "";
+        const msg = `${j.state} ${j.phase || ""} ${what} ${((Date.now() - t0) / 1000).toFixed(0)}s`;
+        if (tty) process.stderr.write(`\r\x1b[K${msg}`); else if (!opts.json) process.stderr.write(msg + "\n");
+      }
+      if (tty) process.stderr.write("\r\x1b[K");
+    }
+    if (opts.json) out(JSON.stringify(j, null, 2) + "\n");
+    else if (j.state === "done") out(`cloned ${url} into ${j.path}: ${j.files} files in ${(j.ms / 1000).toFixed(1)}s (${j.ops} operations)\n`);
+    else if (j.state !== "failed") out(`clone job ${j.job} started: remotessd clone-status ${j.job}\n`);
+    if (j.state === "failed") throw new Fail(EXIT.ERROR, `clone failed: ${j.error}`);
+  },
+  async "clone-status"(argv, c) {
+    const { opts, pos } = parseArgs(argv, { json: "bool" });
+    const j = await c.json("clone", pos[0] ? { job: pos[0] } : {}, {}, pos[0] || "clone jobs");
+    if (opts.json || !pos[0]) return out(JSON.stringify(j, null, 2) + "\n");
+    out(`${j.state} ${j.phase || ""} ${j.filesDone || 0}/${j.files || "?"} files ${j.error ? "error: " + j.error : ""}\n`);
+  },
   async login(argv) {
     const { opts } = parseArgs(argv, { url: "value", drive: "value", key: "value" });
     const cur = loadCfg();

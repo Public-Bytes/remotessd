@@ -34,9 +34,12 @@ const MAX_PACK = 2e9; // .idx v2 without the large-offset table; also bounds a j
 const MAX_OBJECT = 64e6; // one object is held in memory whole
 const MAX_FILES = 500_000;
 const MAX_KEEP = 48e6; // bytes of commits and trees kept in memory during a job
-const CACHE_BYTES = 24e6; // recently resolved objects kept as delta bases
-const PUTS = 6; // R2 writes in flight
+const CACHE_BYTES = 16e6; // recently resolved objects kept as delta bases
+const PUTS = 4; // R2 writes in flight
 const ATTEMPTS = 3;
+// One alarm run works this long, saves its place and continues in the next run, so no run nears the
+// Durable Object CPU limit and a restart repeats at most one slice.
+const SLICE_MS = 20_000;
 const STALE = 3600_000; // a job not finished after this long no longer counts as running
 // Measured cost model (Cloudflare list prices): SQLite rows written $1.00/M, R2 writes $4.50/M,
 // Durable Object duration $12.50 per M GB-s at 128 MB. One operation is valued at OP_USD; it is below
@@ -227,7 +230,7 @@ class PackStore {
     if (!o) throw new Error("pack piece missing");
     b = Buffer.from(await o.arrayBuffer()); this.gets++;
     this.cache.set(i, b);
-    if (this.cache.size > 4) this.cache.delete(this.cache.keys().next().value);
+    if (this.cache.size > 3) this.cache.delete(this.cache.keys().next().value);
     return b;
   }
   async slice(off, len) {
@@ -277,11 +280,15 @@ export class CloneJob extends DurableObject {
   async alarm() {
     if (!this.cfg || ["done", "failed"].includes(this.st.state)) return;
     this.st.attempts = (this.st.attempts || 0) + 1;
+    if (this.st.attempts > ATTEMPTS + 3) return this.fail("the clone job stopped repeatedly" + (this.st.lastError ? ": " + this.st.lastError : ""));
     this.st.state = "running"; this.st.started = this.st.started || Date.now();
     this.save(true);
-    this.t0 = Date.now(); this.puts = 0; this.inflight = new Set();
+    this.t0 = Date.now(); this.puts = 0; this.inflight = new Set(); this.deadline = Date.now() + SLICE_MS;
     try {
-      await this.run();
+      if (await this.run() === "more") { // a slice ended normally: continue in a new run
+        this.st.attempts = 0; this.save(true);
+        await this.ctx.storage.setAlarm(Date.now() + 50);
+      }
     } catch (e) {
       console.log(JSON.stringify({ cloneError: String(e && e.stack || e).slice(0, 800), job: this.cfg.job }));
       const msg = String(e && e.message || e).slice(0, 300);
@@ -290,8 +297,10 @@ export class CloneJob extends DurableObject {
     }
   }
   drive() { return this.env.DRIVE.get(this.env.DRIVE.idFromName(this.cfg.drive)); }
+  ckKey() { return `${this.cfg.prefix}/x/clone-${this.cfg.job}`; }
   async fail(msg) {
     this.st.state = "failed"; this.st.error = msg; this.st.ended = Date.now();
+    try { await this.env.CHUNKS.delete(this.ckKey()); } catch {}
     this.sql.exec("DELETE FROM kv WHERE k='token'");
     this.save(true);
     try { await this.drive().op("clone_end", { job: this.cfg.job, ok: false, path: this.cfg.path, error: msg, usd: this.spent() }, { internal: true }); } catch {}
@@ -360,8 +369,9 @@ export class CloneJob extends DurableObject {
     // 2. index the pack, store the working tree's blobs
     const store = new PackStore(this.env.CHUNKS, pieces);
     const ix = await this.index(store, tip);
+    if (!ix) return "more";
     // 3 and 4: write the rows
-    await this.apply(ix, tip, store);
+    return this.apply(ix, tip, store);
   }
 
   // Walks every object of the pack. Returns { objs (offset order), byOff, bySha, keep (commits, trees),
@@ -372,9 +382,30 @@ export class CloneJob extends DurableObject {
     const head = await store.slice(0, 12);
     if (head.subarray(0, 4).toString() !== "PACK") throw new Error("not a pack");
     const count = head.readUInt32BE(8);
-    this.st.phase = "indexing"; this.st.objects = count; this.st.objectsDone = 0; this.save(true);
+    this.st.phase = "indexing"; this.st.objects = count; this.save(true);
     const objs = [], byOff = new Map(), bySha = new Map(), keep = new Map(), cache = new Map();
-    let cached = 0, kept = 0;
+    let cached = 0, kept = 0, pos = 12, i0 = 0, done = false;
+    const locs = new Map();
+    this.small = { parts: [], n: 0, pending: [] }; this.chunkRecs = new Map();
+    const ck = await this.env.CHUNKS.get(this.ckKey());
+    if (ck) { // continue where the last slice stopped
+      const j = JSON.parse(zlib.gunzipSync(Buffer.from(await ck.arrayBuffer())).toString());
+      for (const a of j.objs) {
+        const o = { off: a[0], type: a[1], size: a[2], dataAt: a[5], end: a[6], crc: a[7] };
+        if (a[3] >= 0) o.base = a[3]; if (a[4]) o.baseSha = a[4]; if (a[8]) { o.sha = a[8]; o.real = a[9]; bySha.set(o.sha, o); }
+        objs.push(o); byOff.set(o.off, o);
+      }
+      for (const [k, v] of j.locs) locs.set(k, v);
+      for (const [k, t, b] of j.keep) { const data = Buffer.from(b, "base64"); keep.set(k, { type: t, data }); kept += data.length; }
+      for (const [k, n] of j.chunks) this.chunkRecs.set(k, n);
+      pos = j.pos; i0 = j.i; done = j.done;
+    }
+    const checkpoint = async (i, fin) => {
+      await this.flushSmall(); await this.drain();
+      const j = { i, pos, done: fin, objs: objs.map((o) => [o.off, o.type, o.size, o.base ?? -1, o.baseSha || "", o.dataAt, o.end, o.crc, o.sha || "", o.real || 0]),
+        locs: [...locs], keep: [...keep].map(([k, v]) => [k, v.type, v.data.toString("base64")]), chunks: [...this.chunkRecs] };
+      await this.env.CHUNKS.put(this.ckKey(), zlib.gzipSync(Buffer.from(JSON.stringify(j)))); this.puts++;
+    };
     const remember = (off, o) => {
       if (o.data.length > CACHE_BYTES / 4) return;
       cache.set(off, o); cached += o.data.length;
@@ -399,8 +430,6 @@ export class CloneJob extends DurableObject {
       remember(o.off, r);
       return r;
     };
-    const locs = new Map();
-    this.small = { parts: [], n: 0, pending: [] }; this.chunkRecs = new Map();
     const finish = async (o, r) => { // object id, and what the job keeps of it
       o.sha = sha1(`${TYPES[r.type]} ${r.data.length}\0`, r.data).toString("hex");
       o.real = r.type;
@@ -408,9 +437,9 @@ export class CloneJob extends DurableObject {
       if (r.type !== 3) { kept += r.data.length; if (kept > MAX_KEEP) throw new GitError("too much history for a server-side clone; use depth 1"); keep.set(o.sha, { type: r.type, data: r.data }); }
       else if (c.depth === 1 && !locs.has(o.sha)) locs.set(o.sha, await this.storeBlob(r.data));
     };
-    let pos = 12;
-    const later = [];
-    for (let i = 0; i < count; i++) {
+    const later = done ? [] : objs.filter((o) => o.type >= 6 && !o.sha);
+    for (let i = done ? count : i0; i < count; i++) {
+      if (Date.now() > this.deadline) { await checkpoint(i, false); return null; }
       const h = await store.slice(pos, Math.min(64, packEnd - pos));
       let p = 0, b = h[p++];
       const type = (b >> 4) & 7;
@@ -446,6 +475,7 @@ export class CloneJob extends DurableObject {
       }
     }
     if (later.length) throw new Error("pack has deltas without bases");
+    if (!done) await checkpoint(count, true); // later slices (writing rows) skip the walk over the pack
     // The tree of the commit: its blobs (all of them were stored above for depth 1).
     let commitSha = tip.oid, top = keep.get(commitSha);
     while (top && top.type === 4) { const m = top.data.toString().match(/^object ([0-9a-f]{40})/); commitSha = m && m[1]; top = m && keep.get(m[1]); }
@@ -508,7 +538,8 @@ export class CloneJob extends DurableObject {
 
   async apply(ix, tip, store) {
     const c = this.cfg, drive = this.drive();
-    const T0 = (Math.floor(Date.now() / 1000) - 2) * 1000; // every row's mtime; .git/index is written later
+    let T0 = this.get("t0"); // every row's mtime; .git/index is written later
+    if (!T0) { T0 = (Math.floor(Date.now() / 1000) - 2) * 1000; this.set("t0", T0); }
     const rows = [];
     let bytes = 0;
     for (const e of ix.entries) {
@@ -533,6 +564,7 @@ export class CloneJob extends DurableObject {
     // rows written per file, measured on a sample drive; only used to refuse a job that can't fit the month
     const estimate = Math.ceil(((files + rows.length) * 4 * USD.row + this.puts * USD.put) / OP_USD);
     for (let i = done; i < rows.length; i += BATCH) {
+      if (Date.now() > this.deadline) return "more";
       const part = rows.slice(i, i + BATCH);
       const r = await drive.op("clone_apply", { job: c.job, path: c.path, mtime: T0, rows: part, chunks: i === done ? chunks : [],
         bytes: part.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), estimate: i === done ? estimate : 0, usd: this.spent() }, { internal: true });
@@ -554,6 +586,7 @@ export class CloneJob extends DurableObject {
     this.st.state = "done"; this.st.phase = "done"; this.st.ended = Date.now(); this.st.filesDone = files;
     this.sql.exec("DELETE FROM kv WHERE k='token'");
     this.save(true);
+    try { await this.env.CHUNKS.delete(this.ckKey()); } catch {}
   }
   async readSmall(l) {
     const o = await this.env.CHUNKS.get(l.key, { range: { offset: l.at, length: l.n } });

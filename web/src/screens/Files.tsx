@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted } from "../api";
+import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
 import { navigate, busy } from "../App";
 import { startDownload } from "../shell";
 import { Icon, Modal, fmtBytes, fmtDate, fmtWhen, toast } from "../ui";
@@ -29,6 +29,7 @@ type Dialog =
   | { t: "move"; e: Entry }
   | { t: "delete"; e: Entry }
   | { t: "mkdir" }
+  | { t: "clone" }
   | { t: "versions"; path: string }
   | { t: "deleted" }
   | null;
@@ -156,6 +157,7 @@ export function Files({ path }: { path: string }) {
           <Icon n="search" />
           <input type="search" placeholder={path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search" />
         </div>
+        <button aria-label="Clone a repository" title="Clone a Git repository into this folder" onClick={() => setDialog({ t: "clone" })}><Icon n="branch" /><span className="hide-phone">Clone a repository</span></button>
         <button aria-label="New folder" onClick={() => setDialog({ t: "mkdir" })}><Icon n="newfolder" /><span className="hide-phone">New folder</span></button>
         <button className="primary" onClick={() => fileInput.current?.click()}><Icon n="upload" />Upload</button>
         <input ref={fileInput} type="file" multiple hidden data-testid="file-input" onChange={(e) => { const fs = [...(e.target.files || [])]; e.target.value = ""; uploadFiles(fs.map((f) => ({ file: f, rel: f.name }))); }} />
@@ -255,6 +257,7 @@ export function Files({ path }: { path: string }) {
         <NameDialog title="New folder" label="Folder name" initial="" action="Create" onClose={() => setDialog(null)}
           run={async (n) => { await drive.mkdir(join(path, n)); load(); }} />
       )}
+      {dialog?.t === "clone" && <CloneDialog dir={path} onClose={() => setDialog(null)} onDone={() => load()} />}
       {dialog?.t === "rename" && (
         <NameDialog title={`Rename ${baseName(dialog.e.path)}`} label="New name" initial={baseName(dialog.e.path)} action="Rename" onClose={() => setDialog(null)}
           run={async (n) => { await drive.mv(dialog.e.path, join(parentOf(dialog.e.path), n)); load(); }} />
@@ -282,6 +285,55 @@ function NameDialog({ title, label, initial, action, run, onClose }: { title: st
         <label className="field">{label}<input autoFocus value={v} onChange={(e) => setV(e.target.value)} onFocus={(e) => { const i = e.target.value.lastIndexOf("."); e.target.setSelectionRange(0, i > 0 ? i : e.target.value.length); }} /></label>
         {err && <div className="notice err">{err}</div>}
         <div className="acts"><button type="button" onClick={onClose}>Cancel</button><button className="primary" disabled={working}>{action}</button></div>
+      </form>
+    </Modal>
+  );
+}
+
+// Starts a server-side clone and follows it until the files are in the drive.
+function CloneDialog({ dir, onClose, onDone }: { dir: string; onClose: () => void; onDone: () => void }) {
+  const [url, setUrl] = useState("");
+  const [name, setName] = useState("");
+  const [ref, setRef] = useState("");
+  const [token, setToken] = useState("");
+  const [job, setJob] = useState<CloneJob | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const guess = (url.trim().replace(/\/+$/, "").split("/").pop() || "").replace(/\.git$/, "");
+  useEffect(() => {
+    if (!job || job.state === "done" || job.state === "failed") return;
+    const t = setTimeout(async () => {
+      try {
+        const j = await drive.cloneStatus(job.job);
+        setJob(j);
+        if (j.state === "done") { onDone(); toast(`Cloned ${j.files} files into ${baseName(j.path)}`); onClose(); }
+        if (j.state === "failed") setErr(j.error || "The clone failed.");
+      } catch (x) { setErr(errText(x)); }
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [job]);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const n = (name.trim() || guess);
+    if (!/^https:\/\/\S+$/.test(url.trim())) { setErr("Enter the repository's https:// address"); return; }
+    if (!validName(n)) { setErr("Folder names can't be empty or contain /"); return; }
+    setErr(null);
+    try { setJob(await drive.clone({ url: url.trim(), path: join(dir, n), ref: ref.trim() || undefined, token: token.trim() || undefined })); } catch (x) { setErr(errText(x)); }
+  };
+  const step = !job ? "" : job.phase === "downloading" ? `Downloading ${fmtBytes(job.received || 0)}`
+    : job.phase === "indexing" ? `Reading objects ${job.objectsDone || 0} of ${job.objects || "?"}`
+    : job.files ? `Writing ${job.filesDone || 0} of ${job.files} files` : "Starting";
+  return (
+    <Modal title="Clone a repository" onClose={onClose}>
+      <form className="stack" onSubmit={submit}>
+        <p className="muted" style={{ margin: 0 }}>The drive clones it on the server. Files and the .git folder appear in {dir === "/" ? "My drive" : baseName(dir)} when it's done; contents download when they're opened.</p>
+        <label className="field">Repository address<input autoFocus placeholder="https://github.com/owner/repo" value={url} onChange={(e) => setUrl(e.target.value)} disabled={!!job} /></label>
+        <label className="field">Folder name<input placeholder={guess || "repo"} value={name} onChange={(e) => setName(e.target.value)} disabled={!!job} /></label>
+        <label className="field">Branch or tag (optional)<input placeholder="default branch" value={ref} onChange={(e) => setRef(e.target.value)} disabled={!!job} /></label>
+        <label className="field">Access token for a private repository (optional, not stored)<input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} disabled={!!job} /></label>
+        {job && job.state !== "failed" && <div className="notice" role="status">{step}…</div>}
+        {err && <div className="notice err">{err}</div>}
+        <div className="acts"><button type="button" onClick={onClose}>{job && job.state !== "failed" ? "Hide" : "Cancel"}</button>
+          <button className="primary" disabled={!!job && job.state !== "failed"}>Clone</button></div>
       </form>
     </Modal>
   );
