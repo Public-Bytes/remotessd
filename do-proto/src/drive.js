@@ -23,6 +23,15 @@
 // PACK_BYTES, however many small saves there are. A soft limit (SQLITE_SOFT_MAX) refuses new content
 // with ENOSPC before the Durable Object's 10 GB SQLite limit is near.
 //
+// Current small files work the same way once they are cold: the drive keeps a hot set of small files'
+// bytes in SQLite (up to HOT_BYTES per drive, least recently written or read first out), and the alarm
+// packs the rest into R2 packs like old versions, keeping [[packKey, size, offset]] in the row (see
+// packFiles()). A packed file reads with one R2 range read; readmany, tree and search read many packed
+// files with one range read per run of nearby files in a pack (see readPacked()). A packed file that is
+// read comes back into the hot set while there is room, and leaves it again without a new R2 write.
+// So SQLite holds metadata plus at most about HOT_BYTES of content, and the soft limit applies to the
+// metadata.
+//
 // For a mounted folder the drive also keeps explicit directories, symlinks, a mode per entry (for the
 // executable bit), a stable inode number per entry (the row id, kept across renames), rename that
 // replaces an existing entry, rmdir that refuses a non-empty directory, and a listing that carries the
@@ -50,14 +59,22 @@ const OFFLOAD_DELAY = 60_000; // an inline version is moved to R2 about this lon
 const PACK_BYTES = 4 * 1024 * 1024; // most bytes in one pack of old inline versions
 const PACK_ROWS = 1000; // most versions in one pack
 const PACK_DEDUP_AGE = DAY; // a new version may point into an existing pack only if that pack is younger (bounds how long a pack outlives its own versions)
-const SQLITE_SOFT_MAX = 8e9; // new content is refused above this many bytes of SQLite (the hard limit is 10 GB); env SQLITE_SOFT_MAX
+const SQLITE_SOFT_MAX = 8e9; // new entries are refused above this many bytes of SQLite metadata (SQLite minus the hot set; the hard limit is 10 GB); env SQLITE_SOFT_MAX
+const SQLITE_TOTAL_MAX = 9.5e9; // and above this many bytes of SQLite in all (a hot set not packed yet); env SQLITE_TOTAL_MAX
+const HOT_BYTES = 1e9; // most bytes of current small files kept in SQLite; env HOT_BYTES
+const HOT_LOW = 0.9; // packing a full hot set stops at this share of HOT_BYTES, leaving room for reads to come back in
+const USE_EVERY = 3600_000; // a hot file's last use is written at most this often
+const PACK_GAP = 256 * 1024; // ranges of one pack less than this apart are read with one R2 request
+const SEARCH_R2_BYTES = 64 * 1024 * 1024; // most bytes of packed files one content search reads from R2
 const VCOLS = "path,fid,version,kind,mode,size,chunks,hash,inline,data,mtime,saved,ended,by,cid,how,bytes";
 
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime";
-const meta = (r) => r && { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
+// A packed small file is still inline to clients: its pack reference stays internal.
+const meta = (r) => r && { ...r, chunks: r.inline ? [] : JSON.parse(r.chunks), inline: !!r.inline };
+const b64 = (b) => Buffer.from(b).toString("base64");
 const ROOT = { id: 0, path: "/", kind: "d", mode: 0o755, size: 0, version: 0, chunks: [], hash: null, inline: false, mtime: 0, ctime: 0, atime: 0 };
 const SPECIAL = ["p", "s", "c", "b"]; // fifo, socket, char device, block device (rdev kept in size)
 const err = (status, errno, extra) => ({ status, errno, ...extra });
@@ -74,6 +91,8 @@ export class RemotessdDrive extends DurableObject {
     this.capTotal = Number(env.CAP_TOTAL) || Number(env.CAP) || CAP_DEFAULT;
     this.offloadDelay = Number(env.OFFLOAD_DELAY_MS) || OFFLOAD_DELAY;
     this.sqliteMax = Number(env.SQLITE_SOFT_MAX) || SQLITE_SOFT_MAX;
+    this.sqliteTotal = Number(env.SQLITE_TOTAL_MAX) || SQLITE_TOTAL_MAX;
+    this.hotMax = env.HOT_BYTES != null && env.HOT_BYTES !== "" ? Number(env.HOT_BYTES) : HOT_BYTES;
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
       parent TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'f', mode INTEGER NOT NULL DEFAULT 420,
@@ -100,6 +119,21 @@ export class RemotessdDrive extends DurableObject {
     }
     // Who saved the current content (key id), from which client, and how ('merge', 'restore' or null).
     for (const c of ["by", "cid", "how"]) if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} TEXT`);
+    // used: last write or (at most hourly) read, which orders the hot set.
+    if (!cols.includes("used")) this.sql.exec("ALTER TABLE files ADD COLUMN used INTEGER NOT NULL DEFAULT 0");
+    // Bytes of current small files held in SQLite (meter 'hot'), kept by triggers so the alarm and the soft
+    // guard know it without a scan.
+    if (!this.sql.exec("SELECT 1 FROM meter WHERE k='hot'").toArray().length) {
+      this.sql.exec("INSERT INTO meter(k,v) SELECT 'hot',COALESCE(SUM(length(data)),0) FROM files WHERE data IS NOT NULL AND kind='f'");
+    }
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS files_cold ON files(used) WHERE data IS NOT NULL AND kind='f';
+      CREATE TRIGGER IF NOT EXISTS files_hot_i AFTER INSERT ON files WHEN NEW.data IS NOT NULL AND NEW.kind='f'
+        BEGIN UPDATE meter SET v=v+length(NEW.data) WHERE k='hot'; END;
+      CREATE TRIGGER IF NOT EXISTS files_hot_d AFTER DELETE ON files WHEN OLD.data IS NOT NULL AND OLD.kind='f'
+        BEGIN UPDATE meter SET v=v-length(OLD.data) WHERE k='hot'; END;
+      CREATE TRIGGER IF NOT EXISTS files_hot_u AFTER UPDATE OF data,kind ON files
+        BEGIN UPDATE meter SET v=v+(CASE WHEN NEW.data IS NOT NULL AND NEW.kind='f' THEN length(NEW.data) ELSE 0 END)
+          -(CASE WHEN OLD.data IS NOT NULL AND OLD.kind='f' THEN length(OLD.data) ELSE 0 END) WHERE k='hot'; END;`);
     // at: when the chunk was last stored or asked for; dead: marked unused, to be deleted from R2.
     const ccols = this.sql.exec("PRAGMA table_info(chunks)").toArray().map((c) => c.name);
     if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
@@ -110,7 +144,7 @@ export class RemotessdDrive extends DurableObject {
     if (nm) this.name = nm.v;
     const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
     this.requests = m ? m.v : 0;
-    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, chunkDedup: 0, batchItems: 0 };
+    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, r2Gets: 0, r2GetBytes: 0, chunkDedup: 0, batchItems: 0, promoted: 0 };
     // Clients ping the change feed to detect a dead connection; answer without waking the object.
     try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
   }
@@ -157,12 +191,13 @@ export class RemotessdDrive extends DurableObject {
       case "chunkhave": return this.chunkHave(a.key, a.size);
       case "chunkstored": this.chunkStored(a.key, a.size, true); return { status: 200 };
       case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length, ...this.sqliteUse(),
-        versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM versions WHERE inline=1 AND data IS NOT NULL").map((r) => r.n)[0] };
+        versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM versions WHERE inline=1 AND data IS NOT NULL").map((r) => r.n)[0],
+        filesInSqlite: this.q("SELECT COUNT(*) AS n FROM files WHERE data IS NOT NULL AND kind='f'").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path);
       case "read": return a.vid != null || a.version != null ? this.readVersion(a.path, a.vid, a.version) : this.read(a.path);
       case "readmany": return this.readMany(a.paths);
-      case "tree": return this.tree(a.path, a.after, a.limit);
+      case "tree": return this.tree(a.path, a.after, a.limit, a.data);
       case "batch": return this.batch(a.items, a.by);
       case "commit": return this.save(a.path, a.f, a);
       case "mkdir": return this.mkdir(a.path, a.mode, a.cid);
@@ -177,7 +212,7 @@ export class RemotessdDrive extends DurableObject {
       case "deleted": return this.deleted(a.path, a.limit);
       case "revert": return this.revert(a.path, a.vid, a);
       case "undelete": return this.undelete(a.path, a);
-      case "cleanup": return this.offload().then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, offloadMore: o.more }));
+      case "cleanup": return this.offload().then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, filesPacked: o.files, offloadMore: o.more }));
       case "search": return this.search(a);
       case "where": return this.where();
     }
@@ -212,40 +247,115 @@ export class RemotessdDrive extends DurableObject {
   }
   row(path) { return path === "/" ? ROOT : meta(this.q(`SELECT ${META} FROM files WHERE path=?`, path)[0]) || null; }
   stat(path) { const r = this.row(path); return r ? { status: 200, ...r } : err(404, "ENOENT"); }
-  read(path) {
-    const r = this.q(`SELECT ${META},data FROM files WHERE path=?`, path)[0];
+  async read(path) {
+    const r = this.q(`SELECT ${META},data,used FROM files WHERE path=?`, path)[0];
     if (!r) return err(404, "ENOENT");
-    return { status: 200, ...meta(r), data: r.data ? new Uint8Array(r.data) : null };
+    const { data, used, ...m } = r;
+    const ref = !data && r.inline && r.kind === "f" ? JSON.parse(r.chunks)[0] : null;
+    if (!ref) {
+      if (data && r.kind === "f") this.noteUse(r.id, used);
+      return { status: 200, ...meta(m), data: data ? new Uint8Array(data) : null };
+    }
+    const [b] = await this.readPacked([{ key: ref[0], n: ref[1], at: ref[2] }]);
+    if (!b) return err(500, "EIO", { error: "file data missing" });
+    this.promote([{ id: r.id, version: r.version, data: b }]);
+    return { status: 200, ...meta(m), data: b, pack: ref[0] };
+  }
+  // Records that a hot file was read (at most once per USE_EVERY), so it stays in the hot set longer.
+  noteUse(id, used) { const now = Date.now(); if (used < now - USE_EVERY) this.q("UPDATE files SET used=? WHERE id=?", now, id); }
+  // Puts the bytes of packed files that were just read back into SQLite, while the hot set has room.
+  // The pack reference stays, so the file leaves the hot set again without another R2 write.
+  promote(items) {
+    let room = this.hotMax - this.meterOf("hot");
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const { id, version, data } of items) {
+        if (data.length > room) continue;
+        if (this.q("UPDATE files SET data=?,used=? WHERE id=? AND version=? AND data IS NULL RETURNING id", data, now, id, version).length) { room -= data.length; this.st.promoted++; }
+      }
+    });
+  }
+  // Reads ranges of packs ([{ key, n, at }]), returning their bytes in order (null where missing). Ranges
+  // of one pack less than PACK_GAP apart are read with one R2 range request, 6 requests at a time.
+  async readPacked(list) {
+    const byKey = new Map(), runs = [], out = new Array(list.length).fill(null);
+    list.forEach((x, i) => { if (!byKey.has(x.key)) byKey.set(x.key, []); byKey.get(x.key).push({ ...x, i }); });
+    for (const [key, xs] of byKey) {
+      xs.sort((a, b) => a.at - b.at);
+      let run = null;
+      for (const x of xs) {
+        if (run && x.at <= run.end + PACK_GAP) { run.end = Math.max(run.end, x.at + x.n); run.xs.push(x); }
+        else runs.push(run = { key, start: x.at, end: x.at + x.n, xs: [x] });
+      }
+    }
+    let next = 0;
+    const worker = async () => {
+      while (next < runs.length) {
+        const r = runs[next++];
+        const o = await this.env.CHUNKS.get(r.key, { range: { offset: r.start, length: r.end - r.start } });
+        this.st.r2Gets++;
+        if (!o) continue;
+        const b = new Uint8Array(await o.arrayBuffer());
+        this.st.r2GetBytes += b.length;
+        for (const x of r.xs) { const s = b.slice(x.at - r.start, x.at - r.start + x.n); if (s.length === x.n) out[x.i] = s; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, runs.length) }, worker));
+    return out;
   }
   // Bytes of many small files in one request (a client reading a folder fetches the rest of it at
-  // once). Stops at READMANY_BYTES; the client asks again for what was left out.
-  readMany(paths) {
-    const files = [];
+  // once). Stops at READMANY_BYTES; the client asks again for what was left out. Packed files are read
+  // with one R2 request per pack (or per run of nearby files in it).
+  async readMany(paths) {
+    const files = [], want = [];
     let budget = READMANY_BYTES;
     for (const p of (paths || []).slice(0, 2000)) {
-      const r = this.q("SELECT path,hash,size,data FROM files WHERE path=? AND inline=1 AND kind='f'", norm(p))[0];
+      const r = this.q("SELECT id,path,hash,size,version,data,chunks,used FROM files WHERE path=? AND inline=1 AND kind='f'", norm(p))[0];
       if (!r) continue;
       if (r.size > budget && files.length) break;
       budget -= r.size;
-      files.push({ path: r.path, hash: r.hash, data: Buffer.from(r.data || new ArrayBuffer(0)).toString("base64") });
+      const f = { path: r.path, hash: r.hash, data: null };
+      files.push(f);
+      const ref = r.data ? null : JSON.parse(r.chunks)[0];
+      if (ref) want.push({ f, id: r.id, version: r.version, key: ref[0], n: ref[1], at: ref[2] });
+      else { f.data = b64(r.data || new ArrayBuffer(0)); if (r.data) this.noteUse(r.id, r.used); }
     }
-    return { status: 200, files };
+    if (want.length) {
+      const got = await this.readPacked(want), up = [];
+      want.forEach((w, i) => { if (got[i]) { w.f.data = b64(got[i]); up.push({ id: w.id, version: w.version, data: got[i] }); } });
+      this.promote(up);
+    }
+    return { status: 200, files: files.filter((f) => f.data != null) };
   }
   // Every entry under dir (not dir itself), grouped by folder: ordered by (parent, path) so a client
   // knows a folder's listing is complete once a later parent appears. Paginated by a (parent, path)
-  // cursor; no file bytes. One request replaces one list request per folder for a recursive walk.
-  tree(dir, after, limit) {
+  // cursor. One request replaces one list request per folder for a recursive walk. With data, files of
+  // LIST_FILE_MAX or less carry their bytes (up to READMANY_BYTES in all), packed ones read per pack.
+  async tree(dir, after, limit, withData) {
     const d = this.row(dir);
     if (!d) return err(404, "ENOENT");
     if (d.kind !== "d") return err(400, "ENOTDIR");
     const n = Math.min(Math.max(Number(limit) || TREE_PAGE, 1), TREE_PAGE);
     const lo = dir === "/" ? "/" : dir, hi = dir === "/" ? "0" : dir + "0", sub = dir === "/" ? "/" : dir + "/";
     const [ap, an] = Array.isArray(after) ? after : [null, null];
+    const cols = `${META},parent${withData ? ",data" : ""}`;
     const rows = ap == null
-      ? this.q(`SELECT ${META},parent FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' ORDER BY parent,path LIMIT ?`, lo, sub, hi, n)
-      : this.q(`SELECT ${META},parent FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' AND (parent>? OR (parent=? AND path>?)) ORDER BY parent,path LIMIT ?`, lo, sub, hi, ap, ap, an, n);
-    const entries = rows.map(meta);
+      ? this.q(`SELECT ${cols} FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' ORDER BY parent,path LIMIT ?`, lo, sub, hi, n)
+      : this.q(`SELECT ${cols} FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' AND (parent>? OR (parent=? AND path>?)) ORDER BY parent,path LIMIT ?`, lo, sub, hi, ap, ap, an, n);
     const last = rows[rows.length - 1];
+    const want = [];
+    let budget = READMANY_BYTES;
+    const entries = rows.map(({ data, ...r }) => {
+      const e = meta(r);
+      if (withData && r.inline && (r.kind === "l" || (r.kind === "f" && r.size <= LIST_FILE_MAX && r.size <= budget))) {
+        if (r.kind === "f") budget -= r.size;
+        const ref = data ? null : JSON.parse(r.chunks)[0];
+        if (ref) want.push({ e, key: ref[0], n: ref[1], at: ref[2] });
+        else e.data = b64(data || new ArrayBuffer(0));
+      }
+      return e;
+    });
+    if (want.length) { const got = await this.readPacked(want); want.forEach((w, i) => { if (got[i]) w.e.data = b64(got[i]); }); }
     return { status: 200, dir: d, entries, next: rows.length === n ? [last.parent, last.path] : null };
   }
   // Several changes in one request, applied in order. Each item gets its own result (one failing
@@ -344,12 +454,13 @@ export class RemotessdDrive extends DurableObject {
     const version = (cur ? have : Math.max(0, this.q("SELECT MAX(version) AS v FROM versions WHERE path=?", path)[0].v || 0)) + 1;
     const inline = f.data ? 1 : 0;
     const m = mode != null ? mode : cur ? cur.mode : 0o644;
-    this.q(`INSERT INTO files(path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how) VALUES(?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.q(`INSERT INTO files(path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how,used) VALUES(?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(path) DO UPDATE SET kind='f',mode=excluded.mode,size=excluded.size,version=excluded.version,chunks=excluded.chunks,
       hash=excluded.hash,inline=excluded.inline,data=excluded.data,mtime=excluded.mtime,ctime=excluded.ctime,atime=excluded.atime,
-      saved=excluded.saved,by=excluded.by,cid=excluded.cid,how=excluded.how`,
+      saved=excluded.saved,by=excluded.by,cid=excluded.cid,how=excluded.how,used=excluded.used`,
       path, parentOf(path), m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now, now, Number(atime) || 0,
-      now, by || null, cid || null, how || null);
+      now, by || null, cid || null, how || null, now);
+    if (inline) this.armOffload();
     this.billed(f.size - (cur && cur.kind === "f" ? cur.size : 0));
     if (!cur) this.touch(parentOf(path), now);
     this.emit({ type: "commit", path, version, c: how === "merge" ? undefined : cid, ...(how ? { how } : {}) });
@@ -495,7 +606,8 @@ export class RemotessdDrive extends DurableObject {
       const base = this.verRow(path, null, o.ifVersion);
       let merged = null;
       if (base && base.size <= MERGE_MAX && cur.size <= MERGE_MAX && f.size <= MERGE_MAX) {
-        const curFull = cur.inline ? { ...cur, data: this.q("SELECT data FROM files WHERE path=?", path)[0].data } : cur;
+        const raw = this.q("SELECT data,chunks FROM files WHERE path=?", path)[0];
+        const curFull = cur.inline ? { ...cur, data: raw.data, chunks: JSON.parse(raw.chunks) } : cur;
         const [b, t] = [await this.bytesOf(base), await this.bytesOf(curFull)];
         const mine = f.data ? f.data : await this.bytesOf({ inline: false, size: f.size, chunks: f.chunks });
         const m = b && t && mine && merge3(b, mine, t);
@@ -528,16 +640,20 @@ export class RemotessdDrive extends DurableObject {
   // CLEANUP_EVERY. One alarm serves both (the earlier time wins).
   armOffload() {
     // Re-armed at most once per delay; a lost alarm is made up for by the next save after that.
-    if (Date.now() - (this.offloadArmed || 0) < this.offloadDelay || !this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length) return;
+    if (Date.now() - (this.offloadArmed || 0) < this.offloadDelay || !this.offloadPending()) return;
     this.offloadArmed = Date.now();
     this.arm(true);
+  }
+  // Old versions with their bytes still in SQLite, or a hot set over its budget.
+  offloadPending() {
+    return this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length > 0 || this.meterOf("hot") > this.hotMax;
   }
   // Sets the alarm for the next cleanup (meter cleanupAt) or, sooner, for moving versions to R2.
   // this.alarmAt remembers the alarm this instance set, so a later time never replaces an earlier one.
   arm(soon) {
     const now = Date.now();
     if (this.meterOf("cleanupAt") < now) this.setMeter("cleanupAt", now + this.cleanupEvery);
-    const pending = soon || this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length;
+    const pending = soon || this.offloadPending();
     const at = pending ? now + this.offloadDelay : this.meterOf("cleanupAt");
     if (this.alarmAt != null && this.alarmAt > now - 60_000 && this.alarmAt <= at) return;
     this.alarmAt = at;
@@ -554,75 +670,120 @@ export class RemotessdDrive extends DurableObject {
     const due = this.meterOf("cleanupAt");
     if (now >= due) { r = await this.cleanup(); this.setMeter("cleanupAt", now + this.cleanupEvery); }
     if (o.more || r.more) await this.setAlarmAt(Date.now() + 1000);
-    else if (this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length) await this.setAlarmAt(Date.now() + this.offloadDelay);
+    else if (this.offloadPending()) await this.setAlarmAt(Date.now() + this.offloadDelay);
     else if (this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
       await this.setAlarmAt(Math.max(this.meterOf("cleanupAt"), Date.now() + 1000));
       this.armed = true;
     } else this.armed = false;
   }
-  // Moves the bytes of old inline versions from SQLite to R2, a pack at a time (up to PACK_ROWS versions
-  // or PACK_BYTES). Content already packed recently (PACK_DEDUP_AGE) or earlier in the same pack is
-  // pointed to instead of stored again. The pack is recorded in the chunks table before it is written
-  // (live and young), so cleanup can't mark it in between; the rows are switched to it after the write.
-  // A row that expired meanwhile leaves the pack unreferenced, and the next chunk cleanup removes it.
+  // Moves the bytes of old inline versions, and of cold current small files, from SQLite to R2.
   offload() {
     // One at a time: an alarm and a cleanup request may both ask.
     if (!this.offloading) this.offloading = this.offloadNow().finally(() => { this.offloading = null; });
     return this.offloading;
   }
   async offloadNow() {
-    let moved = 0, packs = 0, more = false;
+    let moved = 0, packs = 0, files = 0;
     const prefix = this.chunkPrefix();
-    if (!prefix || !this.env.CHUNKS) return { moved, packs, more };
+    if (!prefix || !this.env.CHUNKS) return { moved, packs, files, more: false };
+    // Old versions, a pack at a time (up to PACK_ROWS versions or PACK_BYTES).
     for (let round = 0; round < 8; round++) {
-      const rows = this.q("SELECT vid,hash,data FROM versions WHERE inline=1 AND data IS NOT NULL ORDER BY vid LIMIT ?", PACK_ROWS);
+      const rows = this.q("SELECT vid,data,chunks FROM versions WHERE inline=1 AND data IS NOT NULL ORDER BY vid LIMIT ?", PACK_ROWS);
       if (!rows.length) break;
-      const parts = [], refs = [], byHash = new Map();
-      let size = 0;
-      for (const r of rows) {
-        const b = new Uint8Array(r.data);
-        if (!b.length) { this.q("UPDATE versions SET data=NULL WHERE vid=?", r.vid); continue; }
-        const h = hex(await crypto.subtle.digest("SHA-256", b));
-        let ref = byHash.get(h) || null;
-        if (!ref) {
-          const old = this.q("SELECT v.chunks FROM versions v JOIN chunks c ON c.key=json_extract(v.chunks,'$[0][0]') WHERE v.hash=? AND v.inline=1 AND v.data IS NULL AND v.chunks!='[]' AND c.dead=0 AND c.at>? LIMIT 1", h, Date.now() - PACK_DEDUP_AGE)[0];
-          if (old) { const c = JSON.parse(old.chunks)[0]; if (c[1] === b.length) ref = { chunks: old.chunks }; }
-        }
-        if (!ref) {
-          if (size && size + b.length > PACK_BYTES) break;
-          ref = { at: size, n: b.length };
-          parts.push(b); size += b.length;
-          byHash.set(h, ref);
-        }
-        refs.push({ vid: r.vid, h, ref });
-      }
-      let key = null;
-      if (parts.length) {
-        const pack = new Uint8Array(size);
-        for (let i = 0, o = 0; i < parts.length; o += parts[i].length, i++) pack.set(parts[i], o);
-        key = `${prefix}/c/` + hex(await crypto.subtle.digest("SHA-256", pack));
-        if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
-        this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
-        try { await this.env.CHUNKS.put(key, pack); } catch (e) { this.q("UPDATE chunks SET dead=1,at=0 WHERE key=?", key); throw e; }
-        this.st.r2Puts++; this.st.r2PutBytes += size; packs++;
-      }
+      const { refs, wrote } = await this.writePack(rows, prefix);
+      packs += wrote;
       let lost = false;
       this.ctx.storage.transactionSync(() => {
-        for (const { vid, h, ref } of refs) {
-          const chunks = ref.chunks || JSON.stringify([[key, ref.n, ref.at]]);
+        rows.forEach(({ vid }, i) => {
+          if (!refs[i]) return;
           // Delete and insert again rather than UPDATE: SQLite keeps the first few KB of a big value in the
           // row's own b-tree page, and an UPDATE would leave those pages mostly empty but not merged.
           const row = this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND data IS NOT NULL`, vid)[0];
-          if (!row) { lost = true; continue; }
+          if (!row) { lost = true; return; }
           this.q("DELETE FROM versions WHERE vid=?", vid);
-          this.q(`INSERT INTO versions(vid,${VCOLS}) VALUES(${"?,".repeat(17)}?)`, ...[vid, ...VCOLS.split(",").map((c) => (c === "data" ? null : c === "chunks" ? chunks : c === "hash" ? h : row[c]))]);
+          this.q(`INSERT INTO versions(vid,${VCOLS}) VALUES(${"?,".repeat(17)}?)`, ...[vid, ...VCOLS.split(",").map((c) => (c === "data" ? null : c === "chunks" ? refs[i].chunks : c === "hash" ? refs[i].h : row[c]))]);
           moved++;
-        }
+        });
       });
       if (lost) this.setMeter("gc", 1);
     }
-    more = this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length > 0;
-    return { moved, packs, more };
+    const f = await this.packFiles(prefix);
+    files = f.files; packs += f.packs;
+    const more = this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length > 0 || f.more;
+    return { moved, packs, files, more };
+  }
+  // Packs the least recently used current small files until the hot set is down to HOT_LOW of its budget.
+  // Files used within OFFLOAD_DELAY stay. Candidates are packed in path order, so the files of one folder
+  // share packs and a later read of the folder needs few R2 requests. The row keeps its id (the inode
+  // number) and everything but its bytes.
+  async packFiles(prefix) {
+    let files = 0, packs = 0, more = false;
+    const low = this.hotMax * HOT_LOW;
+    for (let round = 0; round < 16; round++) {
+      let need = this.meterOf("hot") - low;
+      if (need <= 0) break;
+      const rows = this.q("SELECT id,path,version,chunks,data FROM files WHERE data IS NOT NULL AND kind='f' AND used<? ORDER BY used LIMIT ?", Date.now() - this.offloadDelay, PACK_ROWS);
+      if (!rows.length) break;
+      const pick = [];
+      for (const r of rows) { if (need <= 0) break; pick.push(r); need -= r.data.byteLength; }
+      pick.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+      const { refs, wrote } = await this.writePack(pick, prefix);
+      packs += wrote;
+      let lost = false;
+      this.ctx.storage.transactionSync(() => {
+        pick.forEach(({ id, version }, i) => {
+          if (!refs[i]) return;
+          // Delete and insert again, as for versions above; the id stays.
+          const row = this.q("SELECT * FROM files WHERE id=? AND version=? AND data IS NOT NULL", id, version)[0];
+          if (!row) { lost = true; return; }
+          const cols = Object.keys(row);
+          this.q("DELETE FROM files WHERE id=?", id);
+          this.q(`INSERT INTO files(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`, ...cols.map((c) => (c === "data" ? null : c === "chunks" ? refs[i].chunks : row[c])));
+          files++;
+        });
+      });
+      if (lost) this.setMeter("gc", 1);
+      more = true;
+    }
+    if (more) more = this.meterOf("hot") > low && this.q("SELECT 1 FROM files WHERE data IS NOT NULL AND kind='f' AND used<? LIMIT 1", Date.now() - this.offloadDelay).length > 0;
+    return { files, packs, more };
+  }
+  // Writes one pack for rows ([{ data, chunks }]) and returns, per row, { h, chunks } (its new chunk list,
+  // JSON) or null for a row left for the next pack. Not stored again: a row that already points into a pack
+  // with the same size (a file that came back into the hot set), content packed recently (PACK_DEDUP_AGE)
+  // and content met earlier in this pack. The pack is recorded in the chunks table before it is written
+  // (live and young), so cleanup can't mark it in between; the caller switches its rows after the write.
+  // A row that changed meanwhile leaves the pack unreferenced, and the next chunk cleanup removes it.
+  async writePack(rows, prefix) {
+    const parts = [], refs = [], byHash = new Map();
+    let size = 0, full = false;
+    for (const r of rows) {
+      const b = new Uint8Array(r.data);
+      const h = hex(await crypto.subtle.digest("SHA-256", b));
+      if (!b.length) { refs.push({ h, chunks: "[]" }); continue; }
+      const c = r.chunks && r.chunks !== "[]" ? JSON.parse(r.chunks) : [];
+      let ref = c.length === 1 && c[0].length === 3 && c[0][1] === b.length ? r.chunks : byHash.get(h) || null;
+      if (!ref) {
+        const old = this.q("SELECT v.chunks FROM versions v JOIN chunks c ON c.key=json_extract(v.chunks,'$[0][0]') WHERE v.hash=? AND v.inline=1 AND v.data IS NULL AND v.chunks!='[]' AND c.dead=0 AND c.at>? LIMIT 1", h, Date.now() - PACK_DEDUP_AGE)[0];
+        if (old && JSON.parse(old.chunks)[0][1] === b.length) ref = old.chunks;
+      }
+      if (!ref && !full) {
+        if (size && size + b.length > PACK_BYTES) full = true;
+        else { ref = { at: size, n: b.length }; parts.push(b); size += b.length; byHash.set(h, ref); }
+      }
+      refs.push(ref ? { h, ref } : null);
+    }
+    let key = null;
+    if (parts.length) {
+      const pack = new Uint8Array(size);
+      for (let i = 0, o = 0; i < parts.length; o += parts[i].length, i++) pack.set(parts[i], o);
+      key = `${prefix}/c/` + hex(await crypto.subtle.digest("SHA-256", pack));
+      if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
+      this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
+      try { await this.env.CHUNKS.put(key, pack); } catch (e) { this.q("UPDATE chunks SET dead=1,at=0 WHERE key=?", key); throw e; }
+      this.st.r2Puts++; this.st.r2PutBytes += size;
+    }
+    return { wrote: parts.length ? 1 : 0, refs: refs.map((x) => x && (x.chunks ? x : { h: x.h, chunks: typeof x.ref === "string" ? x.ref : JSON.stringify([[key, x.ref.n, x.ref.at]]) })) };
   }
   // SQLite bytes in use (pages minus free pages, when the runtime reports them) and the soft limit.
   sqliteUse() {
@@ -632,13 +793,20 @@ export class RemotessdDrive extends DurableObject {
       const ps = this.sql.exec("PRAGMA page_size").toArray()[0], fl = this.sql.exec("PRAGMA freelist_count").toArray()[0];
       if (ps && fl) bytes -= Object.values(ps)[0] * Object.values(fl)[0];
     } catch {}
-    return { sqliteBytes: bytes, sqliteLimit: this.sqliteMax };
+    const hot = this.meterOf("hot");
+    return { sqliteBytes: bytes, sqliteLimit: this.sqliteMax, sqliteTotalLimit: this.sqliteTotal, hotBytes: hot, hotLimit: this.hotMax, metadataBytes: Math.max(bytes - hot, 0) };
   }
   // The soft guard: above the limit, saves and new entries are refused (ENOSPC); reads, deletes, moves
   // and renames still work. Deleting files frees space once their history is moved to R2 or expires.
+  // Only metadata counts (small files' bytes move to R2), unless the hot set is so far over its budget
+  // that SQLite as a whole nears its hard limit; then saves wait for the alarm to pack it.
   full() {
-    const { sqliteBytes, sqliteLimit } = this.sqliteUse();
-    if (sqliteBytes < sqliteLimit) return null;
+    const { sqliteBytes, sqliteLimit, metadataBytes } = this.sqliteUse();
+    if (metadataBytes < sqliteLimit && sqliteBytes < this.sqliteTotal) return null;
+    if (metadataBytes < sqliteLimit) {
+      this.armOffload();
+      return err(507, "ENOSPC", { error: "This drive is moving recently saved small files to storage. Try again in a minute.", index: true, retry: true, sqliteBytes, sqliteLimit });
+    }
     return err(507, "ENOSPC", { error: `This drive's file index is full (${sqliteBytes.toLocaleString("en-US")} of ${sqliteLimit.toLocaleString("en-US")} bytes): it holds too many small files or folders. Delete files you no longer need, or pack many small files into an archive. Reading, deleting and moving files still work.`, index: true, sqliteBytes, sqliteLimit });
   }
   meterOf(k) { const r = this.q("SELECT v FROM meter WHERE k=?", k)[0]; return r ? r.v : 0; }
@@ -664,8 +832,9 @@ export class RemotessdDrive extends DurableObject {
     if (this.meterOf("gc")) {
       const used = new Set();
       for (const t of ["files", "versions"]) {
-        // Includes packed old inline versions (inline=1 with a chunk list), which hold their pack.
-        for (const r of this.q(`SELECT chunks FROM ${t} WHERE kind='f' AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
+        // Packed small files and versions (inline=1 with one [pack, size, offset]) hold their pack.
+        for (const r of this.q(`SELECT DISTINCT json_extract(chunks,'$[0][0]') AS k FROM ${t} WHERE kind='f' AND inline=1 AND chunks!='[]'`)) used.add(r.k);
+        for (const r of this.q(`SELECT chunks FROM ${t} WHERE kind='f' AND inline=0 AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
       }
       for (const r of this.q("SELECT key,at FROM chunks WHERE dead=0")) {
         if (used.has(r.key)) continue;
@@ -792,10 +961,11 @@ export class RemotessdDrive extends DurableObject {
     return { status: 200, ...this.row(path) };
   }
   // Search, v1. Name search matches the last path part of every entry under `path`. Content search
-  // looks only inside files stored inline (up to INLINE bytes) and skips files that look binary.
-  // Both are case-insensitive for ASCII letters only (SQLite's lower()). Content search scans rows
-  // until it has `limit` matches, so on a big drive a rare word means a full scan of the inline files.
-  search({ path, q, mode, limit }) {
+  // looks only inside small files (up to INLINE bytes) and skips files that look binary.
+  // Both are case-insensitive. Content search scans the hot set in SQLite first, then reads packed files
+  // from R2 in path order, one request per run of nearby files in a pack, up to SEARCH_R2_BYTES per
+  // request (`truncated` says there may be more). On a big drive a rare word means a full scan.
+  async search({ path, q, mode, limit }) {
     q = String(q || "");
     if (!q) return err(400, "EINVAL", { error: "q is required" });
     limit = Math.min(Math.max(Number(limit) || 50, 1), 200);
@@ -813,14 +983,26 @@ export class RemotessdDrive extends DurableObject {
     if (mode !== "name" && !truncated) {
       const rows = this.q(`SELECT path,kind,size,version,mtime,data FROM files WHERE inline=1 AND kind='f' AND path>? AND path<?
         AND instr(lower(CAST(data AS TEXT)),?)>0 LIMIT ?`, under[0], under[1], ql, limit * 2);
-      for (const { data, ...r } of rows) {
-        if (results.length >= limit) { truncated = true; break; }
-        const bytes = new Uint8Array(data);
-        if (bytes.subarray(0, 8000).includes(0)) continue; // binary
+      const scan = (r, bytes) => {
+        if (bytes.subarray(0, 8000).includes(0)) return; // binary
         const lines = new TextDecoder().decode(bytes).split("\n");
         const hits = [];
         for (let i = 0; i < lines.length && hits.length < 3; i++) if (lines[i].toLowerCase().includes(ql)) hits.push({ line: i + 1, text: lines[i].slice(0, 200) });
         if (hits.length) results.push({ ...r, match: "content", lines: hits });
+      };
+      for (const { data, ...r } of rows) {
+        if (results.length >= limit) { truncated = true; break; }
+        scan(r, new Uint8Array(data));
+      }
+      let after = under[0], read = 0;
+      while (!truncated && results.length < limit) {
+        if (read >= SEARCH_R2_BYTES) { truncated = true; break; }
+        const page = this.q(`SELECT path,kind,size,version,mtime,chunks FROM files WHERE path>? AND path<? AND inline=1 AND kind='f' AND data IS NULL AND chunks!='[]'
+          ORDER BY path LIMIT 500`, after, under[1]);
+        if (!page.length) break;
+        after = page[page.length - 1].path;
+        const got = await this.readPacked(page.map((r) => { const c = JSON.parse(r.chunks)[0]; return { key: c[0], n: c[1], at: c[2] }; }));
+        page.forEach(({ chunks, ...r }, i) => { read += r.size; if (got[i] && results.length < limit && new TextDecoder().decode(got[i]).toLowerCase().includes(ql)) scan(r, got[i]); });
       }
     }
     return { status: 200, q, path, mode: mode || "both", results, truncated };
@@ -1027,7 +1209,7 @@ export default {
       }
       case "tree": {
         const after = u.searchParams.get("after");
-        return out(await stub.op("tree", { path, after: after ? JSON.parse(after) : null, limit: num(u.searchParams.get("limit")) }));
+        return out(await stub.op("tree", { path, after: after ? JSON.parse(after) : null, limit: num(u.searchParams.get("limit")), data: u.searchParams.get("data") === "1" }));
       }
       case "batch": { // body: 4-byte big-endian header length, JSON header {items:[...]}, then the bytes of
         // inline files back to back; an inline commit item has f.len (its byte count) instead of f.data

@@ -219,7 +219,8 @@ export class AccountDrive extends BaseDrive {
     this.flushUsage();
     const carry = {
       keys: this.sql.exec("SELECT * FROM keys").toArray(),
-      meter: this.sql.exec("SELECT k,v FROM meter WHERE k!='bytes'").toArray(),
+      // bytes and hot (small files' bytes in SQLite) describe the restored data, so they are not carried.
+      meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot')").toArray(),
       acct: this.sql.exec("SELECT k,v FROM acct").toArray(),
     };
     const r = await super.restore(ts);
