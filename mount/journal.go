@@ -120,7 +120,7 @@ type jrec struct {
 	Bar    bool    `json:"bar,omitempty"`  // starts only after the earlier records it depends on (deps)
 	Src    *Meta   `json:"src,omitempty"`  // mvd: the file being moved, as it was at the rename
 	Atime  int64   `json:"atime,omitempty"`
-	Ctime  int64   `json:"ctime,omitempty"` // w: the ctime shown for the save, kept on the drive
+	Ctime  int64   `json:"ctime,omitempty"`  // w: the ctime shown for the save, kept on the drive
 	Target string  `json:"target,omitempty"` // sl: the symlink's target
 
 	srcM   *Meta // mvd: the source, possibly itself still in the journal (for reads)

@@ -21,9 +21,9 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,8 +53,10 @@ import (
 
 const (
 	inlineMax   = 64 << 10
-	readAhead   = 16 // chunks (about 1 MB each)
-	tmpInoStart = 1 << 48 // inode numbers from here up are chosen by clients (see newIno)
+	readAhead   = 16        // chunks (about 1 MB each)
+	rangeBlock  = 128 << 10 // a read at a random offset of an uncached chunk fetches these blocks only
+	rangeFill   = 3         // ranged reads of one chunk after which the whole chunk is fetched
+	tmpInoStart = 1 << 48   // inode numbers from here up are chosen by clients (see newIno)
 	nameMax     = 255
 	// A file's chunk list is one SQLite row on the drive, which caps a file at about 100 GB.
 	maxFileSize = 64 << 30
@@ -697,8 +699,9 @@ type FS struct {
 	lastKnown map[string]map[string]*Meta
 	offline   atomic.Bool
 
-	inflight sync.Map // content name -> chan struct{}
-	alias    sync.Map // drive id -> inode number a file created here got before its first upload
+	inflight  sync.Map // content name -> chan struct{}
+	rangeMiss sync.Map // chunk content name -> *atomic.Int32: ranged reads of it (see readRange)
+	alias     sync.Map // drive id -> inode number a file created here got before its first upload
 
 	missMu     sync.Mutex
 	dirMiss    map[string]int
@@ -1190,6 +1193,68 @@ func (f *FS) fetchChunk(m *Meta, i int) error {
 		f.cache.put(name, b)
 		return nil
 	})
+}
+
+// readRange answers a read at a random offset of a chunk that is not cached: it fetches only the
+// rangeBlock-aligned blocks around the read (one ranged request) and caches them, instead of waiting
+// for the whole chunk (about 1 MB, or 4 MB from other clients). After a few such reads in one chunk
+// the whole chunk is fetched in the background, as the reads are evidently not that sparse.
+func (f *FS) readRange(m *Meta, i int, dest []byte, co int64) (int, error) {
+	name := contentName(m, i)
+	size := m.Chunks[i].Size
+	bs := co &^ (rangeBlock - 1)
+	be := min((co+int64(len(dest))+rangeBlock-1)&^(rangeBlock-1), size)
+	blk := func(b int64) string { return "b" + strconv.FormatInt(b/rangeBlock, 10) + "_" + name }
+	missing := false
+	for b := bs; b < be; b += rangeBlock {
+		if !f.cache.has(blk(b)) {
+			missing = true
+			break
+		}
+	}
+	if missing {
+		f.cnt.misc("rangeMiss", 1)
+		err := f.once(blk(bs)+"-"+strconv.FormatInt(be, 10), func() error {
+			b, _, err := f.api.call("GET", "chunk", url.Values{"k": {m.Chunks[i].Key}, "off": {strconv.FormatInt(bs, 10)}, "len": {strconv.FormatInt(be-bs, 10)}}, nil)
+			if err != nil {
+				return err
+			}
+			if int64(len(b)) != be-bs {
+				return errors.New("short range read")
+			}
+			for x := bs; x < be; x += rangeBlock {
+				f.cache.put(blk(x), b[x-bs:min(x+rangeBlock, be)-bs])
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		if v, _ := f.rangeMiss.LoadOrStore(name, new(atomic.Int32)); v.(*atomic.Int32).Add(1) == rangeFill {
+			go f.fetchChunk(m, i)
+		}
+	} else {
+		f.cnt.hit("block")
+	}
+	n := 0
+	for pos := co; pos < co+int64(len(dest)) && pos < size; {
+		b := pos &^ (rangeBlock - 1)
+		k, ok := f.cache.readAt(blk(b), dest[pos-co:min(b+rangeBlock, co+int64(len(dest)))-co], pos-b)
+		if !ok || k == 0 {
+			// Evicted meanwhile (cache smaller than the working set): take the whole chunk.
+			if err := f.fetchChunk(m, i); err != nil {
+				return n, err
+			}
+			k2, ok2 := f.cache.readAt(name, dest[pos-co:], pos)
+			if !ok2 {
+				return n, errors.New("chunk not readable")
+			}
+			return n + k2, nil
+		}
+		n += k
+		pos += int64(k)
+	}
+	return n, nil
 }
 
 func (f *FS) readHere(dir string) bool { _, ok := f.fileRead.Load(dir); return ok }
@@ -1738,6 +1803,19 @@ func (f *FS) readContent(p string, m *Meta, dest []byte, off int64, seq bool) (i
 		f.pfUse(name)
 		if !f.cache.has(name) {
 			f.cnt.misc("dataMiss", 1)
+			if _, filling := f.inflight.Load(name); !seq && !filling && m.Chunks[i].Size > 2*rangeBlock {
+				cend := min(cstart+m.Chunks[i].Size, end)
+				n, err := f.readRange(m, i, dest[pos-off:cend-off], pos-cstart)
+				if err != nil {
+					return total, err
+				}
+				total += n
+				pos += int64(n)
+				if n == 0 {
+					break
+				}
+				continue
+			}
 			if err := f.fetchChunk(m, i); err != nil {
 				return total, err
 			}
