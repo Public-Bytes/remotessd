@@ -1700,12 +1700,27 @@ func (j *Journal) run() {
 			// Then in order; urgent records (someone waits for them) skip the linger. The scan
 			// stops as soon as nothing more can start, so it stays short while uploads are the
 			// bottleneck.
+			// Once the small-save slots are full, only a bounded stretch of the queue is looked at
+			// for other records: a clone leaves tens of thousands queued, and scanning all of them
+			// every few milliseconds kept the lock from the closes that add to the queue.
+			budget := scanAfterFull
 			for _, r := range j.order[j.head:] {
 				smallFull := j.nInline >= 2000 || j.inBytes >= 32<<20
 				if smallFull && j.nBig >= 4 && j.nOps >= 16 {
 					break
 				}
-				if r.state == jQueued && j.startable(r) && j.admit(r, now, false) {
+				if r.state != jQueued {
+					continue
+				}
+				if smallFull {
+					if budget--; budget < 0 {
+						break
+					}
+					if r.Op == "w" && r.Size <= inlineMax {
+						continue // admit would refuse it
+					}
+				}
+				if j.startable(r) && j.admit(r, now, false) {
 					started = true
 				}
 			}
@@ -1720,6 +1735,10 @@ func (j *Journal) run() {
 		}
 	}
 }
+
+// scanAfterFull is how many queued records the uploader looks at past the point where the small-save
+// slots are full.
+const scanAfterFull = 4096
 
 // admit starts r if a slot is free: up to 16 renames, deletes and attribute changes, 2000 small
 // saves (32 MB) and 4 big ones at a time, and for hot records a further 8, 400 (8 MB) and 2.
