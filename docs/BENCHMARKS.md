@@ -49,7 +49,62 @@ near its owner. The drive service ran on `workers.dev` with the dev configuratio
 
 ### Developer workload (`bench.sh`)
 
-Median of 3 runs on the mount, each on a new drive, and one run on the local disk.
+#### Current mount
+
+One run of the current mount and one of the previous version, back to back on the same client, each
+on a new drive near the client. The client VM was shared with other work; its 1-minute load average
+before each step was 3 to 6 (25 before the current mount's clone), and the clone itself pushes it to
+75–170 while git's 32 checkout workers wait on the mount.
+
+| Step | Previous mount: finish | Current mount: finish | Current mount: fully uploaded | Requests | Sent (after gzip) |
+| --- | --- | --- | --- | --- | --- |
+| `git clone --depth 1` TypeScript | 174 s | 78 s | 209 s | 2,975 | 89 MB |
+| `npm install`, empty `node_modules` | 10.8 s | 10.0 s | 309 s | 1,803 | 146 MB |
+| `npm install` again | 1.4 s | 1.5 s | 38 s | 131 | 16 MB |
+| `git status` | 18.4 s | 3.5 s | 3.6 s | 6 | 0.8 MB |
+| `grep -r`, empty cache | 123 s | 113 s | – | 1,890 | 161 MB received |
+| `grep -r` again | 1.6 s | 1.5 s | – | 0 | 0 |
+| `git status` after a remount, warm cache | 92 s | 12 s | – | 271 | – |
+| the same, again | 1.6 s | 0.8 s | – | – | – |
+| `git status` after a remount, empty cache | 21 s † | 12 s | – | 305 | – |
+| the same, again | 0.9 s | 0.8 s | – | – | – |
+
+† The previous mount had already rewritten the index in the warm-cache step before, so this step did
+not have to.
+
+What changed:
+
+- **The clone finishes more than twice as fast.** The checkout no longer waits for the pack to upload
+  (git rewrites `HEAD` between fetching and checking out, and the new `HEAD.lock` used to wait for the
+  pack), and the time the mount spends on each file's `close()` fell from 9.8 ms to 1.7 ms on average
+  (see below). Most of what is left is git's `index.lock`: its content (3 MB) must be on the drive
+  before `close()` returns, and it shares the 3.8 Mbps link with the clone's upload backlog. That one
+  close took 55 s.
+- **`git status` reads only attributes.** The mount reports the same inode number, modification time
+  and change time (`ctime`) for a file before and after it is uploaded and after a restart, so git no
+  longer re-reads every tracked file and rewrites its 3 MB index the first time. After a remount it
+  fetches the listings of the whole repository in a few large requests (about 12 s for 3,300 folders
+  here) and rewrites nothing.
+
+Time the mount spent per FUSE request during the clone (average; from `bench-<tag>-clone-stats.json`):
+
+| Request | Count | Previous mount | Current mount |
+| --- | --- | --- | --- |
+| `flush` (the `close()` of a written file) | 70,077 | 9.8 ms | 1.7 ms |
+| `create` | 69,763 | 1.3 ms | 0.08 ms |
+| `rename` | 19 | 5.2 ms | 0.6 ms |
+| `getattr` | ~150,000 | 0.03 ms | 0.03 ms |
+| `lookup` | ~143,000 | 0.01 ms | 0.01 ms |
+
+The previous mount's `close()` waited behind its uploader, which rescanned the whole upload queue
+(tens of thousands of records) every few milliseconds while holding the journal lock, and behind
+journal compaction, which rewrote the whole backlog every 64 MB of log. They took about 40% and
+20% of the mount's CPU during the clone. Small files being written are now also kept in memory instead of
+a temporary file each.
+
+#### First measurement
+
+Median of 3 runs of the previous mount, each on a new drive, and one run on the local disk.
 
 | Step | Local disk | Mount: finish | Mount: fully uploaded | Requests | Sent (after gzip) |
 | --- | --- | --- | --- | --- | --- |
@@ -69,18 +124,14 @@ What the numbers say:
 
 - **Finish times are set by the work, not the link.** With write-back, `npm install` returns in about
   twice the local time even though it writes 146 MB over a 3.8 Mbps link.
-- **The clone is the step furthest from local speed** (155–251 s against 9 s). git writes the
-  checkout with 32 parallel workers, and every file creation goes through FUSE and the mount's
-  journal; on this shared, busy VM that per-call cost dominates.
+- **The clone was the step furthest from local speed** (155–251 s against 9 s); see above for what
+  changed.
 - **Fully uploaded times are set by the upload link.** Bytes sent divided by 3.8 Mbps predicts them
   closely: 185 s for the clone (measured 209 s, because uploading starts some seconds into it), 311 s
   for `npm install` (measured 311 s), 35 s for the second install (measured 36–37 s).
-- **`git status` is slow the first time after the files reach the drive.** The file attributes git
-  saved in its index (`.git/index`) no longer match what the mount reports once the files are
-  uploaded, so git re-reads every tracked file to check it and rewrites the index (3 MB). Right after
-  the clone that took 17–58 s. In a separate check after a remount with an empty cache, the first
-  `git status` took 189 s (it also had to download the files), and the next ones took 1.8 s and
-  1.0 s. Expect one slow `git status` in a freshly cloned or freshly mounted repository.
+- **`git status` was slow the first time after the files reached the drive** (17–58 s; 189 s after a
+  remount with an empty cache), because the attributes git saved in its index no longer matched what
+  the mount reported. The current mount keeps them; see above.
 - **Cold reads** are limited by download bandwidth and request round trips: the cold grep fetched
   159 MB in 1,889 requests. Once cached, grep runs from the local cache with no requests.
 
@@ -124,7 +175,8 @@ cloned repository):
 | First listing of a folder not visited yet | p50 61 ms, p95 82 ms |
 | First read of a small file (its folder already listed) | 0.1 ms: small files' contents come with the folder listing |
 | `stat` / listing again, cached | under 0.1 ms, no request |
-| Open plus one 64 KiB read at a random offset of a large file, on a mount started a second before with an empty cache (20 samples, a new mount each) | 100 MB file in ~1.2 MB chunks (as the mount writes them): p50 885 ms, p95 1.3 s. 256 MiB file in 4 MiB chunks: p50 1.17 s, p95 2.3 s |
+| Open plus one 64 KiB read at a random offset of a large file, on a mount started a second before with an empty cache (20 samples, a new mount each) | First measurement: 100 MB file in ~1.2 MB chunks (as the mount writes them): p50 885 ms, p95 1.3 s. 256 MiB file in 4 MiB chunks: p50 1.17 s, p95 2.3 s |
+| The same read, current mount (only the 128 KiB blocks around the offset are fetched) | 40 MB file in ~1.2 MB chunks, written through the mount: p50 420 ms, p95 2.5 s; 466 ms and 1.1 s in a second run while the upload link was busy. The previous mount on the same file and day: p50 735 ms, p95 1.1 s |
 | `cp` of a 1 GiB file (random data) into the mount | `cp` returned after 10.3 s. Upload ran at 3.5 Mbps (110 MB in the first 250 s), so fully uploaded after about 41 minutes on this link; about 3 minutes at 50 Mbps and 45 s at 200 Mbps |
 | First `stat` on a drive idle for 29 minutes (its Durable Object asleep), new connection to an already-open edge | 329 ms, then 50–75 ms |
 
@@ -179,11 +231,15 @@ What the distance changes:
   drive's `where` operation.
 - The files for the random-read test were uploaded through the drive API, not through the mount: the
   100 MB file with the drive's own chunker (the same one the mount uses, chunks of about 1 MB), the
-  256 MiB file in fixed 4 MiB chunks. The timings suggest a cold read fetches the whole chunk that
-  holds the offset, so its time grows with the chunk size and falls with download speed (about 26 Mbps per connection
-  here). The time also includes opening the file on a mount that had just started.
+  256 MiB file in fixed 4 MiB chunks. The previous mount fetched the whole chunk that holds the
+  offset, so its time grew with the chunk size and fell with download speed (about 26 Mbps per
+  connection here). The first measurement also includes opening the file on a mount that had just
+  started; the current mount's measurement times the read alone.
 - The 1 GiB upload was stopped after 250 s; its fully-uploaded time is computed from the measured
   upload rate.
+- A ranged read of a chunk takes R2 about 200–400 ms to start answering from this client (measured
+  with `curl` through the drive's `chunk` API), so a cold random read can't get much below that with
+  this design; the current mount no longer adds the transfer of the rest of the chunk.
 - Requests and bytes are counted by the mount itself. A step's count includes background work that
   ran during it, such as read-ahead.
 
