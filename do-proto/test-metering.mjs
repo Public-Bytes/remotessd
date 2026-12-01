@@ -102,10 +102,10 @@ for (const x of socks) if (x) x.close();
 const b = await account(`metering-b-${run}@example.com`);
 await api("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN_KEY }, body: { email: `metering-b-${run}@example.com`, plan: "tiny" } });
 let last;
-for (let i = 0; i < 40; i++) { last = await d("stat", { path: "/" }, {}, b.session); if (last.status !== 200) break; }
+for (let i = 0; i < 300; i++) { last = await d("stat", { path: "/" }, {}, b.session); if (last.status !== 200) break; }
 ok(last.status === 429 && last.j.errno === "EQUOTA", "drive operations are refused over the limit", last.j);
 const u = await api("GET", "/api/usage", { key: b.session });
-ok(u.status === 200 && u.j.ops >= 25 && u.j.sqliteLimit === 4 * 1024 * 1024, "usage still answers over the limit, with the plan's index limit", u.j);
+ok(u.status === 200 && u.j.ops >= 200 && u.j.sqliteLimit === 4 * 1024 * 1024, "usage still answers over the limit, with the plan's index limit", u.j);
 await api("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN_KEY }, body: { email: `metering-b-${run}@example.com`, plan: "personal" } });
 const u2 = await api("GET", "/api/usage", { key: b.session });
 ok(u2.j.sqliteLimit === 1e9, "Personal's index limit is 1 GB", u2.j.sqliteLimit);

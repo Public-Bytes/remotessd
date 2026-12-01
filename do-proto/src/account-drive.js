@@ -100,8 +100,10 @@ export class AccountDrive extends BaseDrive {
     this.keysById = new Map();
     for (const k of this.sql.exec("SELECT * FROM keys").toArray()) { this.keys.set(k.hash, k); this.keysById.set(k.id, k); }
     this.acct = Object.fromEntries(this.sql.exec("SELECT k,v FROM acct").toArray().map((r) => [r.k, r.v]));
+    // Like the hot set's count (drive.js), the stored total is written with the usage; after a stop before
+    // that write it is counted again.
     const b = this.sql.exec("SELECT v FROM meter WHERE k='bytes'").toArray()[0];
-    this.bytes = b ? b.v : this.recountBytes();
+    this.bytes = b && !this.countsLost ? b.v : this.recountBytes();
     this.month = month();
     const m = this.sql.exec("SELECT v FROM meter WHERE k=?", "ops:" + this.month).toArray()[0];
     this.monthOps = m ? m.v : 0;
@@ -171,6 +173,7 @@ export class AccountDrive extends BaseDrive {
   // Writes the month's usage, and the request total of drive.js when a test cap needs it.
   flushUsage() {
     this.flushDue = false;
+    this.flushCounts();
     this.sql.exec("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", "ops:" + this.month, this.monthOps);
     if (Number.isFinite(this.cap())) this.flushMeter();
   }
@@ -346,8 +349,13 @@ export class AccountDrive extends BaseDrive {
 
   // Storage accounting: the base drive reports every change in stored bytes (saves, history kept, history
   // expired) through billed().
+  // The total is kept in memory and written with the usage (flushCounts()), not on every save.
   billed(d) { this.addBytes(d); }
-  addBytes(d) { if (!d) return; this.bytes += d; this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.bytes); }
+  addBytes(d) { if (!d) return; this.bytes += d; this.countsChanged(); }
+  flushCounts() {
+    if (this.countsDirty) this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.bytes);
+    super.flushCounts();
+  }
   fileSize(path) { const r = this.q("SELECT size,kind FROM files WHERE path=?", path)[0]; return r && r.kind === "f" ? r.size : 0; }
   // A save adds its own size and keeps the old content in history, so overwriting needs room for both
   // (for a big file, only for the chunks that changed).
@@ -366,8 +374,9 @@ export class AccountDrive extends BaseDrive {
     this.flushUsage();
     const carry = {
       keys: this.sql.exec("SELECT * FROM keys").toArray(),
-      // bytes and hot (small files' bytes in SQLite) describe the restored data, so they are not carried.
-      meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot')").toArray(),
+      // bytes, hot (small files' bytes in SQLite), the id marks and the offload mark describe the restored
+      // data, so they are not carried.
+      meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot','idnext','vidnext','offvid')").toArray(),
       acct: this.sql.exec("SELECT k,v FROM acct").toArray(),
     };
     const r = await super.restore(ts);

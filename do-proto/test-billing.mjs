@@ -1,7 +1,8 @@
 // Billing tests against a deployed remoteSSD Worker in dev mode, with the Stripe sandbox (test mode keys only).
-// Usage: BASE=https://... TAIL=tail.jsonl ADMIN_KEY=... STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... \
+// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... \
 //        WEBHOOK_SECRET=whsec_... node test-billing.mjs [all|<test> ...]
-// Sign-in links are read from the Worker log (`wrangler tail --format json > $TAIL`), as in test-accounts.mjs.
+// Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
+// from the Worker log instead (`wrangler tail --format json > $TAIL`), as in test-accounts.mjs.
 //
 // No browser: Checkout is completed the way Checkout's own page does it, through Stripe's payment page API
 // (POST /v1/payment_pages/<session>/init and /confirm with the publishable key) using Stripe's test card tokens
@@ -11,7 +12,7 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { createHmac } from "node:crypto";
 
-const { BASE, TAIL, ADMIN_KEY: ADMIN, STRIPE_SECRET_KEY: SK, STRIPE_PUB_KEY: PK, WEBHOOK_SECRET: WHSEC } = process.env;
+const { BASE, TAIL, TEST_KEY, ADMIN_KEY: ADMIN, STRIPE_SECRET_KEY: SK, STRIPE_PUB_KEY: PK, WEBHOOK_SECRET: WHSEC } = process.env;
 if (!/^sk_test_/.test(SK || "") || !/^pk_test_/.test(PK || "")) { console.error("test-mode Stripe keys only"); process.exit(2); }
 const STATE = process.env.STATE || "billing-test-state.json";
 const VERSION = "2025-03-31.basil";
@@ -54,9 +55,9 @@ async function S(method, path, params, key = SK) {
 
 // Sign-in through the emailed link (read from the Worker log).
 async function signIn(email) {
-  const r = await http("POST", "/api/auth/request", { body: { email } });
+  const r = await http("POST", "/api/auth/request", { body: { email }, headers: TEST_KEY ? { "x-test-key": TEST_KEY } : {} });
   if (r.status !== 200) throw new Error("link request failed " + r.t);
-  let token = null;
+  let token = r.j.testLink ? new URL(r.j.testLink).searchParams.get("token") : null;
   for (let i = 0; i < 40 && !token; i++) {
     const lines = existsSync(TAIL) ? readFileSync(TAIL, "utf8") : "";
     const re = new RegExp(`"to\\\\?":\\\\?"${email.replace(/[.+]/g, "\\$&")}[\\s\\S]*?token=([A-Za-z0-9_-]{43})`, "g");
@@ -199,7 +200,7 @@ const tests = {
   },
 
   // Over the Free limits after falling back: reads still work, only new writes are refused.
-  // Uses the dev-only "tiny" plan (25 operations, 100 KB) through the same set-plan path the webhook uses.
+  // Uses the dev-only "tiny" plan (200 operations, 100 KB) through the same set-plan path the webhook uses.
   async overlimit() {
     const b = await signIn(`bill-b-${run}@example.com`);
     // keepReads: true is what the webhook passes when a paid plan ends.
@@ -212,10 +213,10 @@ const tests = {
     const w1 = await write(b.session, "/c.txt", "new");
     ok(w1.status === 507 && w1.j.errno === "ENOSPC", "a new write is refused: over storage", w1.j);
     ok((await d(b.session, "rm", { path: "/b.bin" }, { method: "POST" })).status === 200, "deleting to get back under the limit is allowed");
-    for (let i = 0; i < 30; i++) await d(b.session, "stat", { path: "/a.bin" });
+    for (let i = 0; i < 300 && (await usage(b.session)).ops <= (await usage(b.session)).opsLimit; i += 10) for (let j = 0; j < 10; j++) await d(b.session, "stat", { path: "/a.bin" });
     const u = await usage(b.session);
     const r = await read(b.session, "/a.bin");
-    ok(u.ops > 25 && r.status === 200, "past the 25-operation limit this month, reads still work (the old plan's allowance)", { ops: u.ops, opsLimit: u.opsLimit, readOpsLimit: u.readOpsLimit });
+    ok(u.ops > u.opsLimit && r.status === 200, "past the tiny plan's operation limit this month, reads still work (the old plan's allowance)", { ops: u.ops, opsLimit: u.opsLimit, readOpsLimit: u.readOpsLimit });
     const w2 = await write(b.session, "/d.txt", "new");
     ok(w2.status === 429 && w2.j.errno === "EQUOTA" && /Reading existing files still works/.test(w2.j.error), "a write past the limit is refused with EQUOTA, saying reads still work", w2.j.error);
     await adm("free");

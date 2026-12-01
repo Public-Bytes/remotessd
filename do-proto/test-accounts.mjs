@@ -1,11 +1,12 @@
 // Accounts, keys and limits tests against a drive Worker deployed in dev mode (wrangler.dev.jsonc).
-// Usage: BASE=https://... TAIL=tail.jsonl ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|feed|restore|expiry]
-// Sign-in links are read from the Worker log (`wrangler tail --format json > $TAIL`), as the dev email sender writes them there.
+// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|feed|restore|expiry]
+// Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
+// from the Worker log (`wrangler tail --format json > $TAIL`), where the dev email sender writes them.
 // VERIFY_SSH=<host> clicks the link for the first account from that host, so its drive is placed near that host.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
-const BASE = process.env.BASE, TAIL = process.env.TAIL, ADMIN = process.env.ADMIN_KEY, DEVKEY = process.env.DRIVE_KEY;
+const BASE = process.env.BASE, TAIL = process.env.TAIL, TEST_KEY = process.env.TEST_KEY, ADMIN = process.env.ADMIN_KEY, DEVKEY = process.env.DRIVE_KEY;
 const STATE = process.env.STATE || "accounts-test-state.json";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let fails = 0;
@@ -37,9 +38,9 @@ async function linkFor(email, after) {
 }
 const seen = [];
 async function signIn(email, viaSsh) {
-  const r = await http("POST", "/api/auth/request", { body: { email } });
-  ok(r.status === 200, `request link for ${email}`, r.j);
-  const token = await linkFor(email, seen);
+  const r = await http("POST", "/api/auth/request", { body: { email }, headers: TEST_KEY ? { "x-test-key": TEST_KEY } : {} });
+  ok(r.status === 200, `request link for ${email}`, r.j && { ok: r.j.ok, expiresIn: r.j.expiresIn });
+  const token = r.j && r.j.testLink ? new URL(r.j.testLink).searchParams.get("token") : await linkFor(email, seen);
   seen.push(token);
   let v;
   if (viaSsh) {
@@ -175,7 +176,8 @@ const tests = {
     const rv = await http("DELETE", `/api/keys/${k.id}`, { key: s });
     ok((await read(k.key, "/reports/q3.txt")).status === 401, "turned-off key: refused", rv.j && rv.j.id);
     const u4 = (await usage(s)).ops;
-    ok(u4 - u3 >= 2 && u4 - u3 <= 3, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
+    // The revoke counts 1 plus the SQLite row it writes (2), the usage call 1.
+    ok(u4 - u3 >= 2 && u4 - u3 <= 5, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
   },
   // Metering: weighted by cost (docs/BILLING.md); a big-file read counts per chunk; feed messages don't count.
   async metering() {
@@ -211,16 +213,16 @@ const tests = {
     const b = await signIn(`b-${run}@example.com`);
     state.b = b; save();
     const p = await http("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN }, body: { email: `b-${run}@example.com`, plan: "tiny" } });
-    ok(p.status === 200 && p.j.ops === 25, "set plan to the dev test plan (25 operations, 100 KB)", p.j);
+    ok(p.status === 200 && p.j.ops === 200, "set plan to the dev test plan (200 operations, 100 KB)", p.j);
     const sp = await write(b.session, "/big.txt", "x".repeat(150_000));
     ok(sp.status === 507 && sp.j.errno === "ENOSPC", "a 150 KB save over the 100 KB storage limit is refused", sp.j);
     let n = 0, last;
-    for (let i = 0; i < 40; i++) { last = await d(b.session, "stat", { path: "/" }); if (last.status !== 200) break; n++; }
+    for (let i = 0; i < 300; i++) { last = await d(b.session, "stat", { path: "/" }); if (last.status !== 200) break; n++; }
     ok(last.status === 429 && last.j.errno === "EQUOTA", `operations refused after the limit (${n} worked)`, last.j);
     const k = (await http("POST", "/api/keys", { key: b.session, body: { name: "x" } })).j;
     ok((await read(k.key, "/x")).status === 429, "every key of the account is refused over the limit");
     const u = await usage(b.session);
-    ok(u.ops >= 25 && u.ops <= 30 && u.opsLimit === 25, "usage shows the limit reached (account calls over the limit count too)", u);
+    ok(u.ops >= 200 && u.ops <= 206 && u.opsLimit === 200, "usage shows the limit reached (account calls over the limit count too)", u);
     ok((await d(state.a.session, "stat", { path: "/" })).status === 200, "another account is not affected");
     await http("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN }, body: { email: `b-${run}@example.com`, plan: "personal" } });
     ok((await d(b.session, "stat", { path: "/" })).status === 200, "after an upgrade to Personal (10M) it works again");

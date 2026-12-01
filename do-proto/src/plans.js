@@ -9,8 +9,9 @@ export const PLANS = {
   personal: { name: "Personal", ops: 10_000_000, storage: 500 * GB, index: 1 * GB, perSeat: false },
   team: { name: "Team", ops: 20_000_000, storage: 1000 * GB, index: 8 * GB, perSeat: true },
 };
-// Only in dev mode: a tiny plan so tests can go over the limit cheaply.
-const DEV_PLANS = { tiny: { name: "Tiny (dev test)", ops: 25, storage: 100_000, index: 4 * 1024 * 1024, perSeat: false } };
+// Only in dev mode: a tiny plan so tests can go over the limit cheaply (signing up a new drive already
+// writes rows worth about 50 operations).
+const DEV_PLANS = { tiny: { name: "Tiny (dev test)", ops: 200, storage: 100_000, index: 4 * 1024 * 1024, perSeat: false } };
 
 export function planFor(env, plan) {
   return PLANS[plan] || (env.DEV === "1" && DEV_PLANS[plan]) || null;
