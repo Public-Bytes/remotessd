@@ -5,7 +5,8 @@
 // - metering: every request that reaches the drive and passes the key check counts once per
 //   calendar month (UTC), including a big-file read, which is one request. Change-feed messages never count.
 //   Over the plan's monthly limit every operation is refused with HTTP 429 EQUOTA.
-// - storage: a running total of file bytes, checked against the plan on every save (HTTP 507 ENOSPC).
+// - storage: a running total of file bytes, current files plus kept history, checked against the plan on
+//   every save (HTTP 507 ENOSPC).
 // The Worker (app.js) hashes the bearer key and passes { h, op, method } as the third argument of op().
 import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
@@ -22,10 +23,11 @@ const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.s
 const MIN_TTL = 300, MAX_TTL = 12 * 3600;
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 // Operations that only read. Every other operation is treated as a write (fail-safe for new ops).
-const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats"]);
+const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted"]);
 // Operations only the Worker's own code or a dev key may use: "where" reports the drive's location,
-// "chunkstored" records a chunk the Worker has just put in R2 (part of a chunk upload or a write).
-const DEV_OPS = new Set(["where"]);
+// "chunkstored" records a chunk the Worker has just put in R2 (part of a chunk upload or a write),
+// "cleanup" runs the history and chunk cleanup now instead of at its next alarm.
+const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker, never counted as billed operations.
@@ -55,7 +57,8 @@ export class AccountDrive extends BaseDrive {
     this.monthOps = m ? m.v : 0;
   }
   recountBytes() {
-    const n = this.sql.exec("SELECT COALESCE(SUM(size),0) AS n FROM files WHERE kind='f'").toArray()[0].n;
+    const n = this.sql.exec("SELECT COALESCE(SUM(size),0) AS n FROM files WHERE kind='f'").toArray()[0].n
+      + this.sql.exec("SELECT COALESCE(SUM(bytes),0) AS n FROM versions").toArray()[0].n;
     this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", n);
     return n;
   }
@@ -115,7 +118,7 @@ export class AccountDrive extends BaseDrive {
       case "batch": { const bad = (a.items || []).map((it) => norm(it && it.path)).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
       case "mv": return !inScope(s, a.path) ? deny(a.path) : !inScope(s, a.to) ? deny(a.to) : null;
       case "stat": case "list": case "tree": return inScope(s, a.path) || ancestorOf(a.path, s) ? null : deny(a.path);
-      case "search": if (ancestorOf(a.path, s)) { a.path = s; return null; } return inScope(s, a.path) ? null : deny(a.path);
+      case "search": case "deleted": if (ancestorOf(a.path, s)) { a.path = s; return null; } return inScope(s, a.path) ? null : deny(a.path);
       default: return inScope(s, a.path) ? null : deny(a.path);
     }
   }
@@ -138,7 +141,11 @@ export class AccountDrive extends BaseDrive {
       if (q) return q;
     }
     if (d) return d;
+    a.by = k.id || k.kind;
     const r = await super.op(name, a);
+    if (r.status === 200 && (name === "versions" || name === "deleted")) {
+      for (const v of [r.current, ...(r.versions || []), ...(r.files || [])]) if (v && v.by) v.byName = this.keyName(v.by);
+    }
     // A listing of a folder above the key's folder shows only the way down to it.
     if ((name === "list" || name === "tree") && k.scope && r.status === 200 && ancestorOf(a.path, k.scope)) {
       r.entries = r.entries.filter((e) => k.scope === e.path || k.scope.startsWith(e.path + "/") || e.path.startsWith(k.scope + "/"));
@@ -187,30 +194,23 @@ export class AccountDrive extends BaseDrive {
     for (const ws of this.ctx.getWebSockets()) { try { if ((ws.deserializeAttachment() || {}).kid === kid) ws.close(4001, "key turned off"); } catch {} }
   }
 
-  // Storage accounting around the base drive's writes.
+  keyName(id) { const k = this.keysById.get(id); return k ? (k.kind === "session" ? "signed-in session" : k.name) : id === "dev" ? "dev key" : null; }
+  chunkPrefix() { return this.acct.drive || this.name; }
+
+  // Storage accounting: the base drive reports every change in stored bytes (saves, history kept, history
+  // expired) through billed().
+  billed(d) { this.addBytes(d); }
   addBytes(d) { if (!d) return; this.bytes += d; this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.bytes); }
   fileSize(path) { const r = this.q("SELECT size,kind FROM files WHERE path=?", path)[0]; return r && r.kind === "f" ? r.size : 0; }
+  // A save adds its own size and keeps the old content in history, so overwriting needs room for both
+  // (for a big file, only for the chunks that changed).
   commit(path, f, o) {
-    const delta = (f.size || 0) - this.fileSize(path);
+    const delta = (f.size || 0) - this.fileSize(path) + this.archiveCost(path, f.chunks || []);
     const lim = this.limits();
     if (delta > 0 && this.bytes + delta > lim.storage) {
-      return err(507, "ENOSPC", `Storage limit reached: ${lim.storage.toLocaleString("en-US")} bytes on the ${lim.planName} plan.`, { limit: lim.storage, used: this.bytes });
+      return err(507, "ENOSPC", `Storage limit reached: ${lim.storage.toLocaleString("en-US")} bytes on the ${lim.planName} plan (including file history kept for 30 days).`, { limit: lim.storage, used: this.bytes });
     }
-    const r = super.commit(path, f, o);
-    if (r.status === 200) this.addBytes(delta);
-    return r;
-  }
-  remove(path, ifVersion, cid) {
-    const size = this.fileSize(path);
-    const r = super.remove(path, ifVersion, cid);
-    if (r.status === 200) this.addBytes(-size);
-    return r;
-  }
-  rename(from, to, cid) {
-    const size = from !== to ? this.fileSize(to) : 0;
-    const r = super.rename(from, to, cid);
-    if (r.status === 200) this.addBytes(-size);
-    return r;
+    return super.commit(path, f, o);
   }
   // A restore rolls back the whole SQLite database, which would bring back turned-off keys and old usage.
   // So the current keys, usage and account settings are returned to the Worker, which writes them back
