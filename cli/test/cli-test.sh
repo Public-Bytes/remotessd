@@ -53,6 +53,27 @@ check "search content" 0 $CLI search --path $D world; expect "search shows file:
 check "search --in name" 0 $CLI search --path $D --in name new; expect "name hit" 'grep -qx "$D/new.txt" $T/out'
 check "search with no hit exits 3" 3 $CLI search --path $D zzzzqqq
 check "search --json" 0 $CLI search --json --path $D hello
+# File history: versions, old reads, revert, delete and undelete.
+for x in one two three; do echo $x | $CLI put $D/hist.txt > /dev/null; done
+check "versions" 0 $CLI versions $D/hist.txt; expect "versions lists current v3 and two older" 'grep -q "^current *v3" $T/out && [ "$(grep -c "^[0-9]" $T/out)" -eq 2 ]'
+check "versions --json" 0 $CLI versions --json $D/hist.txt
+VID1=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).versions.find((v) => v.version === 1).vid)' $T/out 2>/dev/null)
+check "cat --version 1" 0 $CLI cat --version 1 $D/hist.txt; expect "old content" '[ "$(cat $T/out)" = one ]'
+check "cat -v --vid" 0 $CLI cat -v --vid "$VID1" $D/hist.txt; expect "old content and its version" '[ "$(cat $T/out)" = one ] && grep -qx "version 1" $T/err'
+check "cat --version that never existed exits 3" 3 $CLI cat --version 99 $D/hist.txt
+check "cat --version non-number exits 2" 2 $CLI cat --version x $D/hist.txt
+check "revert with a stale --if-unchanged exits 4" 4 $CLI revert --if-unchanged 1 $D/hist.txt "$VID1"
+check "revert" 0 $CLI revert --if-unchanged 3 $D/hist.txt "$VID1"; expect "revert makes version 4" 'grep -qx "version 4" $T/out && [ "$($CLI cat $D/hist.txt)" = one ]'
+check "versions after revert" 0 $CLI versions $D/hist.txt; expect "current is a restore" 'grep -q "^current *v4 .*restore$" $T/out'
+check "revert an unknown vid exits 3" 3 $CLI revert $D/hist.txt 999999999
+check "undelete an existing file exits 4" 4 $CLI undelete $D/hist.txt
+check "rm history file" 0 $CLI rm $D/hist.txt
+check "deleted" 0 $CLI deleted $D; expect "deleted lists the file" 'grep -q " $D/hist.txt$" $T/out'
+check "deleted --json" 0 $CLI deleted --json $D; expect "json has the last version" 'grep -q "\"version\": 4" $T/out'
+check "versions of a deleted file" 0 $CLI versions $D/hist.txt; expect "tombstone and no current" 'grep -q "deleted$" $T/out && ! grep -q "^current" $T/out'
+check "undelete" 0 $CLI undelete $D/hist.txt; expect "undelete brings the content back" '[ "$($CLI cat $D/hist.txt)" = one ]'
+check "deleted after undelete" 0 $CLI deleted $D; expect "file no longer listed" '! grep -q "hist.txt" $T/out'
+check "undelete with nothing to bring back exits 3" 3 $CLI undelete $D/never.txt
 check "mv file" 0 $CLI mv $D/new.txt $D/x/renamed.txt
 check "mv missing exits 3" 3 $CLI mv $D/new.txt $D/x/again.txt
 check "mv folder" 0 $CLI mv $D/x $D/z; expect "moved folder content" '$CLI cat $D/z/renamed.txt >/dev/null 2>&1'

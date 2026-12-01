@@ -22,7 +22,10 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["delete", "list_files", "make_folder", "move", "read_file", "safe_write_file", "search", "write_file"]), "tools/list has the 8 tools", tools.join(","));
+ok(JSON.stringify(tools) === JSON.stringify(["delete", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+  "restore_version", "safe_write_file", "search", "undelete_file", "write_file"]), "tools/list has the 13 tools", tools.join(","));
+const listed = (await client.listTools()).tools;
+ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
 // ---- The person writes notes.md (here through the CLI); an agent reads it over MCP and adds a line.
 const dir = "/mcptest-" + Date.now();
@@ -76,6 +79,33 @@ ok(!(await call("delete", { path: `${dir}/c/data.txt` })).isError, "delete remov
 ok(!(await call("delete", { path: `${dir}/c` })).isError, "delete removes an empty folder");
 const gone = await call("read_file", { path: `${dir}/c/data.txt` });
 ok(gone.isError && /ENOENT/.test(gone.text), "read_file of a deleted file says not found");
+
+// ---- History: versions, old reads, restore, delete and undelete.
+const h = `${dir}/hist.txt`;
+for (const t of ["one", "two", "three"]) await call("write_file", { path: h, content: t });
+const lv = await call("list_versions", { path: h });
+const vid1 = Number((lv.text.match(/^(\d+)\tv1\t/m) || [])[1]);
+ok(!lv.isError && /now at version 3/.test(lv.text) && /\tv2\t/.test(lv.text) && vid1 > 0, "list_versions lists the older versions", lv.text.split("\n")[0]);
+const rv = await call("read_version", { path: h, version: 2 });
+ok(!rv.isError && rv.text.endsWith("\n---\ntwo") && /version 2/.test(rv.text), "read_version by version number");
+const rv2 = await call("read_version", { path: h, vid: vid1 });
+ok(!rv2.isError && rv2.text.endsWith("\n---\none"), "read_version by vid");
+ok((await call("read_version", { path: h, version: 99 })).isError, "read_version of a missing version fails");
+ok((await call("read_version", { path: h })).isError, "read_version needs vid or version");
+const rsStale = await call("restore_version", { path: h, vid: vid1, expected_version: 2 });
+ok(rsStale.isError && /conflict/.test(rsStale.text), "restore_version refuses a stale expected_version");
+const rs = await call("restore_version", { path: h, vid: vid1, expected_version: 3 });
+ok(!rs.isError && /version 4/.test(rs.text), "restore_version saves the old content as a new version", rs.text);
+ok(cli("cat", h) === "one", "restored content shows up for the person");
+ok(/restore/.test((await call("list_versions", { path: h })).text.split("\n")[0]), "list_versions marks the restore");
+ok((await call("undelete_file", { path: h })).isError, "undelete_file refuses an existing file");
+await call("delete", { path: h });
+const ld = await call("list_deleted", { path: dir });
+ok(!ld.isError && ld.text.includes(`\t${h}`), "list_deleted lists the deleted file");
+ok(/deleted now/.test((await call("list_versions", { path: h })).text), "list_versions of a deleted file");
+const ud = await call("undelete_file", { path: h });
+ok(!ud.isError && cli("cat", h) === "one", "undelete_file brings the file back", ud.text);
+ok((await call("undelete_file", { path: `${dir}/never.txt` })).isError, "undelete_file with nothing to bring back fails");
 
 // ---- Wrong key: refused with HTTP 401 invalid_token before any tool runs (as the MCP authorization spec requires).
 const bad = new Client({ name: "bad", version: "1" });

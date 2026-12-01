@@ -127,6 +127,49 @@ def test_search(d, base):
         d.search("", path=base)
 
 
+def test_history(d, base):
+    p = f"{base}/hist.txt"
+    for t in ("one", "two", "three"):
+        d.write(p, t)
+    h = d.versions(p)
+    assert h["path"] == p and h["current"]["version"] == 3
+    assert [v["version"] for v in h["versions"]] == [2, 1] and not any(v["deleted"] for v in h["versions"])
+    vid1 = h["versions"][1]["vid"]
+    assert d.versions(p, limit=1)["versions"][0]["version"] == 2
+    assert d.read_version(p, version=2) == b"two"
+    assert d.read_version(p, vid=vid1) == b"one"
+    with pytest.raises(NotFound):
+        d.read_version(p, version=99)
+    with pytest.raises(ValueError):
+        d.read_version(p)
+    with pytest.raises(Conflict):
+        d.revert(p, vid1, if_version=2)
+    e = d.revert(p, vid1, if_version=3)
+    assert e.version == 4 and d.read_text(p) == "one"
+    assert d.versions(p)["current"]["how"] == "restore"
+    with pytest.raises(Conflict):
+        d.undelete(p)  # the file exists
+    d.delete(p)
+    gone = [f for f in d.deleted(base) if f["path"] == p]
+    assert len(gone) == 1 and gone[0]["version"] == 4 and gone[0]["size"] == 3
+    h = d.versions(p)
+    assert h["current"] is None and h["versions"][0]["deleted"] and h["versions"][0]["how"] == "delete"
+    assert d.undelete(p).size == 3 and d.read_text(p) == "one"
+    assert all(f["path"] != p for f in d.deleted(base))
+    with pytest.raises(NotFound):
+        d.undelete(f"{base}/never.txt")
+
+
+def test_revert_brings_back_a_deleted_file(d, base):
+    p = f"{base}/rev.txt"
+    d.write(p, "keep me")
+    d.write(p, "second")
+    d.delete(p)
+    vid = next(v["vid"] for v in d.versions(p)["versions"] if v["version"] == 1)
+    d.revert(p, vid)
+    assert d.read_text(p) == "keep me"
+
+
 def test_big_file(d, base, tmp_path):
     data = os.urandom(9 * 1024 * 1024 + 12345)  # 3 chunks
     e = d.write(f"{base}/big.bin", data)
