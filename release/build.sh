@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Builds release files for remotessd-mount (linux amd64 and arm64) into a folder laid out like the
+# release host:
+#   <out>/install.sh
+#   <out>/mount/latest                       the newest version, e.g. "0.1.0"
+#   <out>/mount/<version>/remotessd-mount-linux-<arch>
+#   <out>/mount/<version>/SHA256SUMS
+# usage: release/build.sh <version> [out]   (out defaults to ./dist/releases)
+#
+# The build is reproducible: pure Go (CGO off), -trimpath, no VCS stamp and an empty build id, so the
+# same source and Go version give byte-identical binaries. Set GO to choose the Go toolchain.
+set -euo pipefail
+VERSION=${1:?usage: release/build.sh <version> [out]}
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "version must look like 1.2.3" >&2; exit 2; }
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=$(mkdir -p "${2:-$ROOT/dist/releases}" && cd "${2:-$ROOT/dist/releases}" && pwd)
+GO=${GO:-go}
+DIR="$OUT/mount/$VERSION"
+mkdir -p "$DIR"
+for arch in amd64 arm64; do
+  (cd "$ROOT/mount" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch GOFLAGS=-mod=readonly \
+    "$GO" build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X main.version=$VERSION" \
+    -o "$DIR/remotessd-mount-linux-$arch" .)
+done
+(cd "$DIR" && sha256sum remotessd-mount-linux-* > SHA256SUMS)
+printf '%s\n' "$VERSION" > "$OUT/mount/latest"
+cp "$ROOT/release/install.sh" "$OUT/install.sh"
+cat "$DIR/SHA256SUMS"
+echo "release files in $OUT"

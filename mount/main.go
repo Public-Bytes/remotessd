@@ -2954,6 +2954,9 @@ func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, 
 
 // ---------- main ----------
 
+// version is set at release build time with -ldflags "-X main.version=<v>".
+var version = "dev"
+
 func main() {
 	mnt := flag.String("mount", "", "mount point")
 	cacheDir := flag.String("cache", "/var/cache/remotessd", "cache directory")
@@ -2974,7 +2977,12 @@ func main() {
 	drainWait := flag.Duration("drain-timeout", 2*time.Minute, "on unmount, how long to wait for pending uploads")
 	status := flag.Bool("status", false, "print the status of the mount using -cache, and exit")
 	syncNow := flag.Bool("sync", false, "wait (up to -drain-timeout) until the mount using -cache has uploaded everything, and exit")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("remotessd-mount", version)
+		return
+	}
 	if *status || *syncNow {
 		os.Exit(statusCmd(*cacheDir, *syncNow, *drainWait))
 	}
@@ -3047,6 +3055,14 @@ func main() {
 		f.mu.Unlock()
 		json.NewEncoder(w).Encode(s)
 	})
+	// Listen before writing status.json, so "-stats 127.0.0.1:0" (any free port) records the real address.
+	statsLn, err := net.Listen("tcp", *statsAddr)
+	if err != nil {
+		log.Printf("stats endpoint %s: %v", *statsAddr, err)
+	} else {
+		*statsAddr = statsLn.Addr().String()
+		go func() { log.Printf("stats endpoint: %v", http.Serve(statsLn, nil)) }()
+	}
 	if f.j != nil {
 		http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(f.j.status()) })
 		http.HandleFunc("/sync", func(w http.ResponseWriter, r *http.Request) {
@@ -3061,11 +3077,6 @@ func main() {
 			s["stats"], s["mount"], s["pid"], s["live"] = *statsAddr, *mnt, os.Getpid(), f.live.Load()
 		})
 	}
-	go func() {
-		if err := http.ListenAndServe(*statsAddr, nil); err != nil {
-			log.Printf("stats endpoint %s: %v", *statsAddr, err)
-		}
-	}()
 
 	t := *ttl
 	srv, err := fs.Mount(*mnt, f.root, &fs.Options{
