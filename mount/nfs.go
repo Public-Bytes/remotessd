@@ -44,16 +44,19 @@ type nfsFS struct {
 	raw  fuse.RawFileSystem
 	mu   sync.Mutex
 	open map[string]*nfsOpen // files open for writing, by path
+	rd   map[string]*nfsOpen // files open for reading, by path: one handle across READ calls, so
+	// the node sees sequential reads as such
 }
 
 type nfsOpen struct {
 	id, fh uint64
 	used   time.Time
+	ver    [3]uint64 // size and mtime when a read handle was opened: a newer version needs a new handle
 }
 
 func newNFSFS(f *FS, ttl time.Duration) *nfsFS {
 	raw := fs.NewNodeFS(f.root, &fs.Options{EntryTimeout: &ttl, AttrTimeout: &ttl, NullPermissions: true, UID: f.uid, GID: f.gid})
-	x := &nfsFS{f: f, raw: raw, open: map[string]*nfsOpen{}}
+	x := &nfsFS{f: f, raw: raw, open: map[string]*nfsOpen{}, rd: map[string]*nfsOpen{}}
 	go x.reap()
 	return x
 }
@@ -115,6 +118,12 @@ func (x *nfsFS) release(p string) {
 			delete(x.open, k)
 		}
 	}
+	for k, h := range x.rd {
+		if k == p || strings.HasPrefix(k, p+"/") || p == "/" {
+			hs = append(hs, h)
+			delete(x.rd, k)
+		}
+	}
 	x.mu.Unlock()
 	for _, h := range hs {
 		x.raw.Release(nil, &fuse.ReleaseIn{InHeader: x.hdr(h.id), Fh: h.fh})
@@ -126,6 +135,11 @@ func (x *nfsFS) reap() {
 		x.mu.Lock()
 		var idle []string
 		for k, h := range x.open {
+			if time.Since(h.used) > nfsIdleClose {
+				idle = append(idle, k)
+			}
+		}
+		for k, h := range x.rd {
 			if time.Since(h.used) > nfsIdleClose {
 				idle = append(idle, k)
 			}
@@ -206,7 +220,7 @@ func (x *nfsFS) Open(p string) (billy.File, error) { return x.OpenFile(p, os.O_R
 
 func (x *nfsFS) OpenFile(p string, flag int, perm os.FileMode) (billy.File, error) {
 	p = clean(p)
-	id, _, err := x.walk(p)
+	id, attr, err := x.walk(p)
 	if err == nil && flag&os.O_CREATE != 0 && flag&os.O_EXCL != 0 {
 		return nil, os.ErrExist
 	}
@@ -252,11 +266,26 @@ func (x *nfsFS) OpenFile(p string, flag int, perm os.FileMode) (billy.File, erro
 	if h != nil {
 		return &nfsFile{x: x, name: p, id: h.id, fh: h.fh, kept: true}, nil
 	}
+	ver := [3]uint64{attr.Size, attr.Mtime, uint64(attr.Mtimensec)}
+	x.mu.Lock()
+	if r := x.rd[p]; r != nil && r.id == id && r.ver == ver {
+		r.used = time.Now()
+		x.mu.Unlock()
+		return &nfsFile{x: x, name: p, id: id, fh: r.fh, kept: true}, nil
+	}
+	x.mu.Unlock()
 	var out fuse.OpenOut
 	if st := x.raw.Open(nil, &fuse.OpenIn{InHeader: x.hdr(id), Flags: syscall.O_RDONLY}, &out); !st.Ok() {
 		return nil, errOf(st)
 	}
-	return &nfsFile{x: x, name: p, id: id, fh: out.Fh}, nil
+	x.mu.Lock()
+	old := x.rd[p]
+	x.rd[p] = &nfsOpen{id: id, fh: out.Fh, used: time.Now(), ver: ver}
+	x.mu.Unlock()
+	if old != nil {
+		x.raw.Release(nil, &fuse.ReleaseIn{InHeader: x.hdr(old.id), Fh: old.fh})
+	}
+	return &nfsFile{x: x, name: p, id: id, fh: out.Fh, kept: true}, nil
 }
 
 func (x *nfsFS) Stat(p string) (os.FileInfo, error) { return x.Lstat(p) }
@@ -438,6 +467,7 @@ func (f *nfsFile) ReadAt(p []byte, off int64) (int, error) {
 	b, st := res.Bytes(p)
 	n := copy(p, b)
 	res.Done()
+	f.x.f.cnt.misc("nfsReadBytes", int64(n))
 	if !st.Ok() {
 		return n, errOf(st)
 	}
@@ -643,7 +673,7 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 		// locallocks: locks work between programs on this computer only, as on Linux. noresvport: a
 		// user can't bind the reserved ports the client would otherwise use.
 		opts := "vers=3,tcp,port=" + strconv.Itoa(port) + ",mountport=" + strconv.Itoa(port) +
-			",noresvport,locallocks,hard,intr,rsize=1048576,wsize=1048576,readahead=16,dsize=65536" +
+			",noresvport,locallocks,hard,intr,rsize=1048576,wsize=1048576,readahead=4,dsize=65536" +
 			",acregmin=" + ac + ",acregmax=" + ac + ",acdirmin=" + ac + ",acdirmax=" + ac
 		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", mnt).CombinedOutput()
 		if e != nil {

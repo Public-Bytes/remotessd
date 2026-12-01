@@ -707,6 +707,7 @@ type FS struct {
 	batch       *Batcher
 	j           *Journal // write-back journal; nil = every close waits for the drive
 	exclAsync   bool
+	nfs         bool // served over NFS (macOS): reads carry no process, see Read
 	lockBarrier bool
 	ttl         time.Duration
 
@@ -2636,7 +2637,15 @@ func (n *node) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int6
 	}
 	seq := off == 0 || off == h.lastEnd
 	p := n.path()
-	if off == 0 {
+	if n.f.nfs {
+		// Over NFS, Finder's previews and Quick Look read the start (or end) of every file shown, and
+		// the server can't tell them from a program reading whole files. So read-ahead, in the file
+		// and in its folder, starts only once a file is read sequentially past its first chunks.
+		seq = off > 0 && off == h.lastEnd
+		if seq && off >= 2*cdcMax {
+			n.f.noteRead(p)
+		}
+	} else if off == 0 {
 		n.f.noteRead(p)
 	}
 	k, err := n.f.readContent(p, h.m, dest, off, seq)
@@ -3099,7 +3108,7 @@ func main() {
 		batch: newBatcher(api, cnt, *batchMax), treeRoots: map[string]bool{}, rdSeen: map[string]bool{}, treeMax: *treeMax,
 		pfq: newWorkQ(*pfWorkers), pfDone: map[string]bool{}, pfAll: map[string]bool{}, pfBase: *pfBase}
 	f.root = &node{f: f}
-	f.exclAsync, f.lockBarrier, f.ttl = *exclAsync, *lockBarrier, *ttl
+	f.exclAsync, f.lockBarrier, f.ttl, f.nfs = *exclAsync, *lockBarrier, *ttl, *nfsMode
 	if *writeBack {
 		// Replays a journal left by the last run (crash or unmount with uploads pending) before
 		// serving; its uploads continue in the background.
