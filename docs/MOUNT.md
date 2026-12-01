@@ -27,9 +27,14 @@ across computers:
   hold the same lock. git's "index.lock exists" message works between computers.
 - A lock file's content is on the drive before `close()` returns.
 - When a lock file is renamed into place (`index.lock` to `index`), the rename on your computer
-  returns at once. On the drive it waits until everything you changed before it is uploaded. Until
-  then the drive still holds the lock file, so other computers see the lock as held. They never see a
-  ref or index that names objects that aren't on the drive yet.
+  returns at once. On the drive it waits only for what it depends on, and goes ahead of other
+  uploads:
+  - in a git repository, the objects and refs written before it in the same repository (a
+    `config.lock` waits for nothing else). Other computers never see a ref or index that names
+    objects that aren't on the drive yet;
+  - for any other lock file, the changes made before it in the lock's folder and below.
+
+  Until then the drive still holds the lock file, so other computers see the lock as held.
 - Taking the same lock again on your computer waits until the drive has the earlier rename.
 
 Other files created with `O_EXCL` are checked against the drive when they upload. If another
@@ -42,7 +47,15 @@ drive at create time instead (slower: one round trip per file).
 A save is sent after a short wait: 20 ms, or 300 ms when the same file was saved in the last half
 second (so a file saved over and over is uploaded once). Other computers learn about it from the
 change feed as soon as the drive has it. Changes to different files upload in parallel, in any
-order. Changes to the same file or name reach the drive in the order you made them.
+order. Changes to the same file or name reach the drive in the order you made them, and a new
+folder reaches it before a rename or delete inside it.
+
+Small changes go ahead of a backlog. When a program writes many files at once (a clone, an unpack,
+`npm install`), its changes queue up and upload in the order they were made. A save of up to 4 MB,
+or a rename, delete or new folder, from a program that made at most 32 changes in the last second
+(an editor, a shell, a single `git commit`) is sent ahead of that queue, together with anything it
+has to follow by the rules above. So is anything a program waits for (a lock file, `fsync` of a
+lock file, `sync`).
 
 A file saved the way editors save (write a temporary file, then rename it over the original) reaches
 other computers as a new file, as it would on a local disk: a program there that has the old file open
@@ -67,6 +80,6 @@ error.
 | --- | --- | --- |
 | `-writeback` | on | Journal changes and upload in the background. Off: every change waits for the drive. |
 | `-excl-async` | on | Exclusive creates of files other than `*.lock` are checked at upload. |
-| `-lock-barrier` | on | A lock file's rename reaches the drive only after everything before it. |
+| `-lock-barrier` | on | A lock file's rename reaches the drive only after the changes it depends on (see Lock files). |
 | `-close-fsync` | off | `close()` also waits for the journal fsync (safe against power cuts at every close, slower). |
 | `-drain-timeout` | 2m | On unmount, how long to wait for pending uploads. They resume at the next mount either way. |

@@ -12,6 +12,7 @@ t writeback-smoke "$T/writeback-smoke.sh" "s$R"
 t git-lock "$T/git-lock.sh"
 t sqlite python3 "$T/sqlite.py" "$MOUNT_A/sqlite-$R"
 t conflict "$T/conflict.sh"
+t merge "$T/merge.sh"
 t visibility python3 "$T/visibility.py" "$MOUNT_A/vis-$R" "$MOUNT_B/vis-$R" 40
 t atomic-save python3 "$T/atomic-save.py" "$MOUNT_A/atomic-$R" "$MOUNT_B/atomic-$R" 500 2
 for s in 4 10 20; do t "crash-$s" "$T/crash.sh" "$s"; done

@@ -1,9 +1,10 @@
-# usage: visibility.py <dir on mount A> <same dir on mount B> [rounds]
+# usage: visibility.py <dir on mount A> <same dir on mount B> [rounds] [timeout seconds, default 10]
 # Saves a file on A and measures how long until B reads the new content. The same three files are
 # rewritten, so B has them cached and must learn about the change from the change feed.
 import os, sys, time
 a, b = sys.argv[1], sys.argv[2]
 n = int(sys.argv[3]) if len(sys.argv) > 3 else 40
+limit = float(sys.argv[4]) if len(sys.argv) > 4 else 10
 os.makedirs(a, exist_ok=True)
 lat = []; missed = 0
 for i in range(n):
@@ -17,8 +18,8 @@ for i in range(n):
                 if f.read() == "version %d\n" % i: break
         except FileNotFoundError:
             pass
-        if time.time() - t0 > 10:
-            print("not seen in 10 s:", i); missed += 1; break
+        if time.time() - t0 > limit:
+            print("not seen in %g s:" % limit, i); missed += 1; break
         time.sleep(0.005)
     lat.append((time.time() - t0) * 1000)
     time.sleep(0.3)
