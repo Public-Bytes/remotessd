@@ -361,7 +361,9 @@ app.whenReady().then(() => {
       menu: () => buildMenu().items.map((i) => ({ label: i.label, enabled: i.enabled, type: i.type })),
       popupMenu: () => { win.show(); win.focus(); (globalThis.__rssdMenu = buildMenu()).popup({ window: win, x: 40, y: 40 }); },
       closeMenu: () => globalThis.__rssdMenu?.closePopup(win), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut,
-      answerDialog: (n) => answerDialog?.(n), loginItem: (on) => { if (on !== undefined) autostart.set(on); return autostart.enabled(); } };
+      answerDialog: (n) => answerDialog?.(n),
+      // Sign in with an existing drive key, without the web page (a locked Mac screen stops the renderer).
+      useKey: ({ key, drive }) => { account = { origin: ORIGIN, key, id: null, name: `Desktop: ${os.hostname()}`, drive }; const where = keyStore.save(keyFile, account); doMount(); return where; }, loginItem: (on) => { if (on !== undefined) autostart.set(on); return autostart.enabled(); } };
   }
 });
 app.on("window-all-closed", () => {}); // stay in the tray

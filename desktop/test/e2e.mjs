@@ -81,7 +81,8 @@ if (process.getuid?.() === 0) args.push("--no-sandbox"); // Chromium's OS sandbo
 const shot = (win, path) => win.screenshot({ path, timeout: 8000 }).catch((e) => console.log("screenshot skipped:", e.message.split("\n")[0]));
 const appPath = process.env.APP_PATH;
 const appProc = await electron.launch({
-  args: appPath ? [] : args, timeout: 60000,
+  // A locked or sleeping Mac screen occludes the window; keep its renderer running anyway.
+  args: [...(appPath ? [] : args), ...(MAC ? ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"] : [])], timeout: 60000,
   executablePath: appPath ? join(appPath, "Contents", "MacOS", "remoteSSD") : require(join(here, "../node_modules/electron")),
   env: { ...process.env, REMOTESSD_APP_ORIGIN: APP, REMOTESSD_DESKTOP_TEST: "1", REMOTESSD_MOUNT_DIR: MOUNT, HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), REMOTESSD_NO_UPDATES: "1" },
