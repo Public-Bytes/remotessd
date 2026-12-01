@@ -739,6 +739,10 @@ func nfsMounted(mnt string) bool {
 		return false
 	}
 	abs, _ := filepath.Abs(mnt)
+	// The mount table names the real path (/var is /private/var); resolve the parent, not the mount.
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		abs = filepath.Join(dir, filepath.Base(abs))
+	}
 	for _, l := range strings.Split(string(out), "\n") {
 		if strings.Contains(l, " on "+abs+" (") {
 			return true

@@ -17,8 +17,11 @@ const unescapeMnt = (s) => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharC
 // would hang a stat until the server is back.
 function isMounted(dir) {
   if (mac) {
+    // The mount table names the real path (/var is /private/var); resolve the parent, not the mount.
+    let real = dir;
+    try { real = path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir)); } catch {}
     const r = spawnSync("/sbin/mount", [], { encoding: "utf8", timeout: 5000 });
-    return (r.stdout || "").split("\n").some((l) => l.includes(` on ${dir} (`));
+    return (r.stdout || "").split("\n").some((l) => l.includes(` on ${dir} (`) || l.includes(` on ${real} (`));
   }
   try { return fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").some((l) => unescapeMnt(l.split(" ")[4] || "") === dir); }
   catch { return false; }
