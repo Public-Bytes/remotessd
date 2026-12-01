@@ -59,7 +59,7 @@ A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a 
 | 429 | `EQUOTA` | The drive's request limit is reached. |
 | 500 | `EIO` | Server error. Reads are safe to retry. For a write that failed with 5xx, `stat` the file before you retry. |
 
-**Billing.** Each request counts as one operation. A ranged or whole-file read is one operation however many 4 MB chunks it spans. A chunk upload (`PUT chunk`) is one operation per chunk. Change feed messages are free.
+**Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save about 15 to 20, a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in BILLING.md. Change feed messages are free.
 
 ## Operations
 
@@ -145,7 +145,7 @@ the drive's is handled like this:
 
 Every version of every file is kept for 30 days after it stopped being current: saves, merges, restores
 and deletes, with when, who (the key's id and name) and the size. A file's history moves with it when it
-is renamed. Kept versions count toward storage; each request below is one operation.
+is renamed. Kept versions count toward storage; requests below are metered like any other (BILLING.md).
 
 | Request | What it does |
 | --- | --- |
@@ -165,7 +165,7 @@ goes where:
 
 - **Current files up to 64 KB:** recently written or read ones (the hot set, up to 1 GB per drive) keep
   their bytes in SQLite, so listings and reads of them need no second lookup. When the hot set is full,
-  the drive moves the least recently used ones to R2 in packs of up to 1,000 files or 4 MB, written
+  the drive moves the ones not used for a while to R2 in packs of up to 1,000 files or 4 MB, written
   in path order so a folder's files share a pack. SQLite keeps their metadata. To clients they are
   still small (`inline`) files, read the same way:
   - `read` of a packed file is one R2 range read. A packed file that is read goes back into the hot
@@ -266,7 +266,7 @@ Limits of this first version:
 - **Case-insensitive for A–Z only.** `É` doesn't match `é`.
 - **Small files only.** Content search only looks inside files stored inline (64 KB or less). Bigger files are found by name only.
 - **Text only.** Files with a zero byte in their first 8,000 bytes are treated as binary and skipped.
-- **No index.** Each content search scans the inline files under `path` until it has enough matches. On a large drive, a rare word scans every small file. That still counts as one operation, but it is slow and adds SQLite row reads. Narrow `path` when you can.
+- **No index.** Each content search scans the inline files under `path` until it has enough matches. On a large drive, a rare word scans every small file. It counts one operation per 500 rows scanned, so narrow `path` when you can. Narrow `path` when you can.
 
 ### watch: the change feed
 
@@ -287,11 +287,11 @@ Limits of this first version:
 - Events are only sent while you're connected, and nothing is replayed. After a reconnect, treat anything you cached as stale.
 - Every connected key sees every change on the drive.
 
-Opening the feed counts as one operation. The messages are free. From a shell, run `remotessd watch`.
+Opening the feed counts as one operation, and the messages it delivers are free. Up to 20 feeds per key and 200 per drive (per seat on Team) can be open at once. Send nothing but `ping`: any other message closes the feed (code 1008). From a shell, run `remotessd watch`.
 
 ### Other operations
 
-These serve the mount and drive administration. Each is one operation.
+These serve the mount and drive administration. They are metered like any other request.
 
 | Request | What it does |
 | --- | --- |
@@ -502,5 +502,5 @@ Most people sign up through their agent: they paste `Read https://remotessd.com/
 - A request expires 15 minutes after `POST /api/join`, approved or not.
 - Only SHA-256 hashes of the link token, the poll secret and the caller's IP are stored (D1 table `joins`, migration 0003).
 - The key is made when the agent collects it, as an ordinary agent key named after the agent, so it shows in `GET /api/keys` and is turned off with `POST /api/keys/<id>/revoke`.
-- These are `/api` calls, which are never billed.
+- These calls aren't counted as operations. The emails they send are limited: 5 an hour and 5 a day per address, and per network with the `EMAIL_RL` binding.
 - Tests: with the `TEST_KEY` secret in `x-test-key`, `POST /api/join` also returns `testLink` and sends no email. `web/test/join-e2e.mjs` plays both sides against a deployment.

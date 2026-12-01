@@ -6,8 +6,8 @@
 // The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
 // its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
 import driveWorker from "./drive.js";
-import { AccountDrive, sha } from "./account-drive.js";
-import { sendEmail, brandEmail } from "./email.js";
+import { AccountDrive, sha, READ_OPS } from "./account-drive.js";
+import { sendEmail, brandEmail, emailGuard } from "./email.js";
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
 import { signIn, hintFor } from "./signin.js";
@@ -34,6 +34,12 @@ async function buildId(env, u) {
 }
 const out = (r) => { const { status, ...rest } = r; return J(rest, status || 200); };
 const bearer = (req) => ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1] || null;
+// Networks that sent many requests with a wrong key recently (per isolate): answered here, without
+// waking a drive. The optional rate-limit binding AUTH_RL decides when a network is put on the list.
+const BAD_KEY_IPS = new Map();
+// Drives over their monthly limit whose clients keep sending (20 refusals in a minute in this isolate):
+// refused here for a minute without waking the drive. all: reads are over too, else only writes.
+const OVER_LIMIT = new Map();
 let INNER = null; // per-isolate secret that tells drive.js a request was already authorised here
 
 const stubFor = (env, drive, opts) => env.DRIVE.get(env.DRIVE.idFromName(drive), opts);
@@ -72,6 +78,8 @@ async function api(req, env, u) {
     const now = Date.now();
     const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
     if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
+    const busy = await emailGuard(env, req, email, "links");
+    if (busy) return J({ errno: "ERATE", error: busy }, 429);
     const token = b64url(rand(32));
     await db.prepare("INSERT INTO links(hash,email,expires,used,created) VALUES(?,?,?,0,?)").bind(await sha(token), email, now + LINK_TTL, now).run();
     await db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000).run();
@@ -214,6 +222,12 @@ export default {
     let drive = m && m[1], auth;
     // Browsers and Node's WebSocket can't set headers, so the change feed also takes ?key=.
     const tok = bearer(req) || (m && (m[2] === "watch" || m[2] === "read") && TOKEN_RE.test(u.searchParams.get("key") || "") ? u.searchParams.get("key") : null);
+    const ip = req.headers.get("cf-connecting-ip") || "";
+    if (ip && BAD_KEY_IPS.size) {
+      const until = BAD_KEY_IPS.get(ip);
+      if (until > Date.now()) return J({ errno: "ERATE", error: "too many requests with a wrong key; wait a minute" }, 429);
+      if (until) BAD_KEY_IPS.delete(ip);
+    }
     if (tok) {
       const k = await keyStub(env, tok);
       if (!k) return J({ errno: "EAUTH", error: "malformed key" }, 401);
@@ -224,7 +238,12 @@ export default {
     } else {
       return J({ errno: "EAUTH", error: "missing key: send Authorization: Bearer <key>" }, 401);
     }
+    const over = m && OVER_LIMIT.get(drive);
+    if (over && over.n >= 20 && over.until > Date.now() && (over.all || !(READ_OPS.has(m[2]) || (m[2] === "chunk" && req.method === "GET")))) return J(over.body, 429);
     if (m) { auth.op = m[2]; auth.method = req.method; }
+    // A big-file read is charged per R2 object it streams, so the drive needs the range asked for.
+    if (m && m[2] === "read") auth.rng = { range: req.headers.get("range"), off: u.searchParams.get("off"), len: u.searchParams.get("len") };
+    if (env.DEV === "1" && req.headers.get("x-cost") === "1") auth.cost = true; // dev: answers carry _cost
 
     // Hand the request to drive.js as an already-authorised request, with a DRIVE namespace whose stubs
     // carry this request's auth into every Durable Object call.
@@ -253,6 +272,20 @@ export default {
     });
     const DRIVE = { idFromName: (n) => env.DRIVE.idFromName(n), get: (id) => wrap(env.DRIVE.get(id)) };
     const res = await driveWorker.fetch(inner, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+    if (res.status === 429 && m && m[2] !== "watch") {
+      try {
+        const body = await res.clone().json();
+        if (body.errno === "EQUOTA") {
+          const now = Date.now(), o = OVER_LIMIT.get(drive);
+          const n = o && o.until > now ? o.n + 1 : 1;
+          OVER_LIMIT.set(drive, { n, until: n === 1 || n === 20 ? now + 60_000 : o.until, all: !/Reading existing files still works/.test(body.error || ""), body });
+          if (OVER_LIMIT.size > 10000) OVER_LIMIT.clear();
+        }
+      } catch {}
+    }
+    if (res.status === 401 && ip && env.AUTH_RL) {
+      try { if (!(await env.AUTH_RL.limit({ key: "badkey:" + ip })).success) { BAD_KEY_IPS.set(ip, Date.now() + 60_000); if (BAD_KEY_IPS.size > 10000) BAD_KEY_IPS.clear(); } } catch {}
+    }
     if (m && m[2] === "read" && u.searchParams.get("dl") === "1" && res.ok) { // download link: save as a file
       const name = (u.searchParams.get("path") || "file").split("/").filter(Boolean).pop() || "file";
       const h = new Headers(res.headers);

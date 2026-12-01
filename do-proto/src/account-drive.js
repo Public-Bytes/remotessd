@@ -2,8 +2,11 @@
 // - keys: the person's sessions and agent keys, stored as SHA-256 hashes in the drive's own SQLite, so the
 //   key check on every request needs no extra hop. An agent key can be limited to one folder, made
 //   read-only, set to expire (5 min to 12 h) and turned off on its own.
-// - metering: every request that reaches the drive and passes the key check counts once per
-//   calendar month (UTC), including a big-file read, which is one request. Change-feed messages never count.
+// - metering: operations per calendar month (UTC), weighted by what a request costs to serve (see WEIGHT
+//   and docs/BILLING.md). Every request that reaches the drive and passes the key check counts one
+//   operation; the SQLite rows it writes and reads, the R2 objects it writes and reads and the bytes it
+//   uploads add fractions of an operation on top, measured, not estimated. Background work a drive does
+//   for its files (moving history to R2, cleanup) is added the same way when it runs.
 //   Over the plan's monthly limit every operation is refused with HTTP 429 EQUOTA.
 // - storage: a running total of file bytes, current files plus kept history, checked against the plan on
 //   every save (HTTP 507 ENOSPC).
@@ -23,23 +26,70 @@ const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.s
 const MIN_TTL = 300, MAX_TTL = 12 * 3600;
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 // Operations that only read. Every other operation is treated as a write (fail-safe for new ops).
-const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted"]);
+export const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted"]);
 // Operations only the Worker's own code or a dev key may use: "where" reports the drive's location,
 // "chunkstored" records a chunk the Worker has just put in R2 (part of a chunk upload or a write),
 // "cleanup" runs the history and chunk cleanup now instead of at its next alarm.
 const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
-// Account operations: called by the Worker, never counted as billed operations.
+// Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key"]);
+// What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
+// every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
+// counted in operations at list prices (docs/BILLING.md has the sources):
+//   SQLite row written $1.00/M -> 2; row read $0.001/M -> 1/500; R2 write (class A) $4.50/M -> 10
+//   (with the time the object waits for it); R2 read (class B) $0.36/M -> 1; an alarm run (a Durable
+//   Object request and its wait) -> 1; a MB hashed, chunked or base64-encoded (about 10 ms of CPU at
+//   $0.02 per CPU-second) -> 0.5; a MB uploaded as a chunk, which also holds R2 space before any commit
+//   counts it (up to about 1.3 days until cleanup, $0.015 per GB-month) -> 2.
+export const WEIGHT = { rowWritten: 2, rowRead: 1 / 500, r2Write: 10, r2Read: 1, alarm: 1, mb: 0.5, upMb: 2 };
+// Account calls (/api: usage, keys, whoami) count one operation each and are still answered over the
+// limit, up to this many a day, so a person can always see their usage and upgrade.
+const OVER_LIMIT_ACCOUNT_CALLS = 2000;
+// Change-feed connections: per key and per drive (times seats on Team).
+const SOCKETS_PER_KEY = 20, SOCKETS_PER_DRIVE = 200;
+const MB = 1024 * 1024;
+const b64len = (s) => (typeof s === "string" ? Math.floor(s.length * 3 / 4) : 0);
+// The byte range a read asks for, as drive.js serves it: Range: bytes=a-b|a-|-n, or ?off=&len=.
+export function span(size, rng = {}) {
+  let start = 0, end = size;
+  const rh = String(rng.range || "").match(/^bytes=(\d*)-(\d*)$/);
+  if (rh && (rh[1] || rh[2])) {
+    if (rh[1]) { start = Number(rh[1]); if (rh[2]) end = Math.min(Number(rh[2]) + 1, size); } else start = Math.max(size - Number(rh[2]), 0);
+  } else if (rng.off != null) { start = Number(rng.off); if (rng.len != null) end = Math.min(start + Number(rng.len), size); }
+  return [start, end];
+}
+// R2 objects a big-file read streams for [start, end).
+export function segments(chunks, start, end) {
+  let n = 0;
+  for (let i = 0, cs = 0; i < chunks.length && cs < end; cs += chunks[i][1], i++) if (Math.min(end, cs + chunks[i][1]) > Math.max(start, cs)) n++;
+  return n;
+}
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
   revoked: k.revoked || null, created: k.created, active: !k.revoked && !(k.expires && Date.now() >= k.expires) });
 
 export class AccountDrive extends BaseDrive {
   constructor(ctx, env) {
     super(ctx, env);
-    this.env = env;
+    // Every SQLite statement and R2 call of this object goes through these wrappers, which keep the
+    // cursors (their rowsRead/rowsWritten counters are what Cloudflare bills) and count R2 calls.
+    const raw = ctx.storage.sql, self = this;
+    this.cursors = [];
+    this.used = { rowsRead: 0, rowsWritten: 0, r2Write: 0, r2Read: 0, alarms: 0, mb: 0, upMb: 0 };
+    this.sql = { exec(...a) { const c = raw.exec(...a); self.cursors.push(c); return c; }, get databaseSize() { return raw.databaseSize; } };
+    const b = env.CHUNKS;
+    this.env = b ? { ...env, CHUNKS: {
+      put: (...a) => { this.used.r2Write++; this.used.mb += (a[1] && a[1].byteLength || 0) / MB; return b.put(...a); },
+      // Bytes read back (packs of small files, old versions, merges) are processed here: charged per MB.
+      get: async (...a) => { this.used.r2Read++; const o = await b.get(...a); if (o) this.used.mb += (o.range && o.range.length != null ? o.range.length : o.size) / MB; return o; },
+      head: (...a) => { this.used.r2Read++; return b.head(...a); },
+      list: (...a) => { this.used.r2Write++; return b.list(...a); },
+      delete: (...a) => b.delete(...a), // free
+    } } : env;
+    this.sqliteHard = this.sqliteMax;
+    this.acctCalls = { day: "", n: 0 };
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);`);
@@ -50,11 +100,62 @@ export class AccountDrive extends BaseDrive {
     this.keysById = new Map();
     for (const k of this.sql.exec("SELECT * FROM keys").toArray()) { this.keys.set(k.hash, k); this.keysById.set(k.id, k); }
     this.acct = Object.fromEntries(this.sql.exec("SELECT k,v FROM acct").toArray().map((r) => [r.k, r.v]));
+    // Like the hot set's count (drive.js), the stored total is written with the usage; after a stop before
+    // that write it is counted again.
     const b = this.sql.exec("SELECT v FROM meter WHERE k='bytes'").toArray()[0];
-    this.bytes = b ? b.v : this.recountBytes();
+    this.bytes = b && !this.countsLost ? b.v : this.recountBytes();
     this.month = month();
     const m = this.sql.exec("SELECT v FROM meter WHERE k=?", "ops:" + this.month).toArray()[0];
     this.monthOps = m ? m.v : 0;
+    this.applyIndexLimit();
+  }
+  // The plan's limit on the drive's SQLite index (names, folders, small files), below the hard guard.
+  // The hot set of small files kept in SQLite is held to half of it, so content moves to R2 packs before
+  // the index fills up.
+  applyIndexLimit() {
+    const index = this.limits().index || Infinity;
+    this.sqliteMax = Math.min(this.sqliteHard, index);
+    if (this.hotHard == null) this.hotHard = this.hotMax;
+    if (this.hotHard != null) this.hotMax = Math.min(this.hotHard, index / 2);
+  }
+  // Adds what this object used since the last call (rows, R2 calls, alarm runs, bytes) to the month's
+  // operations. Returns the operations added.
+  settle() {
+    const u = this.used;
+    for (const c of this.cursors) { u.rowsRead += c.rowsRead; u.rowsWritten += c.rowsWritten; }
+    this.cursors = [];
+    const ops = u.rowsWritten * WEIGHT.rowWritten + u.rowsRead * WEIGHT.rowRead + u.r2Write * WEIGHT.r2Write
+      + u.r2Read * WEIGHT.r2Read + u.alarms * WEIGHT.alarm + u.mb * WEIGHT.mb + u.upMb * WEIGHT.upMb;
+    const used = { ...u };
+    for (const k in u) u[k] = 0;
+    if (ops) { this.rollMonth(); this.monthOps += ops; this.scheduleFlush(); }
+    return { ops, used };
+  }
+  rollMonth() { const m = month(); if (m !== this.month) { this.flushUsage(); this.month = m; this.monthOps = 0; } }
+  // Usage not yet written is written by an alarm 30 s later (or with every 200 operations). Not a timer:
+  // a pending timer keeps the object from hibernating, and its idle time is billed. Nor on every request:
+  // a write costs two rows. The alarm's own cost (about 7 operations) is charged like any other.
+  scheduleFlush() {
+    if (this.inAlarm || this.flushDue) return;
+    this.flushDue = true;
+    const at = Date.now() + 30_000;
+    if (this.alarmAt == null || this.alarmAt > at) this.setAlarmAt(at).catch(() => { this.flushDue = false; });
+  }
+  // The request total of drive.js is written only under a test cap, every 200 requests and with usage.
+  tick(op) {
+    if (this.requests >= this.cap()) return false;
+    this.requests++;
+    this.st.ops[op] = (this.st.ops[op] || 0) + 1;
+    if (this.requests % 200 === 0 && Number.isFinite(this.cap())) this.flushMeter();
+    return true;
+  }
+  // Setting an alarm is billed as one row written; an alarm run is a request with its own wait.
+  arm(soon) { const before = this.alarmAt; super.arm(soon); if (this.alarmAt !== before && this.alarmAt != null) this.used.rowsWritten++; }
+  setAlarmAt(at) { this.used.rowsWritten++; return super.setAlarmAt(at); }
+  async alarm() {
+    this.used.alarms++;
+    this.inAlarm = true;
+    try { await super.alarm(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
   }
   recountBytes() {
     const n = this.sql.exec("SELECT COALESCE(SUM(size),0) AS n FROM files WHERE kind='f'").toArray()[0].n
@@ -69,11 +170,12 @@ export class AccountDrive extends BaseDrive {
   // Production leaves it unset; plan limits (monthly operations, storage) are the only limits there.
   cap() { return Number(this.env.DRIVE_CAP) || Infinity; }
 
-  // Usage is written at most every 2 s (one row write per burst), and on every 20th request.
+  // Writes the month's usage, and the request total of drive.js when a test cap needs it.
   flushUsage() {
-    clearTimeout(this.flushTimer); this.flushTimer = null;
+    this.flushDue = false;
+    this.flushCounts();
     this.sql.exec("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", "ops:" + this.month, this.monthOps);
-    this.flushMeter();
+    if (Number.isFinite(this.cap())) this.flushMeter();
   }
   // After a plan is lowered mid-month (a paid plan ending), reads keep the old plan's allowance until the month
   // ends, so existing data stays readable while writes are held to the new plan's limit.
@@ -85,12 +187,12 @@ export class AccountDrive extends BaseDrive {
     if (this.monthOps >= (write ? lim.ops : readMax)) {
       const reads = write && this.monthOps < readMax ? " Reading existing files still works." : "";
       return err(429, "EQUOTA", `Monthly operation limit reached: ${lim.ops.toLocaleString("en-US")} operations on the ${lim.planName} plan for ${m}.${reads} ` +
-        `Operations resume on ${nextMonth()}, or upgrade the plan.`, { limit: lim.ops, used: this.monthOps, plan: lim.plan });
+        `Operations resume on ${nextMonth()}, or upgrade the plan.`, { limit: lim.ops, used: Math.ceil(this.monthOps), plan: lim.plan });
     }
     const before = this.monthOps;
     this.monthOps += n;
-    if (Math.floor(this.monthOps / 20) !== Math.floor(before / 20)) this.flushUsage();
-    else if (!this.flushTimer) this.flushTimer = setTimeout(() => this.flushUsage(), 2000);
+    if (Math.floor(this.monthOps / 200) !== Math.floor(before / 200)) this.flushUsage();
+    else this.scheduleFlush();
     return null;
   }
 
@@ -124,25 +226,45 @@ export class AccountDrive extends BaseDrive {
   }
 
   async op(name, a = {}, auth) {
-    if (ACCOUNT_OPS.has(name)) return this.account(name, a, auth);
+    if (ACCOUNT_OPS.has(name)) {
+      const r = await this.account(name, a, auth);
+      if (!INTERNAL_OPS.has(name) && r.status !== 401) { // internal calls (sign-in, billing, monitoring) are charged with the next request
+        const s = this.settle();
+        if (this.lastCost) this.lastCost = { ops: this.lastCost.ops + s.ops, ...s.used };
+      }
+      return this.cost(r, auth);
+    }
+    const r = await this.driveOp(name, a, auth);
+    return this.cost(r, auth);
+  }
+  // Dev deployments return what a request used (_cost), for the cost measurements in docs/BILLING.md.
+  cost(r, auth) {
+    if (this.env.DEV === "1" && auth && auth.cost && this.lastCost) r._cost = this.lastCost;
+    this.lastCost = null;
+    return r;
+  }
+  async driveOp(name, a, auth) {
+    this.settle(); // anything used since the last request (an alarm, another request's await) is charged first
     const k = this.check(auth);
     if (k.status) return k;
     if (DEV_OPS.has(name) && k.kind !== "dev") return err(403, "EACCES", "internal operation");
     if (WORKER_OPS.has(name) && !a.uncounted) return err(403, "EACCES", "internal operation");
     const d = this.allow(k, name, a, auth);
-    // Metering: a batch counts one operation per change in it (the same as sending them one by one);
-    // every other request counts one. The Worker marks the follow-up steps of a request it already
-    // counted (a write's second commit, recording its chunks) with `uncounted`, which no client can set.
-    // A request refused for folder scope or a read-only key, with a valid key, reached the drive and
-    // counts as one operation; a bad or expired key is stopped above and never counts.
+    // Metering: every request counts one operation here, and what it uses is added by settle() after it
+    // ran (a batch thus counts what its items write). The Worker marks the follow-up steps of a request
+    // it already counted (a write's second commit, recording its chunks) with `uncounted`, which no
+    // client can set. A request refused for folder scope or a read-only key, with a valid key, reached
+    // the drive and counts as one operation; a bad or expired key is stopped above and never counts.
     if (!a.uncounted) {
-      const n = d ? 1 : name === "batch" ? Math.max(1, Math.min((a.items || []).length, 1000)) : 1;
-      const q = this.count(d ? false : isWrite(name, auth), n);
+      const q = this.count(d ? false : isWrite(name, auth), 1);
       if (q) return q;
     }
-    if (d) return d;
+    if (d) { this.lastCost = { ops: 1, ...this.settle().used }; return d; }
     a.by = k.id || k.kind;
     const r = await super.op(name, a);
+    this.extra(name, a, auth, r);
+    const s = this.settle();
+    this.lastCost = { ops: (a.uncounted ? 0 : 1) + s.ops, ...s.used };
     if (r.status === 200 && (name === "versions" || name === "deleted")) {
       for (const v of [r.current, ...(r.versions || []), ...(r.files || [])]) if (v && v.by) v.byName = this.keyName(v.by);
     }
@@ -154,6 +276,28 @@ export class AccountDrive extends BaseDrive {
     return r;
   }
 
+  // Work a request causes outside this object: R2 reads the Worker streams for a big file, chunks it
+  // stores, and bytes it hashes and chunks (uploads) or encodes (base64 in a listing or readmany).
+  extra(name, a, auth, r) {
+    if (!r || r.status !== 200) return;
+    const u = this.used;
+    switch (name) {
+      case "read":
+        if (r.kind === "f" && !r.inline && Array.isArray(r.chunks)) { const [s, e] = span(r.size, auth && auth.rng); u.r2Read += segments(r.chunks, s, e); }
+        break;
+      case "tick": if (auth && auth.method !== "PUT") u.r2Read++; break; // a chunk read
+      case "chunkhave": if (!a.uncounted) u.upMb += (Number(a.size) || 0) / MB; break; // the chunk the Worker received and hashed
+      case "chunkstored": u.r2Write++; break; // stored in R2 by the Worker
+      case "commit": if (!a.uncounted) u.mb += (Number(a.f && a.f.size) || 0) / MB; break;
+      case "batch": for (const it of a.items || []) if (it && it.f && it.f.data) u.mb += it.f.data.length / MB; break;
+      case "list": for (const e of r.entries || []) u.mb += b64len(e.data) / MB; break;
+      case "readmany": for (const f of r.files || []) u.mb += b64len(f.data) / MB; break;
+    }
+  }
+  // Clients send only "ping", which the runtime answers without waking the object. Anything else wakes
+  // it (billed), so the socket is closed instead.
+  webSocketMessage(ws, msg) { try { ws.close(1008, "only ping is accepted"); } catch {} }
+
   // Change feed. The socket remembers its key, so a scoped key only hears about its folder, and a key that
   // is turned off or expires is disconnected at the next change.
   async fetch(req) {
@@ -161,6 +305,12 @@ export class AccountDrive extends BaseDrive {
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
     const k = this.check(auth);
     if (k.status) return Response.json(k, { status: k.status });
+    this.settle();
+    const socks = this.ctx.getWebSockets();
+    const mine = k.id ? socks.filter((w) => { try { return (w.deserializeAttachment() || {}).kid === k.id; } catch { return false; } }).length : 0;
+    if (mine >= SOCKETS_PER_KEY || socks.length >= SOCKETS_PER_DRIVE * this.limits().seats) {
+      return Response.json(err(429, "ELIMIT", `too many change-feed connections (${SOCKETS_PER_KEY} per key, ${SOCKETS_PER_DRIVE} per drive)`), { status: 429 });
+    }
     const q = this.count(false);
     if (q) return Response.json(q, { status: 429 });
     if (!this.tick("watch")) return new Response("request cap reached", { status: 429 });
@@ -199,8 +349,13 @@ export class AccountDrive extends BaseDrive {
 
   // Storage accounting: the base drive reports every change in stored bytes (saves, history kept, history
   // expired) through billed().
+  // The total is kept in memory and written with the usage (flushCounts()), not on every save.
   billed(d) { this.addBytes(d); }
-  addBytes(d) { if (!d) return; this.bytes += d; this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.bytes); }
+  addBytes(d) { if (!d) return; this.bytes += d; this.countsChanged(); }
+  flushCounts() {
+    if (this.countsDirty) this.sql.exec("INSERT INTO meter(k,v) VALUES('bytes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.bytes);
+    super.flushCounts();
+  }
   fileSize(path) { const r = this.q("SELECT size,kind FROM files WHERE path=?", path)[0]; return r && r.kind === "f" ? r.size : 0; }
   // A save adds its own size and keeps the old content in history, so overwriting needs room for both
   // (for a big file, only for the chunks that changed).
@@ -219,8 +374,9 @@ export class AccountDrive extends BaseDrive {
     this.flushUsage();
     const carry = {
       keys: this.sql.exec("SELECT * FROM keys").toArray(),
-      // bytes and hot (small files' bytes in SQLite) describe the restored data, so they are not carried.
-      meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot')").toArray(),
+      // bytes, hot (small files' bytes in SQLite), the id marks and the offload mark describe the restored
+      // data, so they are not carried.
+      meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot','idnext','vidnext','offvid')").toArray(),
       acct: this.sql.exec("SELECT k,v FROM acct").toArray(),
     };
     const r = await super.restore(ts);
@@ -252,6 +408,7 @@ export class AccountDrive extends BaseDrive {
         const floor = this.readLimit(this.limits()); // the read allowance before the change
         this.setAcct("plan", a.plan); this.setAcct("seats", a.seats || 1);
         if (a.keepReads && this.limits().ops < floor) this.setAcct("readFloor", `${month()}:${floor}`);
+        this.applyIndexLimit();
         return { status: 200, ...this.limits() };
       }
       case "join_key": { // internal: the agent key an approved agent sign-up (/api/join) hands to the agent, once
@@ -280,6 +437,16 @@ export class AccountDrive extends BaseDrive {
     // The rest need a valid key; managing keys and usage needs the person's session.
     const k = this.check(auth);
     if (k.status) return k;
+    // Counted as one operation each; over the monthly limit still answered, up to a daily allowance.
+    this.rollMonth();
+    const lim = this.limits();
+    if (this.monthOps >= this.readLimit(lim)) {
+      const day = new Date().toISOString().slice(0, 10);
+      if (this.acctCalls.day !== day) this.acctCalls = { day, n: 0 };
+      if (++this.acctCalls.n > OVER_LIMIT_ACCOUNT_CALLS) return err(429, "EQUOTA", "Monthly operation limit reached, and today's allowance of account calls over the limit is used up.");
+    }
+    this.monthOps += 1; this.scheduleFlush();
+    this.lastCost = { ops: 1 };
     if (name === "whoami") return { status: 200, drive: this.acct.drive, key: k.kind === "dev" ? { kind: "dev" } : publicKey(k) };
     if (k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "this needs a signed-in session, not an agent key");
     switch (name) {
@@ -287,7 +454,7 @@ export class AccountDrive extends BaseDrive {
       case "usage": {
         const lim = this.limits();
         return { status: 200, drive: this.acct.drive, plan: lim.plan, planName: lim.planName, seats: lim.seats, month: this.month,
-          ops: this.monthOps, opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth(),
+          ops: Math.ceil(this.monthOps), opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth(),
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list":

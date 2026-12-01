@@ -39,8 +39,17 @@
     "BILLING_RETURN_URL": "https://app.remotessd.com/billing",
     // How many accounts may be created (0 = no limit). No DRIVE_CAP here: plan limits apply.
     "MAX_ACCOUNTS": "0",
+    // Emails an hour, over the whole deployment, to addresses that have no account yet (sign-up spam guard).
+    "NEW_EMAIL_HOURLY": "100",
     "DRIVES": ""
   },
+  // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
+  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
+  // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
+  "ratelimits": [
+    { "name": "AUTH_RL", "namespace_id": "7301", "simple": { "limit": 20, "period": 60 } },
+    { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } }
+  ],
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["signin@remotessd.com"] }],
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],

@@ -118,15 +118,29 @@ await put(A, "/notes/a.txt", "third\n");
 vs = (await d(A, "versions", { path: "/notes/a.txt" })).j;
 ok(vs.current.version === 3 && vs.versions.length === 2 && vs.versions.every((v) => v.saved && v.ended && v.by && v.size), "versions list: current plus 2 older, with time, size and who", vs);
 const firstVid = vs.versions[1].vid;
+// Dev deployments answer with what each request cost (x-cost: 1); the month's total must include it.
+const C = { headers: { "x-cost": "1" } };
+const costOf = (x) => (x.j && x.j._cost) || (x.h.get("x-meta") && JSON.parse(x.h.get("x-meta"))._cost) || null;
+const costs = [];
 let u0 = (await usage(S)).ops;
-ok((await cat(A, "/notes/a.txt", { vid: firstVid })) === "first\n", "read an old version by vid");
-r = await d(A, "revert", { path: "/notes/a.txt", vid: firstVid }, { method: "POST" });
-ok(r.status === 200 && r.j.version === 4 && (await cat(A, "/notes/a.txt")) === "first\n", "restore an old version: it becomes version 4", r.j);
-vs = (await d(A, "versions", { path: "/notes/a.txt" })).j;
+r = await d(A, "read", { path: "/notes/a.txt", vid: firstVid }, C); costs.push(["read old", costOf(r)]);
+ok(r.b.toString() === "first\n", "read an old version by vid");
+r = await d(A, "revert", { path: "/notes/a.txt", vid: firstVid }, { method: "POST", ...C }); costs.push(["revert", costOf(r)]);
+const rc = await d(A, "read", { path: "/notes/a.txt" }, C); costs.push(["read", costOf(rc)]);
+ok(r.status === 200 && r.j.version === 4 && rc.b.toString() === "first\n", "restore an old version: it becomes version 4", r.j);
+const vr = await d(A, "versions", { path: "/notes/a.txt" }, C); costs.push(["versions", costOf(vr)]);
+vs = vr.j;
 ok(vs.current.how === "restore" && vs.versions.length === 3, "restore is recorded and keeps everything", vs.current);
-r = await d(A, "revert", { path: "/notes/a.txt", vid: firstVid, ifVersion: 2 }, { method: "POST" });
+r = await d(A, "revert", { path: "/notes/a.txt", vid: firstVid, ifVersion: 2 }, { method: "POST", ...C }); costs.push(["stale revert", costOf(r)]);
 ok(r.status === 409, "restore with a stale ifVersion is refused", r.j);
-ok((await usage(S)).ops - u0 === 5, "version reads, lists and restores each count as one operation (5 requests)", (await usage(S)).ops - u0);
+const vd = (await usage(S)).ops - u0, cs = Object.fromEntries(costs.map(([k, c]) => [k, c && c.ops]));
+const own = costs.reduce((t, [, c]) => t + (c ? c.ops : Infinity), 0);
+// Reads, the listing and a refused restore cost one operation (plus a little for rows read, or the drive's
+// background work charged with them); a restore adds two per SQLite row it writes. The usage counter also
+// counts its own calls and any background work, so it is at least the sum.
+const one = (k) => cs[k] >= 1 && cs[k] < 1.5 || cs[k] >= 1 && costs.find(([n]) => n === k)[1].alarms > 0;
+ok(["read old", "read", "versions", "stale revert"].every(one) && cs.revert > 3 && cs.revert < 20 && own < 30 && vd >= Math.floor(own),
+  "version reads, lists and restores are metered by what they cost (5 requests)", { cs, own, vd });
 
 await d(B, "rm", { path: "/notes/a.txt" }, { method: "POST" });
 let del = (await d(A, "deleted", { path: "/" })).j;
@@ -268,7 +282,11 @@ if (DEV_KEY && RETENTION_MS && RETENTION_MS <= 600_000) {
   ok(r.status === 200 && r.j.expired === 0 && r.j.deleted === 0, "cleanup again changes nothing (idempotent)", r.j);
   ok(sha((await d(A, "read", { path: "/gc/f.bin" })).b) === sha(cur) && sha((await d(A, "read", { path: "/gc/again.bin" })).b) === sha(again), "files still intact after repeated cleanup");
   if (packKey) {
-    ok((await d(A, "chunk", { k: packKey })).status === 404, "a pack of expired small-file versions is gone from R2");
+    // The current content of packPath is that pack's first version (restored above). When the drive moved
+    // the current file to R2 as well, it points into the same pack, which then has to stay.
+    const curPack = JSON.parse((await d(A, "read", { path: packPath })).h.get("x-meta")).pack;
+    const gone = (await d(A, "chunk", { k: packKey })).status === 404;
+    ok(curPack === packKey ? !gone : gone, curPack === packKey ? "a pack still used by a current file is kept" : "a pack of expired small-file versions is gone from R2", { curPack, packKey });
     vs = (await d(A, "versions", { path: packPath })).j;
     ok(vs.current && vs.versions.length === 0 && (await d(A, "read", { path: packPath })).b.equals(blob(0, 32_000)), "the small file's current content is kept, its old versions are gone", vs);
     const s = await offloaded();

@@ -8,24 +8,211 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 | Personal | $15/month | 10M operations, 500 GB |
 | Team | $40 per seat per month, seats = quantity | 20M operations and 1 TB per seat |
 
-The limits live in `do-proto/src/plans.js`. The prices live in `do-proto/billing/stripe-setup.mjs`.
+The limits live in `do-proto/src/plans.js`. The prices live in `do-proto/billing/stripe-setup.mjs`. Each
+plan also limits the drive's SQLite index (file names, folders and the hot set of small files' bytes,
+held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. SQLite storage costs
+about 13 times what R2 storage does, so it has its own limit. The hot set is held to half of it (and at
+most 1 GB); colder small files move to R2 packs. Over the limit, new files and folders are refused with
+507 ENOSPC (`index: true`), as when the drive's hard SQLite limit is near.
 
-### What file history costs to run
+## What counts as an operation
 
-Old versions of small files are packed into R2 objects (see "How a drive stores files and history" in
-API.md). Their bytes count toward the plan's storage exactly as before, so R2 holds no more history than
-the person pays storage for (a pack can outlive its own versions by at most about a day). Worst case for
-one Personal drive in a month, at list prices (R2: $0.015 per GB-month, $4.50 per million writes,
-$0.36 per million reads):
+Operations are metered by what a request costs to run. Every request that reaches the drive with a valid
+key counts **1 operation**. That covers the Worker request and the Durable Object request every call
+makes, and a little CPU. The rest of the request's cost is added on top, in fractions of an operation:
 
-- writes: at most one pack per minute plus one per 1,000 versions or 4 MB, so at most about 170,000
-  (about $0.80), however many saves there are;
-- reads: one per read, restore, undelete or merge of an old version, each a billed operation, so at most
-  10 million (about $3.60);
-- storage: within the plan's 500 GB, the same R2 space a drive of big files already uses (about $7.75).
+| What the request uses | Operations | Why (list price) |
+| --- | --- | --- |
+| The request itself | 1 | Worker $0.30/M + Durable Object $0.15/M requests, CPU |
+| Each SQLite row written (index entries count as rows) | 2 | $1.00 per million rows written |
+| Each SQLite row read | 1/500 | $0.001 per million rows read |
+| Each object written to R2 (a chunk, a pack of history) | 10 | Class A, $4.50 per million, plus the wait |
+| Each object read from R2 (a chunk of a big-file read, an old version) | 1 | Class B, $0.36 per million, plus the wait |
+| Each MB hashed, chunked, base64-encoded, or read back from R2 by the drive | 0.5 | about 10 ms of CPU, $0.02 per CPU-second |
+| Each MB uploaded with `PUT chunk` | 2 | the R2 space a chunk holds before a commit counts it (up to about 1.3 days) |
+| Each run of the drive's alarm | 1 | a Durable Object request and its wait |
 
-That is under $13 against the $15 price; for a Team seat it is under $25 against $40. Deleting from R2 is
-free. Moving history out of SQLite ($0.20 per GB-month) lowers the cost.
+The row and R2 counts are measured, not estimated: the drive reads the counters of every SQLite cursor
+(the numbers Cloudflare bills) and counts every R2 call. Background work a drive does for its own files
+(moving history to R2, deleting expired history, writing its usage) is charged to it when it runs. The
+month's total keeps the fractions; `GET /api/usage` rounds it up. On a dev deployment (`DEV=1`), a
+request with the header `x-cost: 1` returns the breakdown as `_cost` (in `x-meta` for a read).
+
+Measured on a dev deployment (`do-proto/test-metering.mjs` checks the rules; the numbers below come from
+one run of every operation type, read from the `_cost` of each answer):
+
+| Operation | Operations counted | SQLite rows read / written | R2 writes / reads |
+| --- | --- | --- | --- |
+| `stat`, small read (up to 64 KB), `versions` | 1 | 1 / 0 | 0 / 0 |
+| `list` of 100 entries with their small files | 1.3 | 102 / 0 | 0 / 0 |
+| `tree` of 100 entries | 1.5 | 237 / 0 | 0 / 0 |
+| `readmany` of 100 files | 1.3 | 100 / 0 | 0 / 0 |
+| `search` (name or content) | 1 per 500 entries scanned | about 1 per entry | 0 / 0 |
+| Small save over an existing file (kept in history) | 7 | 10 / 3 | 0 / 0 |
+| Later, moving that old version to R2 | about 6 (2 for 256 bytes or less) | 3 written (1) | shared packs |
+| 30 days later, expiring it | 2 | 1 written | |
+| Small save, new file | 9 | 5 / 4 | 0 / 0 |
+| Small save, new file in 3 new folders | 27 | 12 / 13 | 0 / 0 |
+| `batch` of 100 new small files in one folder | 608 (6 each) | 402 / 303 | 0 / 0 |
+| `batch` of 100 overwrites | 603 (6 each) | 1,000 / 300 | 0 / 0 |
+| `mkdir` | 9 | 5 / 4 | 0 / 0 |
+| `mv` of a file (to another folder; 9 within one) | 11 | 7 / 5 | 0 / 0 |
+| `mv` of a folder of 100 files | 1,010 (6 per entry, plus 4 per old version moved with it) | 508 / 504 | 0 / 0 |
+| `rm` of a file | 13 to 15 | 13 / 6 | 0 / 0 |
+| `undelete` | 9 | 11 / 4 | 0 / 0 |
+| `read` of a big file | 1 + 1 per chunk it spans | 1 / 0 | 0 / 1 per chunk |
+| `GET chunk` | 2 | 0 / 0 | 0 / 1 |
+| `PUT chunk`, new 1 MB | 23 to 27 | | 1 / 0 |
+| `PUT chunk`, already stored | 3 to 4 | | 0 / 0 |
+| `commit` of a chunked file | 8 (new path 12) | 14 / 3 | 0 / 0 |
+| Big files uploaded with `PUT chunk` and `commit`, new content | about 23 per MB | | 1 per chunk |
+| `write` of 3 MB, content already stored | 12.5 | 10 / 5 | 0 / 0 |
+| Merged save (two writers, text) | 13 | 25 / 6 | 0 / 0 |
+| `read` of an old version (packed in R2) | 2 | 1 / 0 | 0 / 1 |
+| `revert` to a packed version | 10 | 14 / 4 | 0 / 1 |
+| `read` of a cold small file (packed in R2; it becomes hot again) | 6 | 4 / 2 | 0 / 1 |
+| `readmany` of 150 cold files in one folder | 15 | 162 / 6 | 0 / 1 |
+| `readmany` of 100 cold files in two folders | 2.4 | 100 / 0 | 0 / 1 |
+| `tree?data=1` or content `search` over 400 cold files | 5.1 | 807 / 0 | 0 / 2 (1 MB read) |
+| Later, packing a cold small file into R2 (when the hot set is full) | about 9 | 1 to 4 written | 1 per 1,000 files or 4 MB |
+| Change feed: opening it | 1 | | |
+| Change feed: messages to clients, and `ping` | 0 | | |
+| `/api` calls with a key (`usage`, `keys`, `me`, `links`) | 1 | | |
+| The alarm that writes usage (once per burst, at most every 30 s) | about 9 | | |
+
+Not counted: a bad, expired or turned-off key (stopped before the drive), sign-in, agent sign-up and
+billing calls. Over the monthly limit, `/api` calls with a key still work, up to 2,000 a day.
+
+Writes are the expensive part: a SQLite row written costs as much as two whole requests, so the drive
+writes as few as it can. A save over an existing file writes 3 rows: the file's row, and the old version's
+row and its entry in the history index. A new file writes 4: its row, its entries in the path and folder
+indexes, and the folder's modification time (in a `batch`, once per folder). The totals of stored bytes
+and of the hot set are kept in memory and written with the usage, ids are handed out by the drive in
+blocks rather than by SQLite's `AUTOINCREMENT` (which rewrites a counter row on every insert), and no
+index is kept that a save would have to update (such as one ordering files by last use).
+
+Before these cuts, the same operations wrote two to three times as many rows (same method, same
+deployment):
+
+| Operation | Rows written before | after | Operations before | after |
+| --- | --- | --- | --- | --- |
+| Small save over an existing file | 10 | 3 | 21 | 7 |
+| Small save, new file | 9 | 4 | 19 | 9 |
+| `batch` item, new file / overwrite | 9 / 10 | 3 / 3 | 18 / 20 | 6 / 6 |
+| `mkdir` | 6 | 4 | 13 | 9 |
+| `mv` of a file to another folder | 6 | 5 | 13 | 11 |
+| `mv` of a folder, per entry | 6 | 3 | 12 | 6 |
+| `rm` of a file | 14 | 6 | 29 | 13 |
+| Moving an old version to R2 | 5 | 3 (1) | about 10 | about 6 (2) |
+| Packing a cold small file | about 6 | 1 to 4 | about 22 | about 9 |
+| Uploading a real `node_modules` (21,693 files up to 64 KB, 2,024 folders) in `batch` requests | | | 415,000 | 148,000 |
+
+## Worst-case cost per plan
+
+The rule: in the worst case (a person using the plan in the most expensive way it allows), our
+Cloudflare cost per month stays below the plan's price after payment fees. Cloudflare's included
+amounts (10M Worker requests, 1M Durable Object requests, 50M rows written and so on) are account-wide,
+so they're taken as used up. The Workers Paid base fee ($5 a month per account) is a fixed cost, not
+per plan.
+
+**Prices used** (list prices, 2026-12-01):
+- Workers: $0.30 per million requests, $0.02 per million CPU ms. Static assets are free.
+  <https://developers.cloudflare.com/workers/platform/pricing/>
+- Durable Objects: $0.15 per million requests (WebSocket messages in at 20:1; protocol pings, auto-responses
+  and outgoing messages free), $12.50 per million GB-s of duration (128 MB per object; hibernatable idle
+  time free), SQLite $0.001 per million rows read, $1.00 per million rows written (an alarm set is one row),
+  $0.20 per GB-month stored. <https://developers.cloudflare.com/durable-objects/platform/pricing/>
+- R2: $0.015 per GB-month, Class A (put, list) $4.50 per million, Class B (get, head) $0.36 per million,
+  delete and egress free. <https://developers.cloudflare.com/r2/pricing/>
+- D1: $0.001 per million rows read, $1.00 per million rows written, $0.75 per GB-month. KV (not used):
+  $0.50 per million reads, $5.00 per million writes. <https://developers.cloudflare.com/workers/platform/pricing/>
+- Email Sending: $0.35 per 1,000 emails past 3,000 a month. <https://developers.cloudflare.com/email-service/platform/pricing/>
+- Stripe: cards 2.9% + $0.30, +1.5% for international cards, +1% for currency conversion, Billing 0.7%,
+  Managed Payments 3.5%. The Managed Payments and processing fees are charged on the amount including
+  sales tax or VAT. <https://stripe.com/pricing>, <https://support.stripe.com/questions/managed-payments-pricing>
+
+**Net price.** Worst case: an international card with currency conversion and 27% VAT (the highest rate
+in the EU), so 9.6% of 1.27 times the price, plus $0.30. Typical: a US card, no tax, 7.1% plus $0.30.
+
+| Plan | Price | Net, worst | Net, typical |
+| --- | --- | --- | --- |
+| Free | $0 | $0 | $0 |
+| Personal | $15 | $12.87 | $13.64 |
+| Team, per seat (one seat; more seats share the $0.30) | $40 | $34.82 | $36.86 |
+
+**Worst-case cost.** With metering by cost, one operation is worth at most $0.50 per million of
+Cloudflare cost, whatever the operation. A plain request costs about $0.47 per million (requests $0.45,
+CPU and duration about $0.02); everything else is charged at list price or above. So the worst strategy
+is any mix that uses every operation, holds the full storage, fills the SQLite index and asks for every
+email allowed:
+
+| | Free | Personal | Team (per seat, one seat) |
+| --- | --- | --- | --- |
+| Operations at $0.50 per million | 1M: $0.50 | 10M: $5.00 | 20M: $10.00 |
+| R2 storage, the plan's full amount | 10 GB: $0.15 | 500 GB: $7.50 | 1 TB: $15.00 |
+| SQLite index, the plan's limit | 0.5 GB: $0.10 | 1 GB: $0.20 | 8 GB: $1.60 |
+| Emails: 5 sign-in + 5 agent sign-up a day | $0.11 | $0.11 | $0.11 |
+| History packs kept up to a day past expiry | under $0.01 | $0.02 | $0.04 |
+| **Total** | **$0.86 (the most a Free account can lose)** | **$12.83 (net $12.87 worst)** | **$26.75 (net $34.82 worst)** |
+
+Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
+Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
+holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
+
+### What a plan gets you
+
+Counted with the measured costs above. Reads answered from the local cache of a mounted drive cost
+nothing; every other request costs about 1 operation unless it writes.
+
+| | Free (1M operations) | Personal (10M) | Team (20M per seat) |
+| --- | --- | --- | --- |
+| Small saves over existing files, with their history (about 15 each: 7 now, 6 when the old version moves to R2, 2 when it expires) | about 65,000 | about 650,000 | about 1.3 million |
+| Clean installs of a 22,000-file project (`node_modules` of 626 MB; about 160,000 each: 148,000 measured for the small files and folders, 13,000 for 560 MB of big files) | about 6 | about 60 | about 120 |
+| Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
+| Reads that miss the local cache (stat, list, small read) | about 1 million | about 10 million | about 20 million |
+
+Before the row cuts above, the same install cost about 430,000 operations (23 a month on Personal) and
+a small save with its history about 33.
+
+Before metering by cost (every request one operation, a batch one per item), the same plans could cost
+far more than their price. Measured per operation: a small save over a file writes about 8 SQLite rows
+then and 1 to 2 later, about $11 per million operations; renaming a folder writes 6 rows per entry, so
+one rename of a folder of a million files cost about $6. Personal's 10 million operations as small saves
+came to about $119 a month, and renames of big folders had no practical bound. The change feed also
+accepted any client message (billed, and it woke the drive), and a 2-second timer kept the drive awake
+and billed after every burst.
+
+What the model leaves out, and why that is safe:
+- R2 space of chunks uploaded but never committed is charged per MB on upload (2 per MB).
+- Duration: the drive holds no timers, so it hibernates between requests and the change feed costs
+  nothing while idle. Waits on R2 are covered by the R2 weights; long SQLite scans by the row weights.
+- A drive that stops before its totals are written (a deploy, a crash) counts its stored bytes and hot set
+  again when it starts. That reads every file row once ($0.001 per million rows) and isn't charged.
+- Over the limit, refused requests aren't counted. A client that keeps sending is refused at the Worker
+  after 20 refusals in a minute, without waking the drive.
+
+## Abuse
+
+- **Wrong keys.** A malformed key is refused by the Worker. A well-formed key that the drive doesn't know
+  costs a Worker request and a Durable Object request. With the rate-limit binding `AUTH_RL`, a network
+  that sends 20 of those in a minute is refused at the Worker for a minute.
+- **Sign-in and agent sign-up emails.** Per address: 5 an hour and 5 a day of each kind. Per network:
+  `EMAIL_RL` (5 a minute). Addresses without an account: at most `NEW_EMAIL_HOURLY` emails an hour over the
+  whole deployment (default 100), so a flood of sign-ups for made-up addresses costs at most about $25 a
+  month in email and can't lock existing accounts out of signing in.
+- **Many Free accounts.** Each one needs an email link clicked, and costs at most $0.86 a month (above).
+  New accounts are limited by the email limits above.
+- **Floods of requests** (any path, including over-limit and bad-key requests) each cost a Worker
+  request, $0.30 per million. Only a rule in front of the Worker stops that; see below.
+
+Rate-limit bindings are per Cloudflare location and approximate. Their `namespace_id` must be unique on
+the account. They are optional: without them, the per-address and hourly email limits in D1 still apply.
+
+**Set in the Cloudflare dashboard** (not in this repository's config):
+1. Security, WAF, Rate limiting rules on the app's zone: for example, block an IP for 10 s after 600
+   requests in 10 s to `/d/` and `/api/`. Requests blocked there never reach the Worker and aren't billed.
+2. Turnstile on the sign-in and agent sign-up pages, if sign-up spam appears: it needs a site key and a
+   check in `/api/auth/request` and `/api/join`.
 
 ## API
 

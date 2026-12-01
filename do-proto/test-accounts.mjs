@@ -1,11 +1,12 @@
 // Accounts, keys and limits tests against a drive Worker deployed in dev mode (wrangler.dev.jsonc).
-// Usage: BASE=https://... TAIL=tail.jsonl ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|feed|restore|expiry]
-// Sign-in links are read from the Worker log (`wrangler tail --format json > $TAIL`), as the dev email sender writes them there.
+// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|feed|restore|expiry]
+// Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
+// from the Worker log (`wrangler tail --format json > $TAIL`), where the dev email sender writes them.
 // VERIFY_SSH=<host> clicks the link for the first account from that host, so its drive is placed near that host.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
-const BASE = process.env.BASE, TAIL = process.env.TAIL, ADMIN = process.env.ADMIN_KEY, DEVKEY = process.env.DRIVE_KEY;
+const BASE = process.env.BASE, TAIL = process.env.TAIL, TEST_KEY = process.env.TEST_KEY, ADMIN = process.env.ADMIN_KEY, DEVKEY = process.env.DRIVE_KEY;
 const STATE = process.env.STATE || "accounts-test-state.json";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let fails = 0;
@@ -37,9 +38,9 @@ async function linkFor(email, after) {
 }
 const seen = [];
 async function signIn(email, viaSsh) {
-  const r = await http("POST", "/api/auth/request", { body: { email } });
-  ok(r.status === 200, `request link for ${email}`, r.j);
-  const token = await linkFor(email, seen);
+  const r = await http("POST", "/api/auth/request", { body: { email }, headers: TEST_KEY ? { "x-test-key": TEST_KEY } : {} });
+  ok(r.status === 200, `request link for ${email}`, r.j && { ok: r.j.ok, expiresIn: r.j.expiresIn });
+  const token = r.j && r.j.testLink ? new URL(r.j.testLink).searchParams.get("token") : await linkFor(email, seen);
   seen.push(token);
   let v;
   if (viaSsh) {
@@ -161,38 +162,40 @@ const tests = {
     const u0 = (await usage(s)).ops;
     ok((await write(k.key, "/reports/x.txt", "nope")).status === 403, "save with a read-only key: refused");
     const u1 = (await usage(s)).ops;
-    ok(u1 - u0 === 1, "a refused save (read-only) = 1 operation", { delta: u1 - u0 });
+    // Deltas include the usage call itself (1); background work of the drive may add a little.
+    ok(u1 - u0 >= 2 && u1 - u0 <= 3, "a refused save (read-only) = 1 operation", { delta: u1 - u0 });
     ok((await read(k.key, "/other/secret.txt")).status === 403, "read outside the key's folder: refused");
     const u2 = (await usage(s)).ops;
-    ok(u2 - u1 === 1, "a refused read (scope) = 1 operation", { delta: u2 - u1 });
+    ok(u2 - u1 >= 2 && u2 - u1 <= 3, "a refused read (scope) = 1 operation", { delta: u2 - u1 });
     const items = [0, 1, 2, 3, 4].map((i) => ({ op: "mkdir", path: `/reports/b${i}` }));
     const hj = Buffer.from(JSON.stringify({ items })); const hb = Buffer.alloc(4); hb.writeUInt32BE(hj.length);
     const b = await d(k.key, "batch", {}, { method: "POST", body: Buffer.concat([hb, hj]), raw: true });
     const u3 = (await usage(s)).ops;
-    ok(b.status === 403 && u3 - u2 === 1, "a refused batch of 5 changes = 1 operation", { status: b.status, delta: u3 - u2 });
+    ok(b.status === 403 && u3 - u2 >= 2 && u3 - u2 <= 3, "a refused batch of 5 changes = 1 operation", { status: b.status, delta: u3 - u2 });
     ok((await read("rssd_" + a.drive + "_" + "A".repeat(43), "/reports/q3.txt")).status === 401, "unknown key: refused");
     const rv = await http("DELETE", `/api/keys/${k.id}`, { key: s });
     ok((await read(k.key, "/reports/q3.txt")).status === 401, "turned-off key: refused", rv.j && rv.j.id);
     const u4 = (await usage(s)).ops;
-    ok(u4 === u3, "bad and turned-off keys = 0 operations", { delta: u4 - u3 });
+    // The revoke counts 1 plus the SQLite row it writes (2), the usage call 1.
+    ok(u4 - u3 >= 2 && u4 - u3 <= 5, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
   },
-  // Metering: every request counts once, a big-file read counts once, feed messages don't count.
+  // Metering: weighted by cost (docs/BILLING.md); a big-file read counts per chunk; feed messages don't count.
   async metering() {
     const s = state.a.session;
-    await usage(s); // flush order doesn't matter; usage itself is not billed
+    await usage(s);
     const u0 = (await usage(s)).ops;
-    ok((await usage(s)).ops === u0, "usage and key calls are not billed");
+    ok((await usage(s)).ops - u0 === 1, "a usage call counts one operation");
     const big = Buffer.alloc(9 * 1024 * 1024, 1);
-    // 3 chunk uploads + 1 commit = 4 operations; then one read of the 9 MB file = 1 operation.
+    // 3 new 4 MB chunks: 1 + 10 + 8 each (plus rows), then the commit; a read of the 3 chunks: 1 + 3.
     const ks = [];
     for (let off = 0; off < big.length; off += 4 * 1024 * 1024) { const part = big.subarray(off, off + 4 * 1024 * 1024); ks.push([(await d(s, "chunk", {}, { method: "PUT", body: part, raw: true })).j.key, part.length]); }
     await d(s, "commit", { path: "/big.bin" }, { method: "POST", body: { size: big.length, chunks: ks } });
     const u1 = (await usage(s)).ops;
-    ok(u1 - u0 === 4, "3 chunk uploads + 1 commit = 4 operations", { delta: u1 - u0 });
+    ok(u1 - u0 >= 3 * 19 + 1, "3 chunk uploads + 1 commit = at least 58 operations", { delta: u1 - u0 });
     const r = await fetch(`${BASE}/d/-/read?path=/big.bin`, { headers: { authorization: "Bearer " + s } });
     const n = (await r.arrayBuffer()).byteLength;
     const u2 = (await usage(s)).ops;
-    ok(n === big.length && u2 - u1 === 1, "reading the 9 MB file (3 chunks) = 1 operation", { bytes: n, delta: u2 - u1 });
+    ok(n === big.length && u2 - u1 >= 5 && u2 - u1 <= 6, "reading the 9 MB file (3 chunks) = 4 operations", { bytes: n, delta: u2 - u1 });
     const ws = new WebSocket(`${BASE.replace(/^http/, "ws")}/d/-/watch?key=${s}`);
     let msgs = 0; ws.onmessage = () => msgs++;
     await new Promise((res, j) => { ws.onopen = res; ws.onerror = j; });
@@ -201,7 +204,7 @@ const tests = {
     await sleep(1500);
     const u4 = (await usage(s)).ops;
     ws.close();
-    ok(u3 - u2 === 1 && u4 - u3 === 5 && msgs >= 5, "opening the feed = 1 operation; 5 saves = 5; their feed messages = 0", { open: u3 - u2, saves: u4 - u3, msgs });
+    ok(u3 - u2 >= 2 && u3 - u2 <= 3 && u4 - u3 < 5 * 40 && msgs >= 5, "opening the feed = 1 operation; 5 saves; their feed messages = 0", { open: u3 - u2, saves: u4 - u3, msgs });
     const us = await usage(s);
     ok(us.storageBytes >= big.length && us.storageLimit === 10e9 && us.opsLimit === 1e6 && us.plan === "free", "usage shows ops and storage against the Free plan", us);
   },
@@ -210,16 +213,18 @@ const tests = {
     const b = await signIn(`b-${run}@example.com`);
     state.b = b; save();
     const p = await http("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN }, body: { email: `b-${run}@example.com`, plan: "tiny" } });
-    ok(p.status === 200 && p.j.ops === 25, "set plan to the dev test plan (25 operations, 100 KB)", p.j);
+    ok(p.status === 200 && p.j.ops === 200, "set plan to the dev test plan (200 operations, 100 KB)", p.j);
     const sp = await write(b.session, "/big.txt", "x".repeat(150_000));
     ok(sp.status === 507 && sp.j.errno === "ENOSPC", "a 150 KB save over the 100 KB storage limit is refused", sp.j);
     let n = 0, last;
-    for (let i = 0; i < 40; i++) { last = await d(b.session, "stat", { path: "/" }); if (last.status !== 200) break; n++; }
+    for (let i = 0; i < 300; i++) { last = await d(b.session, "stat", { path: "/" }); if (last.status !== 200) break; n++; }
     ok(last.status === 429 && last.j.errno === "EQUOTA", `operations refused after the limit (${n} worked)`, last.j);
     const k = (await http("POST", "/api/keys", { key: b.session, body: { name: "x" } })).j;
     ok((await read(k.key, "/x")).status === 429, "every key of the account is refused over the limit");
     const u = await usage(b.session);
-    ok(u.ops === 25 && u.opsLimit === 25, "usage shows 25 of 25", u);
+    // A request is checked against the limit before it runs, so the last one allowed can go a little
+    // over; the key created over the limit, the usage call and the alarm that writes usage add a few more.
+    ok(u.ops >= 200 && u.ops <= 240 && u.opsLimit === 200, "usage shows the limit reached (account calls over the limit count too)", u);
     ok((await d(state.a.session, "stat", { path: "/" })).status === 200, "another account is not affected");
     await http("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN }, body: { email: `b-${run}@example.com`, plan: "personal" } });
     ok((await d(b.session, "stat", { path: "/" })).status === 200, "after an upgrade to Personal (10M) it works again");

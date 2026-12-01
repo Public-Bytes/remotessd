@@ -27,6 +27,30 @@ export async function sendEmail(env, msg) {
   throw new Error("unknown EMAIL_MODE " + mode);
 }
 
+// Abuse guards for the emails anyone can trigger (sign-in links and agent sign-ups). Each email costs
+// money (Cloudflare Email Sending, $0.35 per 1,000 past the included 3,000 a month) and D1 rows.
+// 1. Per network: the optional rate-limit binding EMAIL_RL (per Cloudflare location, approximate).
+// 2. Per address: at most PER_ADDRESS_DAILY of each kind a day (on top of the hourly limits), which
+//    bounds what one account can cost in emails to about $0.11 a month.
+// 3. For addresses that have no account yet: at most NEW_EMAIL_HOURLY (default 100) emails an hour
+//    over the whole deployment, counted in D1. Existing accounts are held to their per-address limit
+//    only, so a flood of sign-ups for made-up addresses can't lock people out of signing in.
+// Returns null when the email may be sent, or a reason.
+const PER_ADDRESS_DAILY = 5;
+export async function emailGuard(env, req, email, table) {
+  const ip = req.headers.get("cf-connecting-ip") || "";
+  if (env.EMAIL_RL && ip) {
+    try { if (!(await env.EMAIL_RL.limit({ key: "email:" + ip })).success) return "too many emails requested from this network; wait a minute"; } catch {}
+  }
+  if (!env.DB) return null;
+  const day = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE email=? AND created>?`).bind(email, Date.now() - 86400_000).first()).n;
+  if (day >= PER_ADDRESS_DAILY) return "too many emails for this address today; try again tomorrow";
+  const max = Number(env.NEW_EMAIL_HOURLY || 100);
+  if (!max || await env.DB.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return null;
+  const n = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE created>?`).bind(Date.now() - 3600_000).first()).n;
+  return n >= max ? "sign-ups are busy right now; try again in a few minutes" : null;
+}
+
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 // The branded HTML email (sign-in and agent sign-up). `intro` and `extra` are HTML; escape anything a

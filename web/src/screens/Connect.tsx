@@ -56,7 +56,7 @@ export function Connect() {
             <p className="muted small">Add this to <code>~/.cursor/mcp.json</code> (or <code>.cursor/mcp.json</code> in a project), then click “Needs login”. To use a key, add <code>"headers": {"{"} "Authorization": "Bearer …" {"}"}</code>; don't commit a file that holds a key.</p>
             <Snippet code={JSON.stringify({ mcpServers: { remotessd: { url: mcp } } }, null, 2)} />
           </section>
-          <p className="small muted">Tools: list_files, read_file, write_file, safe_write_file, move, delete, make_folder and search. Each tool call is one operation.</p>
+          <p className="small muted">Tools: list_files, read_file, write_file, safe_write_file, move, delete, make_folder and search. Each tool call counts at least one operation.</p>
         </div>
       )}
 
