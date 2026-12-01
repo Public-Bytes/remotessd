@@ -180,6 +180,17 @@ async function stats(env) {
   return J({ requests, cap, drives: per });
 }
 
+// Hashed build files (/assets/*). A missing one would otherwise get the single-page-app fallback: the
+// HTML page, with the year-long immutable cache header of /assets/. That happens for a short while after
+// a deploy, before new files have reached every location, and for pages still open from an older build.
+// A browser refuses HTML as a script or stylesheet and would keep the bad copy for a year, so answer 404
+// without caching instead.
+async function hashedAsset(req, env) {
+  const r = await env.ASSETS.fetch(req);
+  if (!(r.headers.get("content-type") || "").startsWith("text/html")) return r;
+  return new Response("not found\n", { status: 404, headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+}
+
 export default {
   async fetch(req, env, ctx) {
     const u = new URL(req.url);
@@ -187,6 +198,7 @@ export default {
       if (u.pathname.startsWith("/api/")) return await api(req, env, u);
       if (u.pathname === "/join.txt") return joinTxt(env, u);
       if (u.pathname.startsWith("/releases/") || u.pathname === "/install.sh") return await releases(req, env, u);
+      if (u.pathname.startsWith("/assets/") && env.ASSETS) return await hashedAsset(req, env);
     } catch (e) {
       console.log(JSON.stringify({ apiError: String(e && e.stack || e).slice(0, 500) }));
       return J({ errno: "EIO", error: "internal error" }, 500);
