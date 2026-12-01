@@ -1,0 +1,84 @@
+{
+  "name": "remotessd-desktop",
+  "productName": "remoteSSD",
+  "version": "0.1.0",
+  "description": "remoteSSD desktop app: your drive as a folder, with sign-in, status and updates",
+  "homepage": "https://remotessd.com",
+  "author": {
+    "name": "remoteSSD",
+    "email": "support@remotessd.com"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js",
+    "dist": "electron-builder --linux AppImage deb",
+    "dist:x64": "electron-builder --linux AppImage deb --x64",
+    "dist:arm64": "electron-builder --linux AppImage deb --arm64",
+    "prepare-mount": "sh scripts/prepare-mount.sh"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.12"
+  },
+  "devDependencies": {
+    "electron": "45.3.2",
+    "electron-builder": "26.18.1"
+  },
+  "build": {
+    "appId": "com.remotessd.desktop",
+    "productName": "remoteSSD",
+    "executableName": "remotessd-desktop",
+    "artifactName": "remoteSSD-${version}-${arch}.${ext}",
+    "files": [
+      "src/**",
+      "assets/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin/linux-${arch}/remotessd-mount",
+        "to": "bin/remotessd-mount"
+      }
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility",
+      "icon": "build/icons",
+      "synopsis": "Your remoteSSD drive as a folder",
+      "desktop": {
+        "entry": {
+          "StartupWMClass": "remoteSSD"
+        }
+      }
+    },
+    "deb": {
+      "depends": [
+        "fuse3",
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0"
+      ]
+    },
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://app.remotessd.com/releases/desktop/linux"
+      }
+    ]
+  }
+}

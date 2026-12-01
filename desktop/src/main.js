@@ -1,0 +1,298 @@
+// remoteSSD desktop app. The window is the hosted web app (a thin shell, so phone apps can wrap the same
+// web app); this process adds what a browser can't do: the native mount, a tray icon with its state,
+// a drive key kept in the system keyring, and updates.
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, dialog, session, net } = require("electron");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const keyStore = require("./key-store");
+const { Mount } = require("./mount");
+
+const env = process.env;
+const userData = app.getPath("userData");
+const settingsFile = path.join(userData, "settings.json");
+const keyFile = path.join(userData, "drive-key.json");
+const readSettings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
+const settings = readSettings();
+
+// The one origin the window may show. Everything else opens in the system browser.
+function parseOrigin(s) {
+  const u = new URL(s);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname))) throw new Error(`${s}: must be https`);
+  return u.origin;
+}
+const ORIGIN = parseOrigin(env.REMOTESSD_APP_ORIGIN || settings.origin || "https://app.remotessd.com");
+const RELEASES = (env.REMOTESSD_RELEASES || settings.releases || "https://app.remotessd.com/releases").replace(/\/+$/, "");
+const MOUNT_DIR = path.resolve(env.REMOTESSD_MOUNT_DIR || settings.mountDir || path.join(os.homedir(), "remoteSSD"));
+const UA_TOKEN = `remoteSSD-Desktop/${app.getVersion()}`;
+const TEST = env.REMOTESSD_DESKTOP_TEST === "1";
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+app.userAgentFallback = `${app.userAgentFallback} ${UA_TOKEN}`;
+if (!app.requestSingleInstanceLock()) app.exit(0);
+
+let win = null, tray = null, quitting = false, account = null, lastError = null, busy = null;
+const mount = new Mount({ resourcesPath: process.resourcesPath, log });
+const sameOrigin = (u) => { try { return new URL(u).origin === ORIGIN; } catch { return false; } };
+
+function openExternal(u) {
+  let url;
+  try { url = new URL(u); } catch { return; }
+  if (["https:", "http:", "mailto:"].includes(url.protocol)) shell.openExternal(url.toString());
+}
+
+// ---------- window ----------
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1100, height: 760, minWidth: 380, minHeight: 500, show: !process.argv.includes("--hidden"),
+    title: "remoteSSD", icon: path.join(__dirname, "..", "assets", "icon.png"), autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, "preload.js"), sandbox: true, contextIsolation: true, nodeIntegration: false,
+      webviewTag: false, spellcheck: false, navigateOnDragDrop: false },
+  });
+  win.setMenuBarVisibility(false);
+  win.on("close", (e) => { if (!quitting) { e.preventDefault(); win.hide(); } }); // the tray keeps the app running
+  win.webContents.on("did-finish-load", () => checkSession());
+  win.webContents.on("did-navigate-in-page", () => checkSession());
+  win.on("focus", () => { checkSession(); if (offline) loadApp(); });
+  loadApp();
+}
+
+// Like the phone shells, check the service answers before pointing the window at it.
+let offline = false;
+async function loadApp() {
+  try {
+    const r = await net.fetch(`${ORIGIN}/api/mobile/compatibility`, { cache: "no-store" });
+    const j = await r.json();
+    if (j.product !== "remoteSSD") throw new Error("not a remoteSSD service");
+    offline = false;
+    await win.loadURL(ORIGIN + "/");
+  } catch (e) {
+    log("service unreachable:", e.message);
+    offline = true;
+    await win.loadFile(path.join(__dirname, "offline.html"), { query: { origin: ORIGIN } });
+    setTimeout(() => { if (offline) loadApp(); }, 15000);
+  }
+}
+
+app.on("web-contents-created", (_, wc) => {
+  wc.on("will-navigate", (e, url) => { if (!sameOrigin(url)) { e.preventDefault(); openExternal(url); } });
+  wc.on("will-redirect", (e, url) => { if (!sameOrigin(url) && !url.startsWith("file:")) { e.preventDefault(); openExternal(url); } });
+  wc.on("will-attach-webview", (e) => e.preventDefault());
+  wc.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: "deny" }; });
+});
+
+ipcMain.on("rssd:open-external", (e, url) => {
+  if (sameOrigin(e.senderFrame?.url || "")) openExternal(url);
+});
+
+// ---------- sign-in: the web app's session makes a key for this computer ----------
+const getSession = async () => {
+  if (!win || offline || !sameOrigin(win.webContents.getURL())) return undefined;
+  try {
+    // An isolated world, so page scripts can't change what this reads.
+    const r = await win.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: 'localStorage.getItem("remotessd_session")' }]);
+    return r || null;
+  } catch { return undefined; }
+};
+async function api(p, sessionKey, init = {}) {
+  const r = await net.fetch(ORIGIN + p, { ...init, headers: { authorization: `Bearer ${sessionKey}`, "content-type": "application/json", "x-client": "desktop" } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+const driveOf = (k) => (/^rssd_([0-9a-f]{20})_/.exec(k || "") || [])[1];
+
+let checking = false;
+async function checkSession() {
+  if (checking) return;
+  checking = true;
+  try {
+    const s = await getSession();
+    if (s === undefined) return;
+    if (s && (!account || account.origin !== ORIGIN || account.drive !== driveOf(s))) {
+      const name = `Desktop: ${os.hostname()}`;
+      const k = await api("/api/keys", s, { method: "POST", body: JSON.stringify({ name }) });
+      if (account?.id && account.origin === ORIGIN) await api(`/api/keys/${account.id}/revoke`, s, { method: "POST" }).catch(() => {});
+      account = { origin: ORIGIN, key: k.key, id: k.id, name, drive: k.drive };
+      const where = keyStore.save(keyFile, account);
+      log(`signed in: made key ${k.id} "${name}" for drive ${k.drive}, stored in ${where}`);
+      if (settings.autoMount !== false) doMount();
+    } else if (!s && account) {
+      log("signed out in the web app");
+      await signOut({ fromWeb: true });
+    }
+  } catch (e) { lastError = `sign-in: ${e.message}`; log(lastError); }
+  finally { checking = false; update(); }
+}
+setInterval(checkSession, 3000).unref?.();
+
+async function signOut({ fromWeb = false } = {}) {
+  busy = "Signing out…"; update();
+  await mount.stop();
+  if (!fromWeb) {
+    const s = await getSession();
+    if (s) {
+      if (account?.id) await api(`/api/keys/${account.id}/revoke`, s, { method: "POST" }).catch(() => {});
+      await api("/api/auth/logout", s, { method: "POST" }).catch(() => {});
+    }
+    await session.defaultSession.clearStorageData({ origin: ORIGIN, storages: ["localstorage", "indexdb", "cachestorage", "serviceworkers"] });
+    if (win) loadApp();
+  }
+  account = null; keyStore.remove(keyFile); busy = null; update();
+}
+
+// ---------- mount ----------
+async function doMount() {
+  if (!account) return;
+  mount.configure({ origin: account.origin, key: account.key, drive: account.drive, dir: MOUNT_DIR });
+  busy = "Mounting…"; lastError = null; update();
+  try { await mount.start(); } catch (e) { lastError = e.message; log("mount:", e.message); }
+  busy = null; update();
+}
+async function doUnmount() {
+  busy = "Unmounting (finishing uploads)…"; update();
+  const r = await mount.stop();
+  if (!r.ok) {
+    const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Cancel", "Unmount anyway"], defaultId: 0, cancelId: 0,
+      message: "The remoteSSD folder is in use", detail: `${r.error || "A program has files open in it."}\n\nUnmount anyway? Programs using it will lose access; saved changes still upload next time.` });
+    if (response === 1) await mount.stop({ force: true });
+  }
+  busy = null; update();
+}
+
+// ---------- tray ----------
+const icons = {};
+const icon = (name) => icons[name] || (icons[name] = nativeImage.createFromPath(path.join(__dirname, "..", "assets", `tray-${name}.png`)));
+let state = { id: "signed-out", label: "Not signed in" }, lastStatus = null;
+
+function computeState(st) {
+  if (busy) return { id: "busy", label: busy, icon: "sync" };
+  if (!account) return { id: "signed-out", label: lastError ? `Not signed in (${lastError})`.slice(0, 120) : "Not signed in", icon: lastError ? "error" : "offline" };
+  if (!mount.cfg || !mount.mounted) {
+    if (lastError) return { id: "error", label: `Error: ${lastError}`.slice(0, 120), icon: "error" };
+    const crashed = mount.exit && !mount.exit.expected && mount.exit.code !== 0;
+    if (crashed) return { id: "error", label: `Error: the mount stopped (${mount.lastLog().slice(0, 80)})`, icon: "error" };
+    return { id: "unmounted", label: "Not mounted", icon: "offline" };
+  }
+  const pending = st?.pending || 0;
+  if (st?.refused > 0) return { id: "error", label: `Error: ${st.refused} save${st.refused > 1 ? "s" : ""} refused by the drive`, icon: "error", pending };
+  if (st && (st.live === false || st.retryAt)) return { id: "offline", label: pending ? `Offline, ${pending} change${pending > 1 ? "s" : ""} waiting` : "Offline", icon: "offline", pending };
+  if (pending > 0) return { id: "uploading", label: `Uploading ${pending} file${pending > 1 ? "s" : ""}`, icon: "sync", pending };
+  return { id: "mounted", label: "Mounted, up to date", icon: "ok", pending: 0 };
+}
+
+function buildMenu() {
+  const signedIn = !!account, m = mount.cfg && mount.mounted;
+  return Menu.buildFromTemplate([
+    { label: state.label, enabled: false },
+    ...(signedIn ? [{ label: `Drive: ${MOUNT_DIR}`, enabled: false }] : []),
+    { type: "separator" },
+    { label: "Open remoteSSD", click: () => { win.show(); win.focus(); } },
+    { label: "Open folder", enabled: !!m, click: () => shell.openPath(MOUNT_DIR) },
+    signedIn && m ? { label: "Unmount drive", enabled: !busy, click: doUnmount } : { label: "Mount drive", enabled: signedIn && !busy, click: doMount },
+    { type: "separator" },
+    { label: "Start at login", type: "checkbox", checked: autostart.enabled(), click: (i) => autostart.set(i.checked) },
+    { label: "Check for updates", click: () => updater.check(true) },
+    { label: "Sign out", enabled: signedIn && !busy, click: () => signOut() },
+    { label: "Quit remoteSSD", click: () => app.quit() },
+  ]);
+}
+
+let lastKey = "";
+function update() {
+  if (!tray) return;
+  state = computeState(lastStatus);
+  const key = `${state.id}|${state.label}|${!!account}|${mount.mounted}|${busy}`;
+  if (key === lastKey) return;
+  lastKey = key;
+  log(`state: ${state.id} (${state.label})`);
+  tray.setImage(icon(state.icon || "ok"));
+  tray.setToolTip(`remoteSSD: ${state.label}`);
+  tray.setContextMenu(buildMenu());
+}
+async function poll() {
+  lastStatus = mount.cfg ? await mount.status() : null;
+  update();
+}
+
+// ---------- start at login (XDG autostart) ----------
+const autostart = {
+  file: path.join(env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "remotessd.desktop"),
+  enabled() { return fs.existsSync(this.file); },
+  set(on) {
+    if (!on) { try { fs.unlinkSync(this.file); } catch {} return; }
+    const exe = env.APPIMAGE || process.execPath;
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    fs.writeFileSync(this.file, `[Desktop Entry]\nType=Application\nName=remoteSSD\nExec="${exe}" --hidden\nIcon=remotessd-desktop\nX-GNOME-Autostart-enabled=true\n`);
+  },
+};
+
+// ---------- updates (electron-updater, generic provider: <releases>/desktop/linux/latest-linux.yml) ----------
+const updater = {
+  au: null,
+  init() {
+    if (!app.isPackaged || env.REMOTESSD_NO_UPDATES === "1") return;
+    try {
+      const { autoUpdater } = require("electron-updater");
+      autoUpdater.setFeedURL({ provider: "generic", url: `${RELEASES}/desktop/${process.platform}` });
+      autoUpdater.logger = { info: log, warn: log, error: log, debug: () => {} };
+      autoUpdater.on("update-downloaded", (i) => { log(`update ${i.version} downloaded; installs on quit`); });
+      this.au = autoUpdater;
+      this.check(false);
+      setInterval(() => this.check(false), 6 * 3600 * 1000).unref?.();
+    } catch (e) { log("updates off:", e.message); }
+  },
+  async check(manual) {
+    if (!this.au) { if (manual) dialog.showMessageBox({ message: "Updates are handled by your package manager for this install." }); return; }
+    try {
+      const r = await this.au.checkForUpdates();
+      if (manual && (!r || !r.isUpdateAvailable)) dialog.showMessageBox({ message: `remoteSSD ${app.getVersion()} is the newest version.` });
+    } catch (e) { log("update check:", e.message); if (manual) dialog.showMessageBox({ type: "warning", message: "Couldn't check for updates", detail: e.message }); }
+  },
+};
+
+// ---------- quit: warn while uploads are pending, then unmount ----------
+app.on("before-quit", async (e) => {
+  if (quitting) return;
+  if (!mount.ours || !mount.mounted) { quitting = true; return; }
+  e.preventDefault();
+  const st = await mount.status();
+  const pending = st?.pending || 0;
+  let force = false;
+  if (pending > 0) {
+    const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
+      message: `${pending} change${pending > 1 ? "s haven't" : " hasn't"} reached the drive yet`,
+      detail: "They are saved on this computer. If you quit now, they upload the next time remoteSSD runs, and other computers won't see them until then." });
+    if (response === 0) return;
+    force = response === 2;
+  }
+  busy = force ? "Quitting…" : "Finishing uploads…"; update();
+  let r = await mount.stop({ force });
+  if (!r.ok) r = await mount.stop({ force: true });
+  quitting = true;
+  app.quit();
+});
+
+// ---------- start ----------
+app.on("second-instance", () => { if (win) { win.show(); win.focus(); } });
+app.whenReady().then(() => {
+  account = keyStore.load(keyFile); // safeStorage can decrypt only once the app is ready
+  const ua = session.defaultSession.getUserAgent();
+  if (!ua.includes(UA_TOKEN)) session.defaultSession.setUserAgent(`${ua} ${UA_TOKEN}`);
+  session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(perm === "clipboard-sanitized-write"));
+  session.defaultSession.on("will-download", (e, item) => { e.preventDefault(); openExternal(item.getURL()); });
+  tray = new Tray(icon("offline"));
+  tray.on("click", () => { win.show(); win.focus(); });
+  createWindow();
+  update();
+  if (account && settings.autoMount !== false) doMount();
+  setInterval(poll, 1000);
+  updater.init();
+  if (TEST) {
+    // Hooks for automated tests (Playwright's Electron driver evaluates in this process).
+    globalThis.__rssd = { state: () => state, status: () => lastStatus, account: () => account && { id: account.id, drive: account.drive, name: account.name },
+      menu: () => buildMenu().items.map((i) => ({ label: i.label, enabled: i.enabled, type: i.type })),
+      popupMenu: () => buildMenu().popup({ window: win, x: 40, y: 40 }), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut };
+  }
+});
+app.on("window-all-closed", () => {}); // stay in the tray

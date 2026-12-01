@@ -1,0 +1,124 @@
+// Runs and watches remotessd-mount, the native FUSE client. The app and the `remotessd mount` CLI use the
+// same cache folder per drive (~/.cache/remotessd/mount-<drive>), so either sees a mount the other started,
+// and the mount's lock on that folder keeps them from mounting the drive twice.
+const { spawn, spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const http = require("node:http");
+
+const cacheBase = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "remotessd");
+const unescapeMnt = (s) => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+
+function isMounted(dir) {
+  try { return fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").some((l) => unescapeMnt(l.split(" ")[4] || "") === dir); }
+  catch { return false; }
+}
+
+function which(name) {
+  for (const d of (process.env.PATH || "").split(path.delimiter).concat(path.join(os.homedir(), ".local/bin"), "/usr/local/bin")) {
+    if (!d) continue;
+    try { fs.accessSync(path.join(d, name), fs.constants.X_OK); return path.join(d, name); } catch {}
+  }
+  return null;
+}
+
+// The binary shipped inside the app comes first, so the app and its mount client update together.
+function findBinary(resourcesPath) {
+  const cands = [process.env.REMOTESSD_MOUNT_BIN, resourcesPath && path.join(resourcesPath, "bin", "remotessd-mount"),
+    path.join(__dirname, "..", "bin", `linux-${process.arch}`, "remotessd-mount"), which("remotessd-mount")];
+  return cands.find((p) => { try { return p && (fs.accessSync(p, fs.constants.X_OK), true); } catch { return false; } }) || null;
+}
+
+function getJSON(addr, p, ms = 1500) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: addr.split(":")[0], port: Number(addr.split(":")[1]), path: p, timeout: ms }, (res) => {
+      let b = ""; res.on("data", (c) => (b += c)); res.on("end", () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
+    });
+    req.on("timeout", () => req.destroy()); req.on("error", () => resolve(null));
+  });
+}
+
+class Mount {
+  constructor({ resourcesPath, log = () => {} }) {
+    this.resourcesPath = resourcesPath; this.log = log;
+    this.child = null; this.exit = null; this.cfg = null;
+  }
+  configure({ origin, key, drive, dir }) {
+    const cache = path.join(cacheBase(), `mount-${drive}`);
+    this.cfg = { origin, key, drive, dir, cache, logFile: path.join(cacheBase(), `mount-${drive}.log`) };
+  }
+  get mounted() { return !!this.cfg && isMounted(this.cfg.dir); }
+  get ours() { return !!this.child; }
+
+  async start() {
+    const c = this.cfg;
+    if (!c) throw new Error("not signed in");
+    if (this.mounted) return "already";
+    const bin = findBinary(this.resourcesPath);
+    if (!bin) throw new Error("remotessd-mount was not found; reinstall the app or run the install script");
+    if (!fs.existsSync("/dev/fuse") || !which("fusermount3")) throw new Error("FUSE 3 is missing: install the fuse3 package");
+    // A mount whose program died leaves "Transport endpoint is not connected" behind.
+    if (isMounted(c.dir)) try { fs.statSync(c.dir); } catch { spawnSync("fusermount3", ["-uz", c.dir]); }
+    fs.mkdirSync(c.dir, { recursive: true });
+    fs.mkdirSync(c.cache, { recursive: true, mode: 0o700 });
+    const out = fs.openSync(c.logFile, "a", 0o600);
+    const args = ["-drive", c.drive, "-mount", c.dir, "-cache", c.cache, "-stats", "127.0.0.1:0"];
+    const child = spawn(bin, args, { env: { ...process.env, DRIVE_URL: c.origin, DRIVE_KEY: c.key }, stdio: ["ignore", out, out] });
+    fs.closeSync(out);
+    this.child = child; this.exit = null;
+    child.on("exit", (code, sig) => {
+      if (this.child === child) this.child = null;
+      this.exit = { code, sig, at: Date.now(), expected: !!child.stopping };
+      this.log(`mount exited code=${code} sig=${sig}`);
+    });
+    for (let i = 0; i < 60 && !this.mounted && this.child; i++) await new Promise((r) => setTimeout(r, 250));
+    if (!this.mounted) throw new Error("the drive did not mount: " + this.lastLog());
+    return "started";
+  }
+
+  // Unmounts, then waits for the mount program to upload what is pending and exit. With force, a mount
+  // that is still uploading is stopped after a few seconds: the journal keeps the changes and the next
+  // start uploads them.
+  async stop({ force = false } = {}) {
+    const c = this.cfg;
+    if (!c || !this.mounted) return { ok: true };
+    const external = !this.child;
+    if (external && spawnSync("systemctl", ["--user", "is-active", "--quiet", "remotessd-mount.service"]).status === 0) {
+      spawnSync("systemctl", ["--user", "stop", "remotessd-mount.service"], { timeout: 160_000 });
+      return { ok: !this.mounted };
+    }
+    const pid = this.child ? this.child.pid : Number((() => { try { return fs.readFileSync(path.join(c.cache, "lock"), "utf8").trim(); } catch { return ""; } })());
+    if (this.child) this.child.stopping = true;
+    const r = spawnSync("fusermount3", ["-u", ...(force ? ["-z"] : []), c.dir], { encoding: "utf8" });
+    if (r.status !== 0) return { ok: false, busy: /busy/i.test(r.stderr || ""), error: (r.stderr || "").trim() };
+    const limit = force ? 5000 : 160_000, t0 = Date.now();
+    while (pid && Date.now() - t0 < limit) {
+      try { process.kill(pid, 0); } catch { break; }
+      await new Promise((res) => setTimeout(res, 200));
+    }
+    if (force && pid) try { process.kill(pid, "SIGKILL"); } catch {}
+    return { ok: true };
+  }
+
+  // What the mount reports: status.json in the cache folder, refreshed from the running mount's local
+  // endpoint (the file can be a second old).
+  async status() {
+    const c = this.cfg;
+    if (!c) return null;
+    let s = null;
+    try { s = JSON.parse(fs.readFileSync(path.join(c.cache, "status.json"), "utf8")); } catch {}
+    if (s && s.stats && s.mounted !== false && this.mounted) {
+      const live = await getJSON(s.stats, "/status");
+      if (live && live.journal === s.journal) s = { ...s, ...live };
+      else if (!live) s = { ...s, live: false };
+    }
+    return s;
+  }
+
+  lastLog() {
+    try { return fs.readFileSync(this.cfg.logFile, "utf8").trim().split("\n").slice(-1)[0] || ""; } catch { return ""; }
+  }
+}
+
+module.exports = { Mount, isMounted, findBinary };

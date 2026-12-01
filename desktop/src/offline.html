@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src file:">
+<title>remoteSSD</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f7f8; --fg: #1d1d22; --muted: #6b6b75; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #16161a; --fg: #ececf1; --muted: #9a9aa5; } }
+  body { margin: 0; height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, sans-serif; text-align: center; }
+  img { width: 72px; height: 72px; opacity: .85; }
+  h1 { font-size: 20px; font-weight: 600; margin: 16px 0 4px; }
+  p { color: var(--muted); margin: 0; max-width: 28em; padding: 0 16px; }
+</style>
+</head>
+<body>
+<main>
+  <img src="../assets/icon.png" alt="">
+  <h1>Can't reach remoteSSD</h1>
+  <p>Check your internet connection. The app tries again every few seconds. Your folder keeps working with the files already on this computer.</p>
+</main>
+</body>
+</html>

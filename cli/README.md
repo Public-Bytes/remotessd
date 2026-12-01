@@ -44,6 +44,25 @@ remotessd watch [--json]                       print changes as they happen
 remotessd help
 ```
 
+## Mount the drive as a folder (Linux)
+
+```sh
+remotessd mount                 # ~/remoteSSD; or remotessd mount /some/folder
+remotessd mount --status        # pending uploads, conflicts, last error
+remotessd unmount               # waits until pending uploads are on the drive
+remotessd mount --enable        # mount now and at every login (systemd user service)
+remotessd mount --disable       # stop mounting at login
+```
+
+`mount` runs `remotessd-mount`, the native FUSE client, with the saved login. If it isn't on `PATH`
+(or named by `REMOTESSD_MOUNT_BIN`), it is downloaded from `REMOTESSD_RELEASES` (default
+`https://app.remotessd.com/releases`), checked against the release's `SHA256SUMS` and installed in
+`REMOTESSD_INSTALL_DIR` (default `~/.local/bin`, or `/usr/local/bin` as root). FUSE 3 must be installed
+(`sudo apt-get install fuse3`). The cache and journal live in `~/.cache/remotessd/mount-<drive>`, and the
+log next to them. `--enable` writes `~/.config/systemd/user/remotessd-mount.service`; stopping or
+restarting the service lets the mount upload what is pending first (up to 2 minutes). To mount at boot
+without logging in, also run `loginctl enable-linger`.
+
 Safe update loop: `remotessd cat -v F > f 2> ver`, edit `f`, then
 `remotessd put F f --if-unchanged "$(cut -d' ' -f2 ver)"`; on exit code 4, read again and retry.
 
