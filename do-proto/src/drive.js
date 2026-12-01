@@ -1312,12 +1312,15 @@ export default {
           await putChunk(env, stub, drive, body, t.have);
           return Response.json({ key, size: body.length, stored: !t.have });
         }
-        const t = await stub.op("tick", {});
-        if (t.status !== 200) return out(t);
         const k = u.searchParams.get("k") || "";
         if (!k.startsWith(`${drive}/c/`)) return Response.json({ error: "bad key" }, { status: 400 });
         const off = u.searchParams.get("off"), len = u.searchParams.get("len");
-        const o = await env.CHUNKS.get(k, off != null ? { range: { offset: Number(off), length: Number(len) } } : undefined);
+        // The drive's request count and the R2 read run side by side: a random read of a big file
+        // waits for R2 anyway, and the answer is used only if the drive allows the request.
+        const get = env.CHUNKS.get(k, off != null ? { range: { offset: Number(off), length: Number(len) } } : undefined);
+        const t = await stub.op("tick", {});
+        if (t.status !== 200) { get.then((o) => o && o.body && o.body.cancel(), () => {}); return out(t); }
+        const o = await get;
         if (!o) return Response.json({ errno: "ENOENT" }, { status: 404 });
         // A client that accepts gzip gets the chunk compressed by the runtime.
         if (/gzip/.test(req.headers.get("accept-encoding") || "") && u.searchParams.get("gz")) return new Response(o.body, { headers: { "content-encoding": "gzip" } });
