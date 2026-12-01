@@ -39,51 +39,73 @@ month's total keeps the fractions; `GET /api/usage` rounds it up. On a dev deplo
 request with the header `x-cost: 1` returns the breakdown as `_cost` (in `x-meta` for a read).
 
 Measured on a dev deployment (`do-proto/test-metering.mjs` checks the rules; the numbers below come from
-one run of every operation type):
+one run of every operation type, read from the `_cost` of each answer):
 
 | Operation | Operations counted | SQLite rows read / written | R2 writes / reads |
 | --- | --- | --- | --- |
 | `stat`, small read (up to 64 KB), `versions` | 1 | 1 / 0 | 0 / 0 |
 | `list` of 100 entries with their small files | 1.3 | 102 / 0 | 0 / 0 |
-| `tree` of 100 entries | 1.5 | 236 / 0 | 0 / 0 |
+| `tree` of 100 entries | 1.5 | 237 / 0 | 0 / 0 |
 | `readmany` of 100 files | 1.3 | 100 / 0 | 0 / 0 |
 | `search` (name or content) | 1 per 500 entries scanned | about 1 per entry | 0 / 0 |
-| Small save, new file | 15 | 5 / 7 | 0 / 0 |
-| Small save, new file in 3 new folders | 45 | 8 / 22 | 0 / 0 |
-| Small save over an existing file (kept in history) | 17 to 19 | 11 / 8 | 0 / 0 |
-| Later, moving that old version to R2 and expiring it | about 3 | | shared packs |
-| `batch` of 100 new small files | 1,410 (14 each) | 501 / 705 | 0 / 0 |
-| `batch` of 100 overwrites | 1,600 (16 each) | 1,102 / 802 | 0 / 0 |
-| `mkdir` | 13 | 4 / 6 | 0 / 0 |
-| `mv` of a file | 13 | 7 / 6 | 0 / 0 |
-| `mv` of a folder of 100 files | 1,214 (12 per entry) | 509 / 606 | 0 / 0 |
-| `rm` of a file | 27 | 11 / 13 | 0 / 0 |
-| `undelete` | 15 | 11 / 7 | 0 / 0 |
+| Small save over an existing file (kept in history) | 7 | 10 / 3 | 0 / 0 |
+| Later, moving that old version to R2 | about 6 (2 for 256 bytes or less) | 3 written (1) | shared packs |
+| 30 days later, expiring it | 2 | 1 written | |
+| Small save, new file | 9 | 5 / 4 | 0 / 0 |
+| Small save, new file in 3 new folders | 27 | 12 / 13 | 0 / 0 |
+| `batch` of 100 new small files in one folder | 608 (6 each) | 402 / 303 | 0 / 0 |
+| `batch` of 100 overwrites | 603 (6 each) | 1,000 / 300 | 0 / 0 |
+| `mkdir` | 9 | 5 / 4 | 0 / 0 |
+| `mv` of a file (to another folder; 9 within one) | 11 | 7 / 5 | 0 / 0 |
+| `mv` of a folder of 100 files | 1,010 (6 per entry, plus 4 per old version moved with it) | 508 / 504 | 0 / 0 |
+| `rm` of a file | 13 to 15 | 13 / 6 | 0 / 0 |
+| `undelete` | 9 | 11 / 4 | 0 / 0 |
 | `read` of a big file | 1 + 1 per chunk it spans | 1 / 0 | 0 / 1 per chunk |
 | `GET chunk` | 2 | 0 / 0 | 0 / 1 |
-| `PUT chunk`, new 1 MB | 23 | | 1 / 0 |
+| `PUT chunk`, new 1 MB | 23 to 27 | | 1 / 0 |
 | `PUT chunk`, already stored | 3 to 4 | | 0 / 0 |
-| `commit` of a chunked file | 14 to 16 | 7 / 7 | 0 / 0 |
-| `write` of 3 MB, new content | 67 | | 4 / 0 |
-| `write` of 3 MB, content already stored | 16.5 | 8 / 7 | 0 / 0 |
-| Merged save (two writers, text) | 37 | 29 / 18 | 0 / 0 |
+| `commit` of a chunked file | 8 (new path 12) | 14 / 3 | 0 / 0 |
+| Big files uploaded with `PUT chunk` and `commit`, new content | about 23 per MB | | 1 per chunk |
+| `write` of 3 MB, content already stored | 12.5 | 10 / 5 | 0 / 0 |
+| Merged save (two writers, text) | 13 | 25 / 6 | 0 / 0 |
 | `read` of an old version (packed in R2) | 2 | 1 / 0 | 0 / 1 |
-| `read` of a cold small file (packed in R2; it becomes hot again) | 8 | 5 / 3 | 0 / 1 |
-| `readmany` of 150 cold files in one folder | 8.8 | 154 / 3 | 0 / 1 |
-| `readmany` of 100 cold files in two folders | 3.5 | 101 / 0 | 0 / 2 |
-| `tree?data=1` or content `search` over 400 cold files | 5.2 | 807 / 0 | 0 / 2 (1.1 MB read) |
-| Later, packing a cold small file into R2 (when the hot set is full) | about 12 | about 6 written | 1 per 1,000 files or 4 MB |
-| `revert` to a packed version | 22 | 17 / 10 | 0 / 1 |
+| `revert` to a packed version | 10 | 14 / 4 | 0 / 1 |
+| `read` of a cold small file (packed in R2; it becomes hot again) | 6 | 4 / 2 | 0 / 1 |
+| `readmany` of 150 cold files in one folder | 15 | 162 / 6 | 0 / 1 |
+| `readmany` of 100 cold files in two folders | 2.4 | 100 / 0 | 0 / 1 |
+| `tree?data=1` or content `search` over 400 cold files | 5.1 | 807 / 0 | 0 / 2 (1 MB read) |
+| Later, packing a cold small file into R2 (when the hot set is full) | about 9 | 1 to 4 written | 1 per 1,000 files or 4 MB |
 | Change feed: opening it | 1 | | |
 | Change feed: messages to clients, and `ping` | 0 | | |
 | `/api` calls with a key (`usage`, `keys`, `me`, `links`) | 1 | | |
-| The alarm that writes usage (once per burst, at most every 30 s) | about 7 | | |
+| The alarm that writes usage (once per burst, at most every 30 s) | about 9 | | |
 
 Not counted: a bad, expired or turned-off key (stopped before the drive), sign-in, agent sign-up and
 billing calls. Over the monthly limit, `/api` calls with a key still work, up to 2,000 a day.
 
-Writes are the expensive part: a SQLite row written costs as much as two whole requests. A drive that
-mostly reads uses about 1 operation per request; one that saves many small files uses 15 to 20 per save.
+Writes are the expensive part: a SQLite row written costs as much as two whole requests, so the drive
+writes as few as it can. A save over an existing file writes 3 rows: the file's row, and the old version's
+row and its entry in the history index. A new file writes 4: its row, its entries in the path and folder
+indexes, and the folder's modification time (in a `batch`, once per folder). The totals of stored bytes
+and of the hot set are kept in memory and written with the usage, ids are handed out by the drive in
+blocks rather than by SQLite's `AUTOINCREMENT` (which rewrites a counter row on every insert), and no
+index is kept that a save would have to update (such as one ordering files by last use).
+
+Before these cuts, the same operations wrote two to three times as many rows (same method, same
+deployment):
+
+| Operation | Rows written before | after | Operations before | after |
+| --- | --- | --- | --- | --- |
+| Small save over an existing file | 10 | 3 | 21 | 7 |
+| Small save, new file | 9 | 4 | 19 | 9 |
+| `batch` item, new file / overwrite | 9 / 10 | 3 / 3 | 18 / 20 | 6 / 6 |
+| `mkdir` | 6 | 4 | 13 | 9 |
+| `mv` of a file to another folder | 6 | 5 | 13 | 11 |
+| `mv` of a folder, per entry | 6 | 3 | 12 | 6 |
+| `rm` of a file | 14 | 6 | 29 | 13 |
+| Moving an old version to R2 | 5 | 3 (1) | about 10 | about 6 (2) |
+| Packing a cold small file | about 6 | 1 to 4 | about 22 | about 9 |
+| Uploading a real `node_modules` (21,693 files up to 64 KB, 2,024 folders) in `batch` requests | | | 415,000 | 148,000 |
 
 ## Worst-case cost per plan
 
@@ -133,6 +155,25 @@ email allowed:
 | History packs kept up to a day past expiry | under $0.01 | $0.02 | $0.04 |
 | **Total** | **$0.86 (the most a Free account can lose)** | **$12.83 (net $12.87 worst)** | **$26.75 (net $34.82 worst)** |
 
+Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
+Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
+holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
+
+### What a plan gets you
+
+Counted with the measured costs above. Reads answered from the local cache of a mounted drive cost
+nothing; every other request costs about 1 operation unless it writes.
+
+| | Free (1M operations) | Personal (10M) | Team (20M per seat) |
+| --- | --- | --- | --- |
+| Small saves over existing files, with their history (about 15 each: 7 now, 6 when the old version moves to R2, 2 when it expires) | about 65,000 | about 650,000 | about 1.3 million |
+| Clean installs of a 22,000-file project (`node_modules` of 626 MB; about 160,000 each: 148,000 measured for the small files and folders, 13,000 for 560 MB of big files) | about 6 | about 60 | about 120 |
+| Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
+| Reads that miss the local cache (stat, list, small read) | about 1 million | about 10 million | about 20 million |
+
+Before the row cuts above, the same install cost about 430,000 operations (23 a month on Personal) and
+a small save with its history about 33.
+
 Before metering by cost (every request one operation, a batch one per item), the same plans could cost
 far more than their price. Measured per operation: a small save over a file writes about 8 SQLite rows
 then and 1 to 2 later, about $11 per million operations; renaming a folder writes 6 rows per entry, so
@@ -145,6 +186,8 @@ What the model leaves out, and why that is safe:
 - R2 space of chunks uploaded but never committed is charged per MB on upload (2 per MB).
 - Duration: the drive holds no timers, so it hibernates between requests and the change feed costs
   nothing while idle. Waits on R2 are covered by the R2 weights; long SQLite scans by the row weights.
+- A drive that stops before its totals are written (a deploy, a crash) counts its stored bytes and hot set
+  again when it starts. That reads every file row once ($0.001 per million rows) and isn't charged.
 - Over the limit, refused requests aren't counted. A client that keeps sending is refused at the Worker
   after 20 refusals in a minute, without waking the drive.
 

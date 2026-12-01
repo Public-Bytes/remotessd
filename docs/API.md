@@ -165,7 +165,7 @@ goes where:
 
 - **Current files up to 64 KB:** recently written or read ones (the hot set, up to 1 GB per drive) keep
   their bytes in SQLite, so listings and reads of them need no second lookup. When the hot set is full,
-  the drive moves the least recently used ones to R2 in packs of up to 1,000 files or 4 MB, written
+  the drive moves the ones not used for a while to R2 in packs of up to 1,000 files or 4 MB, written
   in path order so a folder's files share a pack. SQLite keeps their metadata. To clients they are
   still small (`inline`) files, read the same way:
   - `read` of a packed file is one R2 range read. A packed file that is read goes back into the hot

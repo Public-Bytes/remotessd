@@ -24,7 +24,7 @@
 // with ENOSPC before the Durable Object's 10 GB SQLite limit is near.
 //
 // Current small files work the same way once they are cold: the drive keeps a hot set of small files'
-// bytes in SQLite (up to HOT_BYTES per drive, least recently written or read first out), and the alarm
+// bytes in SQLite (up to HOT_BYTES per drive; files not written or read for a while go first), and the alarm
 // packs the rest into R2 packs like old versions, keeping [[packKey, size, offset]] in the row (see
 // packFiles()). A packed file reads with one R2 range read; readmany, tree and search read many packed
 // files with one range read per run of nearby files in a pack (see readPacked()). A packed file that is
