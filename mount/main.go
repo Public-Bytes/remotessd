@@ -707,6 +707,7 @@ type FS struct {
 	batch       *Batcher
 	j           *Journal // write-back journal; nil = every close waits for the drive
 	exclAsync   bool
+	nfs         bool // served over NFS (macOS): reads carry no process, see Read
 	lockBarrier bool
 	ttl         time.Duration
 
@@ -2636,7 +2637,12 @@ func (n *node) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int6
 	}
 	seq := off == 0 || off == h.lastEnd
 	p := n.path()
-	if off == 0 {
+	if n.f.nfs {
+		// Over NFS, Finder's previews and Quick Look read parts of every file shown (some read whole
+		// files), and the server can't tell which program reads. So there is no folder read-ahead,
+		// and read-ahead in a file starts only once it has been read in order past its first chunks.
+		seq = off >= cdcMax && off == h.lastEnd
+	} else if off == 0 {
 		n.f.noteRead(p)
 	}
 	k, err := n.f.readContent(p, h.m, dest, off, seq)
@@ -3044,6 +3050,7 @@ func main() {
 	status := flag.Bool("status", false, "print the status of the mount using -cache, and exit")
 	syncNow := flag.Bool("sync", false, "wait (up to -drain-timeout) until the mount using -cache has uploaded everything, and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	nfsMode := flag.Bool("nfs", runtime.GOOS == "darwin", "serve the drive over NFS on 127.0.0.1 and mount it with the system NFS client (the macOS route)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("remotessd-mount", version)
@@ -3098,7 +3105,7 @@ func main() {
 		batch: newBatcher(api, cnt, *batchMax), treeRoots: map[string]bool{}, rdSeen: map[string]bool{}, treeMax: *treeMax,
 		pfq: newWorkQ(*pfWorkers), pfDone: map[string]bool{}, pfAll: map[string]bool{}, pfBase: *pfBase}
 	f.root = &node{f: f}
-	f.exclAsync, f.lockBarrier, f.ttl = *exclAsync, *lockBarrier, *ttl
+	f.exclAsync, f.lockBarrier, f.ttl, f.nfs = *exclAsync, *lockBarrier, *ttl, *nfsMode
 	if *writeBack {
 		// Replays a journal left by the last run (crash or unmount with uploads pending) before
 		// serving; its uploads continue in the background.
@@ -3145,25 +3152,42 @@ func main() {
 	}
 
 	t := *ttl
-	srv, err := fs.Mount(*mnt, f.root, &fs.Options{
-		MountOptions: fuse.MountOptions{FsName: "remotessd:" + *drive, Name: "remotessd", MaxBackground: 64,
-			MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, Debug: *debug, AllowOther: *allowOther,
-			// The kernel checks permission bits against the owner shown (the mounting user), so a
-			// read-only file is read-only, as on a local disk.
-			Options:           []string{"default_permissions"},
-			ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC, EnableSymlinkCaching: true, DisableSplice: true},
-		EntryTimeout: &t, AttrTimeout: &t, NegativeTimeout: &t,
-		NullPermissions: true, // mode 0 is a real mode, not "use a default"
-		UID:             f.uid, GID: f.gid,
-	})
+	var unmount func() error
+	var wait func()
+	if *nfsMode {
+		unmount, wait, err = serveNFS(f, *mnt, *cacheDir, *drive, t)
+	} else {
+		var srv *fuse.Server
+		srv, err = fs.Mount(*mnt, f.root, &fs.Options{
+			MountOptions: fuse.MountOptions{FsName: "remotessd:" + *drive, Name: "remotessd", MaxBackground: 64,
+				MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, Debug: *debug, AllowOther: *allowOther,
+				// The kernel checks permission bits against the owner shown (the mounting user), so a
+				// read-only file is read-only, as on a local disk.
+				Options:           []string{"default_permissions"},
+				ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC, EnableSymlinkCaching: true, DisableSplice: true},
+			EntryTimeout: &t, AttrTimeout: &t, NegativeTimeout: &t,
+			NullPermissions: true, // mode 0 is a real mode, not "use a default"
+			UID:             f.uid, GID: f.gid,
+		})
+		if srv != nil {
+			unmount, wait = srv.Unmount, srv.Wait
+		}
+	}
 	if err != nil {
 		log.Fatalf("mount: %v", err)
 	}
 	log.Printf("mounted %s on %s (client %s)", base, *mnt, api.cid)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() { <-sig; log.Printf("unmounting"); srv.Unmount() }()
-	srv.Wait()
+	go func() {
+		for range sig {
+			log.Printf("unmounting")
+			if err := unmount(); err != nil {
+				log.Printf("%v", err)
+			}
+		}
+	}()
+	wait()
 	if f.j != nil {
 		// The data is safe in the journal either way; this only decides whether it is on the drive
 		// before the program exits.

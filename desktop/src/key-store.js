@@ -13,7 +13,9 @@ const path = require("node:path");
 function backend() {
   try { return safeStorage.getSelectedStorageBackend?.() || "os"; } catch { return "os"; }
 }
-const keyring = () => safeStorage.isEncryptionAvailable() && backend() !== "basic_text";
+// REMOTESSD_NO_KEYRING=1 skips the keyring, for sessions that can't answer a keyring prompt (a test run
+// over SSH while the Mac's screen is locked would wait forever for the Keychain password).
+const keyring = () => process.env.REMOTESSD_NO_KEYRING !== "1" && safeStorage.isEncryptionAvailable() && backend() !== "basic_text";
 
 function fileKey(file) {
   const f = path.join(path.dirname(file), ".drive-key-secret");
