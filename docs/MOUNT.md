@@ -38,8 +38,9 @@ across computers:
   returns at once. On the drive it waits only for what it depends on, and goes ahead of other
   uploads:
   - in a git repository, the objects and refs written before it in the same repository (a
-    `config.lock` waits for nothing else). Other computers never see a ref or index that names
-    objects that aren't on the drive yet;
+    `config.lock`, and a `HEAD.lock` that names a branch rather than a commit, wait for nothing
+    else). Other computers never see a ref or index that names objects that aren't on the drive
+    yet;
   - for any other lock file, the changes made before it in the lock's folder and below.
 
   Until then the drive still holds the lock file, so other computers see the lock as held.
