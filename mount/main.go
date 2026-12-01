@@ -261,6 +261,7 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		tries = 3
 	}
 	var lastErr error
+	busy := 0
 	for t := 0; t < tries; t++ {
 		a.cnt.net(op)
 		var rd io.Reader
@@ -297,6 +298,14 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		if res.StatusCode >= 500 {
 			lastErr = &apiErr{status: res.StatusCode, errno: "EIO"}
 			log.Printf("%s %s: %d %s", op, q.Get("path"), res.StatusCode, string(b[:min(len(b), 200)]))
+			if res.StatusCode == 503 && bytes.Contains(b, []byte(`"EBUSY"`)) && busy < 5 {
+				// The drive turned the request away without running it: safe to send again, even a
+				// rename or a create.
+				busy++
+				tries++
+				a.cnt.misc("busyRetries", 1)
+				time.Sleep(time.Duration(100<<busy) * time.Millisecond)
+			}
 			continue
 		}
 		if res.StatusCode != 200 {

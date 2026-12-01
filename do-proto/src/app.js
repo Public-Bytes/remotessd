@@ -310,7 +310,14 @@ export default {
       fetch: (r) => { const h = new Headers(r.headers); h.set("x-rssd-auth", JSON.stringify(auth)); return s.fetch(new Request(r, { headers: h })); },
     });
     const DRIVE = { idFromName: (n) => env.DRIVE.idFromName(n), get: (id) => wrap(env.DRIVE.get(id)) };
-    const res = await driveWorker.fetch(inner, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+    let res;
+    try {
+      res = await driveWorker.fetch(inner, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+    } catch (e) {
+      // The runtime turned the request away before the drive ran it, so the client may send it again.
+      if (/overloaded/i.test(String(e && e.message))) return J({ errno: "EBUSY", error: "the drive is busy; try again" }, 503);
+      throw e;
+    }
     if (res.status === 429 && m && m[2] !== "watch") {
       try {
         const body = await res.clone().json();
