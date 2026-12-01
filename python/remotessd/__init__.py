@@ -5,6 +5,7 @@
     d.write("/notes.md", "hello\\n")
     text, version = d.read_text("/notes.md", with_version=True)
     d.update("/notes.md", lambda old: old + "one more line\\n")   # safe write with retries
+    old = d.read_version("/notes.md", version=1)                  # history: versions, revert, undelete
 
 Every method makes one or a few HTTPS requests to the drive. Errors are raised as
 subclasses of RemoteSSDError (NotFound, Conflict, AuthError, QuotaExceeded, ...).
@@ -218,9 +219,9 @@ class Drive:
             data = b"".join(ex.map(get, parts))
         return (data, st.version) if with_version else data
 
-    def _range(self, path: str, a: int, b: int) -> Optional[httpx.Response]:
+    def _range(self, path: str, a: int, b: int, sel: Optional[dict] = None) -> Optional[httpx.Response]:
         try:
-            return self._req("GET", "read", {"path": path}, headers={"range": f"bytes={a}-{b}"})
+            return self._req("GET", "read", {"path": path, **(sel or {})}, headers={"range": f"bytes={a}-{b}"})
         except RemoteSSDError as e:
             if e.status == 416:
                 return None
@@ -263,6 +264,50 @@ class Drive:
                                         "limit": limit}, what="search").json()
         return [SearchHit(path=x["path"], match=x["match"], version=x["version"], size=x["size"],
                           lines=[(l["line"], l["text"]) for l in x.get("lines", [])]) for x in b["results"]]
+
+    # ---------- history ----------
+    def versions(self, path: str, limit: Optional[int] = None, before: Optional[int] = None) -> dict:
+        """A file's saved versions, newest first; history is kept 30 days after a version stops being current.
+
+        Returns {"path", "current", "versions", "next"}. "current" is the file's meta now (None if it is
+        deleted). Each entry in "versions" has vid, version, saved, ended (ms since the epoch), size,
+        by/byName (the key that saved it), how (None, "merge", "restore" or "delete") and deleted.
+        Pass before=next to get the page after this one."""
+        return self._req("GET", "versions", {"path": _norm(path), "limit": limit, "before": before}).json()
+
+    def read_version(self, path: str, vid: Optional[int] = None, version: Optional[int] = None) -> bytes:
+        """Bytes of an old version, picked by vid (from versions()) or by version number."""
+        if (vid is None) == (version is None):
+            raise ValueError("pass exactly one of vid and version")
+        path, sel = _norm(path), {"vid": vid, "version": version}
+        r = self._req("GET", "read", {"path": path, **sel}, headers={"range": f"bytes=0-{SMALL - 1}"})
+        size = json.loads(r.headers.get("x-meta", "{}")).get("size", 0)
+        if size <= SMALL:
+            return r.content
+
+        def get(a: int) -> bytes:
+            rr = self._range(path, a, min(size, a + CHUNK) - 1, sel)
+            return rr.content if rr is not None else b""
+
+        with ThreadPoolExecutor(4) as ex:
+            return r.content + b"".join(ex.map(get, range(SMALL, size, CHUNK)))
+
+    def revert(self, path: str, vid: int, if_version: Optional[int] = None) -> Entry:
+        """Make old version `vid` the file's content again, saved as a new version (history keeps
+        everything). Also brings back a deleted file. With if_version, raises Conflict if the file is no
+        longer at that version."""
+        return Entry._from(self._req("POST", "revert", {"path": _norm(path), "vid": vid, "ifVersion": if_version}).json())
+
+    def undelete(self, path: str) -> Entry:
+        """Bring back a deleted file with its last content. Raises Conflict if a file is there now and
+        NotFound if there is nothing to bring back."""
+        return Entry._from(self._req("POST", "undelete", {"path": _norm(path)}).json())
+
+    def deleted(self, path: str = "/", limit: Optional[int] = None) -> list[dict]:
+        """Files deleted in the last 30 days under the folder `path` (recursive) that do not exist now,
+        newest delete first. Each has path, deletedAt (ms), by, byName, size, and vid/version of the last
+        content (pass the vid to revert or read_version)."""
+        return self._req("GET", "deleted", {"path": _norm(path), "limit": limit}).json()["files"]
 
     # ---------- writing ----------
     def write(self, path: str, data: Union[bytes, str, BinaryIO], if_version: Optional[int] = None) -> Entry:

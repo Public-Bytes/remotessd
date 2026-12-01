@@ -33,12 +33,17 @@ belongs to). `login` also takes `--url` and `--drive`.
 remotessd ls [-l] [--json] [PATH]              list a folder (default /)
 remotessd stat [--json] PATH                   size, version, kind, mode and time
 remotessd cat [-v] [--range A-B] PATH          print a file; -v prints "version N" to stderr
+remotessd cat --version N PATH                 print an old version (or --vid V, from `versions`)
 remotessd cp ./big.iso :/isos/big.iso          copy; the drive side starts with a colon, - is stdin/stdout
 remotessd put PATH [FILE|-] [--if-unchanged V | --if-absent]
                                                write FILE or stdin; safe writes refuse if the file changed
 remotessd mv SRC DST                           move or rename (atomic)
 remotessd rm [-r] PATH                         delete a file or folder
 remotessd mkdir [-p] PATH                      create a folder
+remotessd versions [--json] PATH               a file's saved versions, newest first
+remotessd revert [--if-unchanged V] PATH VID   make an old version current again (saved as a new version)
+remotessd undelete PATH                        bring back a deleted file
+remotessd deleted [--json] [DIR]               files deleted in the last 30 days
 remotessd search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
 remotessd watch [--json]                       print changes as they happen
 remotessd help
@@ -65,6 +70,26 @@ without logging in, also run `loginctl enable-linger`.
 
 Safe update loop: `remotessd cat -v F > f 2> ver`, edit `f`, then
 `remotessd put F f --if-unchanged "$(cut -d' ' -f2 ver)"`; on exit code 4, read again and retry.
+
+## History
+
+The drive keeps every saved version of a file for 30 days after it stops being current, including
+the content of deleted files.
+
+```
+$ remotessd versions /plan.md
+VID      VERSION  SAVED (UTC)          SIZE  BY      HOW
+current  v7       2026-12-01 10:15:02   120  laptop
+42       v6       2026-12-01 09:58:40   118  agent
+37       v5       2026-11-30 17:02:11   101  laptop  merge
+$ remotessd cat --vid 42 /plan.md        # or: cat --version 6 /plan.md
+$ remotessd revert /plan.md 42           # version 6's content becomes version 8
+$ remotessd deleted /docs                # what was deleted under /docs, newest first
+$ remotessd undelete /docs/old.md        # exit 4 if a file is there now, 3 if nothing to bring back
+```
+
+HOW is `merge` when the drive merged two saves that started from the same version, `restore` for a
+version brought back from history, and `deleted` for a delete. A revert never removes history.
 
 ## Exit codes
 

@@ -30,6 +30,9 @@ Every call except the webhook needs the person's session key (`Authorization: Be
 - **Failed renewal:** the status becomes `past_due`, `paymentFailed` is set, and the plan is kept while Stripe retries. When the retries run out, Stripe cancels the subscription (or marks it unpaid, depending on the setting below), and the account falls back to Free.
 - **Over the Free limits after falling back:**
   - Files are never deleted, and existing data stays readable.
+  - Storage counts current files plus file history kept for 30 days (a big file's old version counts only
+    the chunks it doesn't share with the version after it). History older than 30 days is deleted by a
+    cleanup job, and the count drops.
   - Over storage, any write that would add bytes is refused with 507 ENOSPC. Deletes, moves and saves that make a file smaller still work, so the person can get back under the limit.
   - Over the monthly operation count, writes are refused with 429 EQUOTA. Reads keep the old plan's allowance until the end of that calendar month. From the next month, Free's 1M operations apply to everything.
 - **Where it's stored:** D1 table `billing` (migration `0002_billing.sql`) holds the Stripe customer and subscription IDs, the status and the period end for each account.

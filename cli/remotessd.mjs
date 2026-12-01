@@ -24,7 +24,9 @@ Usage: remotessd <command> [options]
   login [--key KEY] [--url URL] [--drive NAME]   check a key and save it (key is read from stdin if not given)
   ls [-l] [--json] [PATH]                       list a folder (default /)
   stat [--json] PATH                            show size, version, kind, mode and time
-  cat [-v] [--range A-B] PATH                   print a file; -v prints "version N" to stderr
+  cat [-v] [--range A-B] [--version N | --vid V] PATH
+                                                print a file; -v prints "version N" to stderr.
+                                                --version or --vid prints an old version from history
   cp SRC DST                                    copy; mark the drive side with a leading colon:
                                                   remotessd cp ./big.iso :/isos/big.iso
                                                   remotessd cp :/isos/big.iso ./big.iso
@@ -35,6 +37,11 @@ Usage: remotessd <command> [options]
   mv SRC DST                                    move or rename a file or folder (atomic)
   rm [-r] PATH                                  delete a file, or an empty folder; -r deletes a folder tree
   mkdir [-p] PATH                               create a folder; -p creates parents and accepts an existing folder
+  versions [--json] [--limit N] [--before VID] PATH
+                                                list a file's saved versions, newest first (kept 30 days)
+  revert [--if-unchanged V] PATH VID            make old version VID the file's content again (as a new version)
+  undelete PATH                                 bring back a deleted file with its last content
+  deleted [--json] [--limit N] [DIR]            list files deleted in the last 30 days under DIR (default /)
   search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
   watch [--json]                                print changes made to the drive as they happen
   mount [DIR] [--foreground]                    show the drive as a folder (Linux; default ~/remoteSSD). Installs
@@ -51,7 +58,7 @@ is on PATH or REMOTESSD_MOUNT_BIN names it, into REMOTESSD_INSTALL_DIR (default 
 or /usr/local/bin as root).
 
 Exit codes: 0 ok, 1 other error, 2 bad usage, 3 not found, 4 conflict (safe write refused,
-already exists, folder not empty), 5 key refused, 6 network or server error, 7 request limit reached.`;
+already exists, folder not empty, undelete over an existing file), 5 key refused, 6 network or server error, 7 request limit reached.`;
 
 class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 
@@ -163,11 +170,12 @@ async function upload(c, path, src, ifVersion) {
 
 // Downloads PATH to a local file (or stdout with "-"). Big files come down as 4 MB ranges, PAR at a
 // time, written in place into a temporary file that is renamed when complete.
-async function download(c, path, dest) {
-  const st = await c.json("stat", { path });
+// sel picks an old version ({vid} or {version}); st is then that version's meta, as read already.
+async function download(c, path, dest, sel = {}, st = null) {
+  st ||= await c.json("stat", { path });
   if (st.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
   if (dest === "-" && st.size <= SMALL) {
-    const r = await c.check(await c.call("read", { path }), path);
+    const r = await c.check(await c.call("read", { path, ...sel }), path);
     out(Buffer.from(await r.arrayBuffer())); return st;
   }
   const tmp = dest === "-" ? null : join(dirname(dest), `.${basename(dest)}.remotessd-${process.pid}`);
@@ -177,7 +185,7 @@ async function download(c, path, dest) {
   try {
     await pool(PAR, n, async (i) => {
       const a = i * CHUNK, b = Math.min(st.size, a + CHUNK) - 1;
-      const r = await c.check(await c.call("read", { path }, st.size ? { headers: { range: `bytes=${a}-${b}` } } : {}), path);
+      const r = await c.check(await c.call("read", { path, ...sel }, st.size ? { headers: { range: `bytes=${a}-${b}` } } : {}), path);
       const md = JSON.parse(r.headers.get("x-meta") || "{}");
       if (md.version !== st.version) throw new Fail(EXIT.CONFLICT, `${path}: changed while copying (version ${st.version} -> ${md.version}); try again`);
       const buf = Buffer.from(await r.arrayBuffer());
@@ -228,19 +236,21 @@ const cmds = {
     out(`path: ${s.path}\nkind: ${kindName[s.kind]}\nsize: ${s.size}\nversion: ${s.version}\nmode: ${(s.mode & 0o7777).toString(8)}\nmodified: ${new Date(s.mtime).toISOString()}\n`);
   },
   async cat(argv, c) {
-    const { opts, pos } = parseArgs(argv, { v: "bool", range: "value", alias: { "with-version": "v" } });
-    need(pos, 1, "cat [-v] [--range A-B] PATH");
+    const { opts, pos } = parseArgs(argv, { v: "bool", range: "value", version: "value", vid: "value", alias: { "with-version": "v" } });
+    need(pos, 1, "cat [-v] [--range A-B] [--version N | --vid V] PATH");
     const path = rpath(pos[0]);
+    for (const k of ["version", "vid"]) if (opts[k] != null && !/^\d+$/.test(opts[k])) throw new Fail(EXIT.USAGE, `--${k} takes a number`);
+    const sel = { version: opts.version, vid: opts.vid };
     if (opts.range) {
       if (!/^\d*-\d*$/.test(opts.range)) throw new Fail(EXIT.USAGE, "--range is A-B, A- or -N (bytes, B included)");
-      const r = await c.call("read", { path }, { headers: { range: `bytes=${opts.range}` } });
+      const r = await c.call("read", { path, ...sel }, { headers: { range: `bytes=${opts.range}` } });
       if (r.status === 416) return;
       await c.check(r, path);
       if (opts.v) process.stderr.write(`version ${JSON.parse(r.headers.get("x-meta")).version}\n`);
       return out(Buffer.from(await r.arrayBuffer()));
     }
     // One request (one consistent version) unless the file is big.
-    const r = await c.check(await c.call("read", { path }, { headers: { range: `bytes=0-${SMALL - 1}` } }), path);
+    const r = await c.check(await c.call("read", { path, ...sel }, { headers: { range: `bytes=0-${SMALL - 1}` } }), path);
     const md = JSON.parse(r.headers.get("x-meta"));
     if (md.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
     if (md.size <= SMALL) {
@@ -248,7 +258,7 @@ const cmds = {
       return out(Buffer.from(await r.arrayBuffer()));
     }
     await r.body?.cancel();
-    const st = await download(c, path, "-");
+    const st = await download(c, path, "-", sel, opts.version || opts.vid ? md : null);
     if (opts.v) process.stderr.write(`version ${st.version}\n`);
   },
   async cp(argv, c) {
@@ -327,6 +337,40 @@ const cmds = {
     }
     if (b.truncated) process.stderr.write(`(more results exist; use --limit or --path)\n`);
     if (!b.results.length) process.exitCode = EXIT.NOTFOUND;
+  },
+  async versions(argv, c) {
+    const { opts, pos } = parseArgs(argv, { json: "bool", limit: "value", before: "value" });
+    need(pos, 1, "versions [--json] [--limit N] [--before VID] PATH");
+    const b = await c.json("versions", { path: rpath(pos[0]), limit: opts.limit, before: opts.before });
+    if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
+    const who = (v) => v.byName || v.by || "-";
+    const rows = [["VID", "VERSION", "SAVED (UTC)", "SIZE", "BY", "HOW"]];
+    if (b.current) rows.push(["current", `v${b.current.version}`, fmtTime(b.current.saved ?? b.current.mtime), String(b.current.size), who(b.current), b.current.how || ""]);
+    for (const v of b.versions) rows.push([String(v.vid), `v${v.version}`, fmtTime(v.saved), String(v.size), who(v), v.deleted ? "deleted" : v.how || ""]);
+    const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
+    for (const r of rows) out(r.map((x, i) => i === 3 ? x.padStart(w[i]) : x.padEnd(w[i])).join("  ").trimEnd() + "\n");
+    if (b.next != null) process.stderr.write(`(older versions exist: --before ${b.next})\n`);
+  },
+  async revert(argv, c) {
+    const { opts, pos } = parseArgs(argv, { "if-unchanged": "value" });
+    need(pos, 2, "revert [--if-unchanged V] PATH VID");
+    const iv = opts["if-unchanged"];
+    if (!/^\d+$/.test(pos[1]) || (iv != null && !/^\d+$/.test(iv))) throw new Fail(EXIT.USAGE, "VID and --if-unchanged take numbers (see `remotessd versions PATH`)");
+    const m = await c.json("revert", { path: rpath(pos[0]), vid: pos[1], ifVersion: iv }, { method: "POST" });
+    out(`version ${m.version}\n`);
+  },
+  async undelete(argv, c) {
+    const { pos } = parseArgs(argv, {});
+    need(pos, 1, "undelete PATH");
+    const m = await c.json("undelete", { path: rpath(pos[0]) }, { method: "POST" });
+    out(`version ${m.version}\n`);
+  },
+  async deleted(argv, c) {
+    const { opts, pos } = parseArgs(argv, { json: "bool", limit: "value" });
+    const path = rpath(pos[0]);
+    const b = await c.json("deleted", { path, limit: opts.limit });
+    if (opts.json) return out(JSON.stringify(b.files, null, 2) + "\n");
+    for (const f of b.files) out(`${fmtTime(f.deletedAt)} ${String(f.size).padStart(12)} ${(f.byName || f.by || "-").padEnd(16)} ${f.path}\n`);
   },
   async watch(argv, c, cfg) {
     const { opts } = parseArgs(argv, { json: "bool" });

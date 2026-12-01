@@ -15,6 +15,11 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
   R2, keyed by their SHA-256. An edit in the middle of a big file only uploads the chunks that changed.
 - **Every file has a version.** Writes can be conditional on it (`ifVersion`), which gives clients a
   compare-and-swap for safe concurrent edits.
+- **History for 30 days.** Every version of every file is kept for 30 days after it is replaced or
+  deleted, and any client can list a file's versions, read one, restore it or undelete a file. Two saves
+  of one text file through the mounted folder are merged when they change different lines; otherwise
+  the last save wins and the other stays in history. A Durable Object alarm deletes expired history and
+  the R2 chunks nothing uses any more.
 - **A WebSocket change feed** per drive tells clients about every change, so they can cache aggressively and
   drop exactly what changed.
 - **Accounts** (sign-in by email link, session and agent keys, plans, usage) live in D1 and in each drive's
@@ -24,7 +29,7 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
 
 | Path | What it is |
 | --- | --- |
-| `do-proto/` | The main Cloudflare Worker and the drive Durable Object. `src/drive.js` is the drive (file tree, chunks, change feed); `src/app.js` wraps it with accounts, keys, metering (`account-drive.js`), billing (`billing.js`, Stripe), agent sign-up (`join.js`, `join.txt`) and serves the web app as static assets. D1 migrations are in `migrations-accounts/`. Tests: `test-accounts.mjs`, `test-ops.mjs`, `test-billing.mjs`. |
+| `do-proto/` | The main Cloudflare Worker and the drive Durable Object. `src/drive.js` is the drive (file tree, chunks, change feed); `src/app.js` wraps it with accounts, keys, metering (`account-drive.js`), billing (`billing.js`, Stripe), agent sign-up (`join.js`, `join.txt`) and serves the web app as static assets. D1 migrations are in `migrations-accounts/`. Tests: `test-accounts.mjs`, `test-ops.mjs`, `test-versions.mjs`, `test-billing.mjs`, `test-merge.mjs` (no network). |
 | `mount/` | `remotessd-mount`, a Linux FUSE client in Go: on-disk content cache, write-back journal, the same chunking as the Worker (`cdc.go`). `mount.sh` starts and stops a mount; `test/` has smoke tests. |
 | `cli/` | `remotessd`, a dependency-free Node CLI (`ls`, `cat`, `cp`, `put`, `mv`, `rm`, `search`, `watch`, ...). |
 | `python/` | `remotessd`, a Python SDK (`Drive`, safe writes with retries, uploads and downloads). |
@@ -78,6 +83,8 @@ The remaining tests run against a deployed drive (see below) and are configured 
 | `node mcp/test/oauth-test.mjs` | `MCP_URL`, `DRIVE_URL`, `DRIVE_WORKER` (a dev-mode drive) |
 | `node do-proto/test-accounts.mjs` | `BASE`, `TAIL`, `ADMIN_KEY`, `DRIVE_KEY` (dev mode) |
 | `node do-proto/test-ops.mjs` | `BASE`, `TEST_KEY` |
+| `node do-proto/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment |
+| `node do-proto/test-merge.mjs` | nothing (unit test of the merge) |
 | `node do-proto/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
 | `node web/test/e2e.mjs`, `node web/test/join-e2e.mjs` | `APP` or `BASE`, `TEST_KEY` (and Playwright) |
 | `xvfb-run -a node desktop/test/e2e.mjs` | `APP`, `TEST_KEY` (dev mode), Playwright from `web/`, FUSE |
@@ -164,6 +171,8 @@ and set its `KEY` and `TEST_KEY` secrets too.
 | `MAX_ACCOUNTS` | var | Most accounts that can be created; `0` or unset means no limit. |
 | `DRIVES` | var | Comma-separated drive names reachable with the dev `KEY` (dev mode). |
 | `RELEASES_PREFIX` | var | Key prefix of release files in the `RELEASES` bucket, served at `/releases/*` and `/install.sh` (default `releases/`). |
+| `VERSION_RETENTION_MS` | var, tests only | How long file history is kept after a version is replaced (default 30 days). |
+| `CHUNK_GRACE_MS`, `CHUNK_SWEEP_MS`, `CLEANUP_EVERY_MS` | var, tests only | Cleanup timing: an unused chunk's minimum age before it is marked for deletion (default 1 day), the wait between marking and deleting it from R2 (10 minutes), and how often the cleanup alarm runs (6 hours). |
 
 Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: release files), `DB` (D1), `ASSETS` (web app), `EMAIL` (send_email).
 

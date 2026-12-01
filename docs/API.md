@@ -95,6 +95,11 @@ Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `b
 - Missing parent folders are created.
 - Optional `mode=<decimal>` and `mtime=<ms>`.
 - Without `ifVersion`, the last save wins. The replaced version stays in the drive's history.
+- `base=<version you started from>` makes it an ordinary save that knows its starting point, as the
+  mounted folder sends. If the file changed since, the drive merges the two saves when the file is text
+  and the changes are on different lines (the answer has `"merged": true` and the file holds both).
+  Otherwise the last save wins (the answer has `"overwrote": <version>`), and the other save stays in
+  history. It is never refused. See "Two saves of the same file" below.
 - One request can carry up to about 100 MB, Cloudflare's request body limit. For anything over a few MB, use chunked upload (below), which can be retried part by part.
 
 ### Safe write: only if unchanged
@@ -120,6 +125,38 @@ loop:
 ```
 
 Never retry a refused safe write with the same content, because that would erase the other writer's change. In testing, two clients each appended 50 lines this way, through the CLI and through the Python SDK, and the file ended with all 100 lines.
+
+### Two saves of the same file
+
+A save with `base` (the mounted folder's saves, or `write?base=`) that started from an older version than
+the drive's is handled like this:
+
+- **Text files** (valid UTF-8, no NUL bytes, up to 8 MB; the extension doesn't matter) are merged line by
+  line against the version both saves started from. If the changes don't touch the same lines, both are
+  kept. The save itself is kept as a version of its own, and the merged file is the version after it
+  (`"saved"` in the answer is the save's own version, `"version"` the merged one). Lines are compared
+  without their line endings, and the result uses one line ending throughout: the one a save changed to,
+  or else the file's own.
+- **Overlapping changes and other files**: the last save wins, and the version it replaced stays in
+  history. There are no conflict copies.
+- A safe write (`ifVersion`) is never merged; it is refused as above.
+
+### History: versions, old versions, restore, undelete
+
+Every version of every file is kept for 30 days after it stopped being current: saves, merges, restores
+and deletes, with when, who (the key's id and name) and the size. A file's history moves with it when it
+is renamed. Kept versions count toward storage; each request below is one operation.
+
+| Request | What it does |
+| --- | --- |
+| `GET versions?path=[&limit=&before=]` | The file's current version and its history, newest first: `{"current": {...} or null, "versions": [{"vid", "version", "saved", "ended", "size", "hash", "by", "byName", "how", "deleted"}], "next"}`. `how` is `"merge"`, `"restore"`, `"delete"` (an entry marking a delete, `"deleted": true`) or null. Pass `next` as `before` for older entries. |
+| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). |
+| `POST revert?path=&vid=[&ifVersion=]` | Makes an old version current again, as a new version. Works on a deleted file too. |
+| `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
+| `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
+
+A file that is deleted and brought back, or created again, continues its version numbers. Whole-drive
+restore (`restore?t=`) is still there for undoing many changes at once.
 
 ### Chunked upload for big files
 
@@ -315,6 +352,11 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `delete` | Deletes a file or an empty folder. |
 | `make_folder` | Creates a folder with its parents. |
 | `search` | Searches by name and by content. |
+| `list_versions` | Lists a file's saved versions (kept 30 days), newest first, with vid, version, time, size, who saved it and how (merge, restore, deleted). Read-only. |
+| `read_version` | Reads an old version by `vid` or `version`; answers like `read_file`. Read-only. |
+| `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |
+| `undelete_file` | Brings back a deleted file with its last content. Fails if a file is there now. |
+| `list_deleted` | Lists files deleted in the last 30 days under a folder. Read-only. |
 
 The tool descriptions tell the model the safe-write retry loop. A conflict answer says exactly what to do next. Writes through MCP are limited to 10 MB. Each tool call is one drive request, except `make_folder`, which makes one per path level, and `delete` on a folder, which makes two.
 
@@ -327,6 +369,11 @@ remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with '
 remotessd cp :/media/video.mp4 ./copy.mp4
 remotessd cat -v /shared/todo.md > todo.md 2> ver   # "version N" on stderr
 remotessd put /shared/todo.md todo.md --if-unchanged "$(cut -d' ' -f2 ver)"   # exit 4: changed since; read again
+remotessd versions /shared/todo.md               # table: VID, VERSION, SAVED, SIZE, BY, HOW (merge/restore/deleted); --json for all fields
+remotessd cat --version 3 /shared/todo.md        # an old version; or --vid V with a vid from `versions`
+remotessd revert /shared/todo.md 42              # vid 42's content becomes a new version; --if-unchanged V makes it safe
+remotessd deleted /shared                        # files deleted in the last 30 days under /shared
+remotessd undelete /shared/old.md                # exit 4 if a file is there now, 3 if there is nothing to bring back
 ```
 
 Run `remotessd help` for every command. Exit codes:
@@ -355,7 +402,15 @@ d.safe_write("/notes.md", text + "more\n", v)                # raises Conflict i
 d.append("/log.md", "one line\n")                            # safe-write loop with retries built in
 d.upload("big.iso", "/isos/big.iso"); d.download("/isos/big.iso", "copy.iso")
 d.search("TODO", path="/src"); d.move("/a", "/b"); d.mkdir("/x/y", parents=True); d.delete("/x", recursive=True)
+
+h = d.versions("/notes.md")                                  # {"current", "versions": [{"vid", "version", "saved", ...}], "next"}
+old = d.read_version("/notes.md", vid=h["versions"][0]["vid"])   # or version=N
+d.revert("/notes.md", h["versions"][0]["vid"], if_version=h["current"]["version"])   # saved as a new version
+for f in d.deleted("/docs"):                                 # deleted in the last 30 days: path, deletedAt, size, vid, version
+    d.undelete(f["path"])                                    # Conflict if a file is there now
 ```
+
+`versions(path, limit=None, before=None)` returns one page of history; pass `before=h["next"]` for the next. `read_version` takes exactly one of `vid` and `version`, and raises `NotFound` for a version that isn't kept. `revert` and `undelete` return the file's new `Entry`.
 
 Errors are `NotFound`, `Conflict` (with `.current_version`), `AuthError`, `QuotaExceeded` and `ServerError`, all subclasses of `RemoteSSDError`. See `python/examples/agent_notes.py`.
 

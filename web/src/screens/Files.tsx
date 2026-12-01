@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent } from "../api";
+import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted } from "../api";
 import { navigate, busy } from "../App";
 import { startDownload } from "../shell";
-import { Icon, Modal, fmtBytes, fmtDate, toast } from "../ui";
+import { Icon, Modal, fmtBytes, fmtDate, fmtWhen, toast } from "../ui";
 
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
 const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -29,6 +29,8 @@ type Dialog =
   | { t: "move"; e: Entry }
   | { t: "delete"; e: Entry }
   | { t: "mkdir" }
+  | { t: "versions"; path: string }
+  | { t: "deleted" }
   | null;
 
 export function Files({ path }: { path: string }) {
@@ -159,13 +161,16 @@ export function Files({ path }: { path: string }) {
         <input ref={fileInput} type="file" multiple hidden data-testid="file-input" onChange={(e) => { const fs = [...(e.target.files || [])]; e.target.value = ""; uploadFiles(fs.map((f) => ({ file: f, rel: f.name }))); }} />
       </div>
 
-      <nav className="crumbs" aria-label="Folder">
-        <button onClick={() => navigate("/files")}>My drive</button>
-        {crumbs.map((c, i) => (
-          <span key={i} className="row" style={{ gap: 2 }}><span className="sep">/</span>
-            <button onClick={() => navigate(urlFor("/" + crumbs.slice(0, i + 1).join("/")))}>{c}</button></span>
-        ))}
-      </nav>
+      <div className="crumbs-row">
+        <nav className="crumbs grow" aria-label="Folder">
+          <button onClick={() => navigate("/files")}>My drive</button>
+          {crumbs.map((c, i) => (
+            <span key={i} className="row" style={{ gap: 2 }}><span className="sep">/</span>
+              <button onClick={() => navigate(urlFor("/" + crumbs.slice(0, i + 1).join("/")))}>{c}</button></span>
+          ))}
+        </nav>
+        <button className="ghost" onClick={() => setDialog({ t: "deleted" })}><Icon n="trash" />Recently deleted</button>
+      </div>
 
       {err && <div className="notice err" role="alert">{err} <button className="ghost" onClick={() => load()}>Retry</button></div>}
 
@@ -212,6 +217,7 @@ export function Files({ path }: { path: string }) {
                           <div className="pop" role="menu" onClick={() => setMenu(null)}>
                             {e.kind === "f" && <button role="menuitem" onClick={() => setDialog({ t: "preview", e })}><Icon n="eye" />Preview</button>}
                             {e.kind === "f" && <button role="menuitem" onClick={() => download(e.path)}><Icon n="download" />Download</button>}
+                            {e.kind === "f" && <button role="menuitem" onClick={() => setDialog({ t: "versions", path: e.path })}><Icon n="history" />Versions</button>}
                             <button role="menuitem" onClick={() => setDialog({ t: "rename", e })}><Icon n="edit" />Rename</button>
                             <button role="menuitem" onClick={() => setDialog({ t: "move", e })}><Icon n="move" />Move</button>
                             <button role="menuitem" className="danger" onClick={() => setDialog({ t: "delete", e })}><Icon n="trash" />Delete</button>
@@ -242,7 +248,9 @@ export function Files({ path }: { path: string }) {
         </div></div>
       )}
 
-      {dialog?.t === "preview" && <Preview e={dialog.e} onClose={() => setDialog(null)} onDownload={() => download(dialog.e.path)} />}
+      {dialog?.t === "preview" && <Preview e={dialog.e} onClose={() => setDialog(null)} onDownload={() => download(dialog.e.path)} onVersions={() => setDialog({ t: "versions", path: dialog.e.path })} />}
+      {dialog?.t === "versions" && <VersionsDialog path={dialog.path} onClose={() => setDialog(null)} onDone={() => load()} onDownload={() => download(dialog.path)} />}
+      {dialog?.t === "deleted" && <DeletedDialog dir={path} onClose={() => setDialog(null)} onDone={() => load()} />}
       {dialog?.t === "mkdir" && (
         <NameDialog title="New folder" label="Folder name" initial="" action="Create" onClose={() => setDialog(null)}
           run={async (n) => { await drive.mkdir(join(path, n)); load(); }} />
@@ -324,30 +332,150 @@ function DeleteDialog({ e, onClose, onDone }: { e: Entry; onClose: () => void; o
   );
 }
 
-function Preview({ e, onClose, onDownload }: { e: Entry | SearchHit; onClose: () => void; onDownload: () => void }) {
-  const [s, set] = useState<{ img?: string; text?: string; none?: string } | null>(null);
+type Shown = { img?: string; text?: string; none?: string };
+// Loads what a preview shows: images and small text files inline, otherwise a reason there is none.
+// `id` names the content (path, or path plus old version), so switching versions reloads.
+function usePreview(name: string, size: number, id: string, read: () => Promise<Response>) {
+  const [s, set] = useState<Shown | null>(null);
   useEffect(() => {
     let url: string | undefined, live = true;
+    set(null);
+    if (!id) return;
     (async () => {
-      const isImg = IMG.test(e.path), maybeText = TEXT.test(e.path) || !/\.[^/]+$/.test(baseName(e.path)) || e.size < 4096;
-      if (isImg && e.size <= 25e6) {
-        const b = await (await drive.read(e.path)).blob();
-        url = URL.createObjectURL(e.path.toLowerCase().endsWith(".svg") ? new Blob([b], { type: "image/svg+xml" }) : b);
+      const isImg = IMG.test(name), maybeText = TEXT.test(name) || !/\.[^/]+$/.test(name) || size < 4096;
+      if (isImg && size <= 25e6) {
+        const b = await (await read()).blob();
+        url = URL.createObjectURL(name.toLowerCase().endsWith(".svg") ? new Blob([b], { type: "image/svg+xml" }) : b);
         if (live) set({ img: url });
-      } else if (!isImg && maybeText && e.size <= 2e6) {
-        const buf = new Uint8Array(await (await drive.read(e.path)).arrayBuffer());
+      } else if (!isImg && maybeText && size <= 2e6) {
+        const buf = new Uint8Array(await (await read()).arrayBuffer());
         if (buf.subarray(0, 8000).includes(0)) { if (live) set({ none: "This looks like a binary file." }); return; }
         if (live) set({ text: new TextDecoder().decode(buf) });
-      } else if (live) set({ none: e.size > 2e6 ? "This file is too big to preview here." : "No preview for this kind of file." });
+      } else if (live) set({ none: size > 2e6 ? "This file is too big to preview here." : "No preview for this kind of file." });
     })().catch((x) => live && set({ none: errText(x) }));
     return () => { live = false; if (url) URL.revokeObjectURL(url); };
-  }, [e.path]);
+  }, [id]);
+  return s;
+}
+function PreviewBody({ s, name }: { s: Shown | null; name: string }) {
+  return !s ? <div className="empty">Loading…</div> : s.img ? <img className="preview-img" src={s.img} alt={name} /> :
+    s.text != null ? <pre className="preview-text" data-testid="preview-text">{s.text}</pre> : <div className="empty">{s.none}</div>;
+}
+
+function Preview({ e, onClose, onDownload, onVersions }: { e: Entry | SearchHit; onClose: () => void; onDownload: () => void; onVersions: () => void }) {
+  const s = usePreview(baseName(e.path), e.size, e.path, () => drive.read(e.path));
   return (
     <Modal title={baseName(e.path)} onClose={onClose} wide>
       <div className="tiny">{fmtBytes(e.size)} · version {e.version} · {fmtDate(e.mtime)}</div>
-      {!s ? <div className="empty">Loading…</div> : s.img ? <img className="preview-img" src={s.img} alt={baseName(e.path)} /> :
-        s.text != null ? <pre className="preview-text" data-testid="preview-text">{s.text}</pre> : <div className="empty">{s.none}</div>}
-      <div className="acts"><button className="primary" onClick={onDownload}><Icon n="download" />Download</button></div>
+      <PreviewBody s={s} name={baseName(e.path)} />
+      <div className="acts"><button onClick={onVersions}><Icon n="history" />Versions</button><button className="primary" onClick={onDownload}><Icon n="download" />Download</button></div>
+    </Modal>
+  );
+}
+
+const who = (byName: string | null, by: string | null) => byName || (by ? `key ${by.slice(0, 6)}` : "unknown");
+
+function VersionsDialog({ path, onClose, onDone, onDownload }: { path: string; onClose: () => void; onDone: () => void; onDownload: () => void }) {
+  const [h, setH] = useState<{ current: Version | null; versions: Version[]; next: number | null } | null>(null);
+  const [sel, setSel] = useState<Version | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const name = baseName(path);
+  const load = async (before?: number) => {
+    try {
+      const r = await drive.versions(path, before);
+      const more = before && h ? h.versions.concat(r.versions) : r.versions;
+      setH({ ...r, versions: more }); setErr(null);
+      if (!before) setSel(r.current ?? r.versions.find((v) => !v.deleted) ?? null);
+    } catch (x) { setErr(errText(x)); }
+  };
+  useEffect(() => { load(); }, [path]);
+  const rows = h ? [...(h.current ? [h.current] : []), ...h.versions] : [];
+  const isCur = (v: Version | null) => !!v && v === h?.current;
+  const s = usePreview(name, sel?.size ?? 0, sel ? `${sel.vid ?? "cur"}-${sel.version}` : "", () => drive.read(path, isCur(sel) ? undefined : sel!.vid));
+  const restore = async () => {
+    if (!sel?.vid) return;
+    setWorking(true);
+    try {
+      const e = await drive.revert(path, sel.vid, h?.current?.version);
+      toast(`Restored version ${sel.version} as version ${e.version}`); onDone(); await load();
+    } catch (x) { setErr(x instanceof ApiError && x.errno === "ECONFLICT" ? "The file changed meanwhile. Look again and retry." : errText(x)); load(); }
+    setWorking(false);
+  };
+  const saveOld = async () => {
+    try {
+      const u = URL.createObjectURL(await (await drive.read(path, sel!.vid)).blob());
+      const a = document.createElement("a"); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 10000);
+    } catch (x) { toast(errText(x)); }
+  };
+  return (
+    <Modal title={`Versions of ${name}`} onClose={onClose} wide>
+      {err && <div className="notice err" role="alert">{err}</div>}
+      {!h ? <div className="empty">Loading…</div> : (
+        <div className="versions">
+          <div className="card flush vlist" role="list" aria-label="Versions">
+            {rows.map((v) => (
+              <button key={`${v.vid ?? "cur"}-${v.version}-${v.saved}`} role="listitem" className={"vrow" + (v === sel ? " on" : "")} data-version={v.version}
+                aria-current={v === sel} disabled={!!v.deleted} onClick={() => setSel(v)}>
+                <span className="grow">
+                  <span className="vtime">{fmtWhen(v.saved)}</span>
+                  <span className="tiny">{v.deleted ? `deleted by ${who(v.byName, v.by)}` : `v${v.version} · ${fmtBytes(v.size)} · ${who(v.byName, v.by)}`}</span>
+                </span>
+                {isCur(v) && <span className="pill ok">Current</span>}
+                {v.how === "merge" && <span className="pill accent">Merged</span>}
+                {v.how === "restore" && <span className="pill">Restored</span>}
+                {v.deleted && <span className="pill danger">Deleted</span>}
+              </button>
+            ))}
+            {rows.length === 0 && <div className="empty small">No history for this file.</div>}
+            {h.next != null && <button className="ghost vmore" onClick={() => load(h.next!)}>Show older</button>}
+          </div>
+          <div className="stack vpane">
+            {sel ? <>
+              <div className="tiny">{isCur(sel) ? "Current version" : `Version ${sel.version}, saved ${fmtWhen(sel.saved)}`} · {fmtBytes(sel.size)}</div>
+              <PreviewBody s={s} name={name} />
+              <div className="acts">
+                <button onClick={isCur(sel) ? onDownload : saveOld}><Icon n="download" />Download</button>
+                {!isCur(sel) && <button className="primary" disabled={working} onClick={restore}><Icon n="undo" />{working ? "Restoring…" : "Restore"}</button>}
+              </div>
+            </> : <div className="empty small">Pick a version to see it.</div>}
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => void; onDone: () => void }) {
+  const [files, setFiles] = useState<Deleted[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState<string | null>(null);
+  useEffect(() => { drive.deleted(dir).then((r) => setFiles(r.files), (x) => { setErr(errText(x)); setFiles([]); }); }, [dir]);
+  const rel = (p: string) => (dir === "/" ? p.slice(1) : p.slice(dir.length + 1));
+  const undelete = async (f: Deleted) => {
+    setWorking(f.path);
+    try { await drive.undelete(f.path); setFiles((x) => x!.filter((y) => y.path !== f.path)); onDone(); toast(`Brought back ${baseName(f.path)}`); }
+    catch (x) { setErr(errText(x)); }
+    setWorking(null);
+  };
+  return (
+    <Modal title="Recently deleted" onClose={onClose}>
+      <p className="muted small">Files deleted from {dir === "/" ? "My drive" : baseName(dir)} and its folders in the last 30 days.</p>
+      {err && <div className="notice err" role="alert">{err}</div>}
+      <div className="card flush" style={{ maxHeight: "55vh", overflow: "auto" }}>
+        {files === null ? <div className="empty">Loading…</div> : files.length === 0 ? <div className="empty small">Nothing deleted here lately.</div> :
+          files.map((f) => (
+            <div key={f.path} className="keyrow drow" data-deleted={f.path}>
+              <Icon n={IMG.test(f.path) ? "image" : "file"} />
+              <div className="grow">
+                <div style={{ overflowWrap: "anywhere" }}>{rel(f.path)}</div>
+                <div className="tiny">{fmtWhen(f.deletedAt)} · {fmtBytes(f.size)} · {who(f.byName, f.by)}</div>
+              </div>
+              <button disabled={!!working} onClick={() => undelete(f)}><Icon n="undo" />{working === f.path ? "Undeleting…" : "Undelete"}</button>
+            </div>
+          ))}
+      </div>
     </Modal>
   );
 }

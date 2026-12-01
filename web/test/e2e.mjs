@@ -1,13 +1,15 @@
 // Headless browser test of the deployed web app's main flows, at desktop and phone widths, light and dark.
 //   APP=https://... TEST_KEY=... SHOTS=/path/to/screens node test/e2e.mjs
+// WEB_DIST=dist tests a local build against the deployed API: pages and assets come from it, /api and /d stay live.
+// ONLY=<combo name> runs one width/theme; ONLY=versions runs just sign-in and the file-history section on all four.
 // TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
 // emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts.
 import { chromium } from "playwright";
 import { deflateSync } from "node:zlib";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 
 const APP = process.env.APP, TEST_KEY = process.env.TEST_KEY, SHOTS = process.env.SHOTS || "screens";
-const ONLY = process.env.ONLY;
+const ONLY = process.env.ONLY, DIST = process.env.WEB_DIST;
 if (!APP || !TEST_KEY) { console.error("set APP and TEST_KEY"); process.exit(2); }
 mkdirSync(SHOTS, { recursive: true });
 
@@ -36,6 +38,15 @@ async function run(combo) {
     hasTouch: width < 500, isMobile: width < 500,
     userAgent: mobileShell ? "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36 remoteSSD-Mobile/0.1" : undefined,
   });
+  if (DIST) {
+    const origin = new URL(APP).origin;
+    await ctx.route((u) => u.origin === origin && !/^\/(api|d)\//.test(u.pathname), (r) => {
+      const f = DIST + new URL(r.request().url()).pathname;
+      r.fulfill({ path: existsSync(f) && statSync(f).isFile() ? f : DIST + "/index.html" });
+    });
+    // The app reloads when /api/version names another build, so it reports the local one.
+    await ctx.route(`${origin}/api/version`, (r) => r.fulfill({ contentType: "application/json", body: readFileSync(DIST + "/build.json", "utf8") }));
+  }
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -83,6 +94,56 @@ async function run(combo) {
   await shot("03-files-empty");
   const token = await page.evaluate(() => localStorage.getItem("remotessd_session"));
   const H = { authorization: "Bearer " + token, "x-client": "e2e-other" };
+
+  // ---- file history: two saves -> both listed, preview the old one, restore it; delete -> recently deleted -> undelete
+  {
+    const V1 = "first draft\n", V2 = "second draft, rewritten\n", F = "/history/plan.md";
+    const readF = async () => { const r = await ctx.request.get(`${APP}/d/-/read?path=${F}`, { headers: H }); return r.ok() ? await r.text() : null; };
+    await ctx.request.post(`${APP}/d/-/mkdir?path=/history`, { headers: H });
+    await ctx.request.post(`${APP}/d/-/write?path=${F}`, { headers: H, data: V1 });
+    await ctx.request.post(`${APP}/d/-/write?path=${F}`, { headers: H, data: V2 });
+    await row("/history").locator(".name").click();
+    await row(F).waitFor();
+    await act(F, "Versions");
+    const vrows = page.locator(".modal .vrow");
+    await vrows.nth(1).waitFor();
+    const listed = await vrows.evaluateAll((els) => els.map((e) => e.getAttribute("data-version")));
+    check(t("versions: both saves listed"), listed.length >= 2 && (await vrows.first().textContent()).includes("Current"), listed.join(","));
+    await page.locator('.modal .vrow[data-version="1"]').click();
+    await page.getByTestId("preview-text").filter({ hasText: "first draft" }).waitFor();
+    check(t("versions: preview old version"), (await page.getByTestId("preview-text").textContent()) === V1);
+    await shot("15-versions");
+    await page.locator(".modal").getByRole("button", { name: "Restore" }).click();
+    await page.locator('.modal .vrow[aria-current="true"]', { hasText: "Current" }).filter({ hasText: "Restored" }).waitFor();
+    check(t("versions: restore brings old content back as a new version"), (await readF()) === V1 && (await vrows.count()) >= 3);
+    await shot("16-versions-restored");
+    await page.getByRole("button", { name: "Close" }).click();
+
+    await act(F, "Delete");
+    await page.locator(".modal").getByRole("button", { name: "Delete" }).click();
+    await row(F).waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Recently deleted" }).click();
+    const drow = page.locator(`.modal [data-deleted="${F}"]`);
+    await drow.waitFor();
+    check(t("recently deleted lists the file"), true);
+    await shot("17-recently-deleted");
+    await drow.getByRole("button", { name: "Undelete" }).click();
+    await drow.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Close" }).click();
+    await row(F).waitFor();
+    check(t("undelete brings the file back"), (await readF()) === V1);
+    const swv = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    check(t("versions: no horizontal scroll"), swv <= 0, `overflow ${swv}px`);
+
+    await page.locator(".crumbs button", { hasText: "My drive" }).click();
+    await ctx.request.post(`${APP}/d/-/rm?path=${F}`, { headers: H });
+    await ctx.request.post(`${APP}/d/-/rmdir?path=/history`, { headers: H });
+    await row("/history").waitFor({ state: "detached" });
+    if (ONLY === "versions") {
+      check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+      await browser.close(); return;
+    }
+  }
 
   // ---- upload: small text, an image, and a 9 MB file that goes up in 4 MB parts
   await page.getByTestId("file-input").setInputFiles([
@@ -267,7 +328,7 @@ const COMBOS = [
   { name: "phone-dark", width: 390, height: 844, scheme: "dark", mobileShell: true },
 ];
 for (const c of COMBOS) {
-  if (ONLY && c.name !== ONLY) continue;
+  if (ONLY && ONLY !== "versions" && c.name !== ONLY) continue;
   try { await run(c); } catch (e) { check(`[${c.name}] flow finished`, false, String(e.message || e).split("\n")[0]); }
 }
 const failed = results.filter((r) => !r.ok);
