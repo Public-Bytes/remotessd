@@ -1857,7 +1857,7 @@ type node struct {
 	f *FS
 
 	mu        sync.Mutex
-	stage     *os.File // local copy while open for writing
+	stage     *stageFile // local copy while open for writing
 	refs      int
 	dirty     bool
 	created   bool // created here with O_CREAT and not yet on the drive
@@ -2561,10 +2561,7 @@ func (n *node) openStage(trunc bool) syscall.Errno {
 		}
 		return 0
 	}
-	st, err := os.CreateTemp(n.f.stage, "w-*")
-	if err != nil {
-		return syscall.EIO
-	}
+	st := newStage(n.f.stage)
 	if !trunc && !n.created {
 		p := n.path()
 		var m *Meta
@@ -2576,7 +2573,6 @@ func (n *node) openStage(trunc bool) syscall.Errno {
 		}
 		if e != 0 {
 			st.Close()
-			os.Remove(st.Name())
 			return e
 		}
 		buf := make([]byte, 1<<20)
@@ -2584,10 +2580,12 @@ func (n *node) openStage(trunc bool) syscall.Errno {
 			k, err := n.f.readContent(p, m, buf, off, true)
 			if err != nil || k == 0 {
 				st.Close()
-				os.Remove(st.Name())
 				return syscall.EIO
 			}
-			st.WriteAt(buf[:k], off)
+			if _, err := st.WriteAt(buf[:k], off); err != nil {
+				st.Close()
+				return syscall.EIO
+			}
 			off += int64(k)
 		}
 	}
@@ -2609,7 +2607,6 @@ func (n *node) openStage(trunc bool) syscall.Errno {
 func (n *node) closeStage() {
 	if n.stage != nil {
 		n.stage.Close()
-		os.Remove(n.stage.Name())
 		n.stage = nil
 	}
 	n.refs = 0

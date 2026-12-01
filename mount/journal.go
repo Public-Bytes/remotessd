@@ -1282,8 +1282,7 @@ func (j *Journal) write(n *node, p string) syscall.Errno {
 		_, err = io.Copy(io.MultiWriter(df, h), io.NewSectionReader(n.stage, 0, size))
 		r.Sha = hex.EncodeToString(h.Sum(nil))
 	} else {
-		n.stage.Seek(0, io.SeekStart)
-		_, err = io.Copy(df, n.stage) // copy_file_range on Linux
+		err = n.stage.CopyTo(df)
 	}
 	if err == nil && !lateSync {
 		err = df.Sync()
