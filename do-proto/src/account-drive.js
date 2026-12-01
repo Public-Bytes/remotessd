@@ -10,6 +10,7 @@
 // The Worker (app.js) hashes the bearer key and passes { h, op, method } as the third argument of op().
 import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
+import { cloneOp, cloneInternal } from "./clone.js";
 
 const err = (status, errno, error, extra) => ({ status, errno, error, ...extra });
 const month = () => new Date().toISOString().slice(0, 7);
@@ -23,7 +24,7 @@ const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.s
 const MIN_TTL = 300, MAX_TTL = 12 * 3600;
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 // Operations that only read. Every other operation is treated as a write (fail-safe for new ops).
-const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted"]);
+const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted", "clonestatus"]);
 // Operations only the Worker's own code or a dev key may use: "where" reports the drive's location,
 // "chunkstored" records a chunk the Worker has just put in R2 (part of a chunk upload or a write),
 // "cleanup" runs the history and chunk cleanup now instead of at its next alarm.
@@ -31,8 +32,8 @@ const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker, never counted as billed operations.
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout"]);
-const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key"]);
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout", "clone_apply", "clone_end"]);
+const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end"]);
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
   revoked: k.revoked || null, created: k.created, active: !k.revoked && !(k.expires && Date.now() >= k.expires) });
 
@@ -112,7 +113,7 @@ export class AccountDrive extends BaseDrive {
     if (!s) return null;
     const deny = (p) => err(403, "EACCES", `this key is limited to ${s}`, p ? { path: p } : undefined);
     switch (name) {
-      case "tick": case "stats": case "chunkhave": case "chunkstored": return null; // chunks are by content hash; a chunk key alone reveals nothing
+      case "tick": case "stats": case "chunkhave": case "chunkstored": case "clonestatus": return null; // chunks are by content hash; a chunk key alone reveals nothing
       case "restore": return err(403, "EACCES", "restoring the drive needs a key for the whole drive");
       case "readmany": { const bad = (a.paths || []).map(norm).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
       case "batch": { const bad = (a.items || []).map((it) => norm(it && it.path)).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
@@ -142,6 +143,7 @@ export class AccountDrive extends BaseDrive {
     }
     if (d) return d;
     a.by = k.id || k.kind;
+    if (name === "clone" || name === "clonestatus") return cloneOp(this, name, a, k); // src/clone.js
     const r = await super.op(name, a);
     if (r.status === 200 && (name === "versions" || name === "deleted")) {
       for (const v of [r.current, ...(r.versions || []), ...(r.files || [])]) if (v && v.by) v.byName = this.keyName(v.by);
@@ -231,6 +233,7 @@ export class AccountDrive extends BaseDrive {
     const internal = auth && auth.internal === true; // set only by app.js's own calls, never from a request
     if (INTERNAL_OPS.has(name) && !internal) return err(403, "EACCES", "internal operation");
     switch (name) {
+      case "clone_apply": case "clone_end": return cloneInternal(this, name, a); // from a clone job (src/clone.js)
       case "signin": { // internal: first touch of a new drive, and every sign-in. Adds a session key.
         const fresh = !this.acct.drive;
         if (fresh) {
