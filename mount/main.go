@@ -224,6 +224,12 @@ func toErrno(err error) syscall.Errno {
 
 // call sends one request. Reads are retried up to 3 times on network errors and 5xx answers.
 func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
+	return a.callOn(op == "chunk", method, op, q, body)
+}
+
+// callOn sends one request, on the bulk connections when bulk is set (big transfers, so that small
+// requests don't wait behind their bytes in one connection's send buffer).
+func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
 	a.sem <- struct{}{}
 	defer func() { <-a.sem }()
 	u := fmt.Sprintf("%s/d/%s/%s?%s", a.base, a.drive, op, q.Encode())
@@ -258,7 +264,7 @@ func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.H
 		}
 		t0 := time.Now()
 		hc := a.hc
-		if op == "chunk" && a.bulk != nil {
+		if bulk && a.bulk != nil {
 			hc = a.bulk
 		}
 		res, err := hc.Do(req)
@@ -441,7 +447,7 @@ func (b *Batcher) send(items []*bItem, extra bool) {
 	body[0], body[1], body[2], body[3] = byte(len(hj)>>24), byte(len(hj)>>16), byte(len(hj)>>8), byte(len(hj))
 	body = append(append(body, hj...), data.Bytes()...)
 	b.cnt.misc("batchItems", int64(len(items)))
-	rb, _, err := b.api.call("POST", "batch", url.Values{}, body)
+	rb, _, err := b.api.callOn(!items[0].pri && len(body) > 256<<10, "POST", "batch", url.Values{}, body)
 	var r struct {
 		Results []struct {
 			Meta
@@ -3068,7 +3074,7 @@ func main() {
 	// HTTP/1.1 with several connections for chunks: a 4 MB upload on the shared HTTP/2 connection
 	// would delay every small request behind it.
 	btr := &http.Transport{ForceAttemptHTTP2: false, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
-		MaxIdleConnsPerHost: 16, MaxConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
+		MaxIdleConnsPerHost: 24, MaxConnsPerHost: 24, IdleConnTimeout: 90 * time.Second}
 	api.bulk = &http.Client{Transport: btr, Timeout: 300 * time.Second}
 	stage := filepath.Join(*cacheDir, "stage")
 	os.RemoveAll(stage)
