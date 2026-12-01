@@ -40,13 +40,14 @@ const items = [{ op: "mkdir", path: "/proj" }, { op: "mkdir", path: "/proj/a" },
 let r = await d(RW, "batch", {}, { method: "POST", body: batchBody(items, [...datas, Buffer.from("sss")]), raw: true });
 let u1 = await ops(S);
 ok(r.status === 200 && r.j.results.every((x) => x.status === 200), "batch of 7 items applied", r.j && r.j.results.map((x) => x.status));
-ok(u1 - u0 === items.length, `batch with ${items.length} items counts ${items.length} operations`, { delta: u1 - u0 });
+// Deltas of usage include the usage call itself (1) and fractions rounded up (docs/BILLING.md).
+ok(u1 - u0 > items.length * 5, `batch with ${items.length} items counts what they write (more than ${items.length * 5})`, { delta: u1 - u0 });
 r = await d(RW, "tree", { path: "/" });
 let u2 = await ops(S);
-ok(r.status === 200 && r.j.entries.length === 7 && u2 - u1 === 1, "tree of the drive = 1 operation", { n: r.j && r.j.entries.length, delta: u2 - u1 });
+ok(r.status === 200 && r.j.entries.length === 7 && u2 - u1 >= 2 && u2 - u1 <= 3, "tree of the drive = about 1 operation", { n: r.j && r.j.entries.length, delta: u2 - u1 });
 r = await d(RW, "readmany", {}, { method: "POST", body: { paths: ["/proj/a/f0.txt", "/proj/a/f1.txt", "/proj/a/f2.txt"] } });
 let u3 = await ops(S);
-ok(r.status === 200 && r.j.files.length === 3 && u3 - u2 === 1, "readmany of 3 files = 1 operation", { n: r.j && r.j.files.length, delta: u3 - u2 });
+ok(r.status === 200 && r.j.files.length === 3 && u3 - u2 >= 2 && u3 - u2 <= 3, "readmany of 3 files = about 1 operation", { n: r.j && r.j.files.length, delta: u3 - u2 });
 
 // where is internal
 for (const [n, k] of [["session", S], ["agent", RW], ["read-only", RO], ["scoped", SC]]) {
@@ -87,23 +88,24 @@ const paths = r.j ? r.j.entries.map((e) => e.path).sort() : [];
 ok(r.status === 200 && paths.every((p) => p === "/proj" || p === "/proj/a" || p.startsWith("/proj/a/")) && paths.includes("/proj/a/f0.txt") && !paths.includes("/other"),
   "scoped: tree of / shows only the way down and the folder's contents", paths);
 
-// Big API write: split on the server with content-defined chunks; 1 operation; reads back identical.
+// Big API write: split on the server with content-defined chunks; reads back identical.
 const big = randomBytes(5 * 1024 * 1024 + 777);
 u0 = await ops(S);
 r = await d(RW, "write", { path: "/big/b.bin" }, { method: "POST", body: big, raw: true });
 u1 = await ops(S);
 const sizes = r.j && r.j.chunks ? r.j.chunks.map((c) => c[1]) : [];
 ok(r.status === 200 && sizes.length >= 2 && sizes.reduce((a, b) => a + b, 0) === big.length && sizes.every((n) => n <= 4 * 1024 * 1024), "5 MB write split on the server into [key, size] chunks", sizes);
-ok(u1 - u0 === 1, "the big write counts 1 operation", { delta: u1 - u0 });
+ok(u1 - u0 >= 1 + 10 * sizes.length, "the big write counts 10 per chunk stored in R2", { delta: u1 - u0 });
 r = await d(RW, "read", { path: "/big/b.bin" });
 ok(r.status === 200 && r.b.equals(big), "big file reads back identical");
 const edge = sizes[0];
 r = await d(RW, "read", { path: "/big/b.bin" }, { headers: { range: `bytes=${edge - 100}-${edge + 99}` } });
 ok(r.status === 206 && r.b.equals(big.subarray(edge - 100, edge + 100)), "range read across a chunk boundary", { status: r.status, len: r.b.length });
-// Same content again: nothing new to store, still 1 operation.
+// Same content again: nothing new to store in R2.
 u0 = await ops(S);
 r = await d(RW, "write", { path: "/big/b2.bin" }, { method: "POST", body: big, raw: true });
-ok(r.status === 200 && (await ops(S)) - u0 === 1, "writing the same 5 MB again = 1 operation");
+const again = (await ops(S)) - u0;
+ok(r.status === 200 && again < 10 * sizes.length, "writing the same 5 MB again stores nothing in R2: no 10 per chunk", { delta: again });
 
 // Chunk upload + commit with a [key, size] list; a commit naming an unknown chunk is refused.
 const p1 = randomBytes(300_000), p2 = randomBytes(200_000);

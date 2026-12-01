@@ -37,8 +37,16 @@
     // Test safety valve: each drive serves at most DRIVE_CAP requests in its lifetime (HTTP 429 after),
     // and at most MAX_ACCOUNTS accounts can be created. Leave DRIVE_CAP out of production.
     "DRIVE_CAP": "250000",
-    "MAX_ACCOUNTS": "20"
+    "MAX_ACCOUNTS": "20",
+    "NEW_EMAIL_HOURLY": "100"
   },
+  // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
+  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
+  // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
+  "ratelimits": [
+    { "name": "AUTH_RL", "namespace_id": "7311", "simple": { "limit": 20, "period": 60 } },
+    { "name": "EMAIL_RL", "namespace_id": "7312", "simple": { "limit": 20, "period": 60 } }
+  ],
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],
   // RELEASES serves /releases/* and /install.sh from objects under RELEASES_PREFIX (default "releases/");

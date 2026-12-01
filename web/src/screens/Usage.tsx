@@ -37,7 +37,7 @@ export function UsagePage() {
           </div>
           <section className="card stack">
             <h2>What counts as an operation</h2>
-            <p className="muted small">One request that reaches your drive: a save, a rename, a delete, a search, a listing, or a read of a file that isn't already cached on your computer. A big file read counts once, however large. Cache hits on your computer and change-feed messages are free. Calls through MCP, the CLI, the Python SDK and the API always reach the drive, so each one counts.</p>
+            <p className="muted small">Each request that reaches your drive counts one, plus what it takes to serve: a stat, a listing or a small read is 1, a small save about 15 to 20 (it is stored with its history), a big file read 1 plus 1 per MB or so, an upload about 20 per MB. Cache hits on your computer and change-feed messages are free. Calls through MCP, the CLI, the Python SDK and the API always reach the drive, so each one counts.</p>
           </section>
           <div className="row wrap"><Link to="/billing" className="btn">See plans</Link><button className="ghost" onClick={u.reload}>Refresh</button></div>
         </>

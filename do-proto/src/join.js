@@ -7,9 +7,9 @@
 //   3. The agent: POST /api/join/poll {join_id, poll_secret} every `interval` seconds. It answers pending,
 //      denied, expired, or approved with an ordinary agent key, exactly once.
 // Everything expires 15 minutes after step 1. Only hashes of the link token, the poll secret and the IP are
-// stored. These are /api calls, which are never billed.
+// stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard).
 import { sha } from "./account-drive.js";
-import { sendEmail, brandEmail, escapeHtml } from "./email.js";
+import { sendEmail, brandEmail, escapeHtml, emailGuard } from "./email.js";
 import { signIn } from "./signin.js";
 import JOIN_TXT from "./join.txt";
 
@@ -80,6 +80,8 @@ export async function joinApi(req, env, u, path, keyStub) {
         return J({ errno: "ERATE", error: "too many sign-up requests from this network; wait and try again", retry_after: Math.ceil((byIp.first + 3600_000 - now) / 1000) }, 429);
       }
     }
+    const busy = await emailGuard(env, req, email, "joins");
+    if (busy) return J({ errno: "ERATE", error: busy, retry_after: 60 }, 429);
     const id = "j_" + hexr(12), token = b64url(rand(32)), secret = b64url(rand(32)), c = code();
     await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires) VALUES(?,?,?,?,?,?,?,'pending',?,?)")
       .bind(id, email, ag.name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL).run();
