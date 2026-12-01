@@ -197,6 +197,8 @@ type Journal struct {
 	refusedList                  []string
 	replayNote                   string
 
+	merged int64 // saves the drive merged with a save made elsewhere
+
 	wq      chan *jw
 	transit atomic.Int64 // writes and moves that are in the log but not yet in memory: no compaction then
 	log     *os.File
@@ -1886,6 +1888,7 @@ func (j *Journal) send(r *jrec) {
 			v = o[1]
 		}
 		hdr["ifVersion"] = v
+		hdr["merge"] = true // a stale base is merged on the drive (or the last save wins), not refused
 	}
 	if r.ID == 0 {
 		// A file created here (often renamed over an existing one, as editors save): if the path
@@ -1947,6 +1950,17 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 		j.fails = 0
 		j.uploaded++
 		j.own[r.Path] = [2]int64{r.Base, m.Version}
+		if m.Merged {
+			// The drive merged this save with one made elsewhere: the file now differs from what was
+			// sent. A later save from here started from this one, so it names this save's version.
+			j.merged++
+			j.own[r.Path] = [2]int64{r.Base, m.Saved}
+			inline = nil
+			log.Printf("journal: %s was changed elsewhere too; the drive merged both saves (version %d)", r.Path, m.Version)
+		} else if m.Overwrote != 0 {
+			j.conflicts++
+			j.noteErr(fmt.Sprintf("conflict on %s: changed on the drive since this computer's copy (version %d); this save replaced it, the other version is in the drive's history", r.Path, r.Base))
+		}
 		if len(j.own) > 100000 {
 			j.own = map[string][2]int64{}
 		}
@@ -1966,6 +1980,9 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 		if latest {
 			m.Data = nil
 			j.f.setEntry(r.Path, m)
+			if m.Merged {
+				go j.f.notify(r.Path) // drop the kernel's copy of what was sent
+			}
 		}
 		if !r.Mem {
 			os.Remove(r.data(j))
@@ -2082,7 +2099,7 @@ func (j *Journal) status() map[string]any {
 		inflight++
 	}
 	s := map[string]any{"pending": j.count, "pendingBytes": j.bytes, "uploading": inflight, "uploaded": j.uploaded,
-		"conflicts": j.conflicts, "refused": j.refused, "conflictsDir": j.cdir, "lastError": j.lastErr, "journal": j.dir}
+		"conflicts": j.conflicts, "merged": j.merged, "refused": j.refused, "conflictsDir": j.cdir, "lastError": j.lastErr, "journal": j.dir}
 	if j.lastErrAt != 0 {
 		s["lastErrorAt"] = time.UnixMilli(j.lastErrAt).UTC().Format(time.RFC3339)
 	}

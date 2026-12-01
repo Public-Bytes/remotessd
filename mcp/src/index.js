@@ -84,18 +84,25 @@ function buildServer(call, limits = "") {
       length: z.number().int().min(1).max(READ_MAX).optional().describe(`How many bytes to read. Default and maximum ${READ_MAX}.`),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ path, offset = 0, length = READ_MAX }) => {
-    const r = await call("read", { path }, { headers: { range: `bytes=${offset}-${offset + length - 1}` } });
+  }, ({ path, offset = 0, length = READ_MAX }) => readPart(path, {}, offset, length));
+
+  // Shared by read_file and read_version; sel picks an old version ({vid} or {version}).
+  async function readPart(path, sel, offset, length) {
+    const r = await call("read", { path, ...sel }, { headers: { range: `bytes=${offset}-${offset + length - 1}` } });
     if (r.status === 416) return text(`version unknown; offset ${offset} is at or past the end of ${path}.`);
-    if (!r.ok) return fail(explain(r.status, await json(r), path));
+    if (!r.ok) {
+      const b = await json(r);
+      return fail(r.status === 404 && (sel.vid != null || sel.version != null) ? `Not found: ${path} has no such version in its history. Call list_versions to see what is kept.` : explain(r.status, b, path));
+    }
     const md = JSON.parse(r.headers.get("x-meta") || "{}");
     const buf = new Uint8Array(await r.arrayBuffer());
     let body, enc = "utf-8";
     try { body = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch { enc = "base64"; let bin = ""; for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192)); body = btoa(bin); }
     const end = offset + buf.length;
     const more = end < md.size ? ` Only bytes ${offset}-${end - 1} are shown; call again with offset ${end} for the rest.` : "";
-    return text(`path ${md.path} | version ${md.version} | size ${md.size} bytes | encoding ${enc}.${more}\n---\n${body}`);
-  });
+    const old = md.vid != null ? ` | old version (vid ${md.vid})` : "";
+    return text(`path ${md.path} | version ${md.version}${old} | size ${md.size} bytes | encoding ${enc}.${more}\n---\n${body}`);
+  }
 
   const contentArgs = {
     content: z.string().describe("The complete new content of the file (it replaces the whole file)."),
@@ -105,7 +112,7 @@ function buildServer(call, limits = "") {
 
   server.registerTool("write_file", {
     title: "Write a file (last save wins)",
-    description: "Create or replace a whole file on the shared drive. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history). To change a file that others may edit too, use safe_write_file instead.",
+    description: "Create or replace a whole file on the shared drive. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
     inputSchema: { path: P, ...contentArgs },
   }, async ({ path, content, encoding }) => {
     const body = toBytes(content, encoding);
@@ -151,7 +158,7 @@ function buildServer(call, limits = "") {
 
   server.registerTool("delete", {
     title: "Delete a file or empty folder",
-    description: "Delete a file, a link, or an empty folder. Folders must be emptied first. Pass expected_version to delete a file only if it is still the version you read. Deleted files can be brought back by the drive owner from history.",
+    description: "Delete a file, a link, or an empty folder. Folders must be emptied first. Pass expected_version to delete a file only if it is still the version you read. Deleted files stay in history for 30 days: list_deleted finds them and undelete_file brings one back.",
     inputSchema: { path: P, expected_version: z.number().int().min(1).optional().describe("Only delete if the file is still at this version.") },
     annotations: { destructiveHint: true },
   }, async ({ path, expected_version }) => {
@@ -203,6 +210,88 @@ function buildServer(call, limits = "") {
       ? `${x.path}${x.kind === "d" ? "/" : ""}  (name match, v${x.version}, ${x.size} bytes)`
       : `${x.path}  (v${x.version})\n` + x.lines.map((l) => `  ${l.line}: ${l.text}`).join("\n"));
     return text(`${b.results.length} match(es) for "${query}"${b.truncated ? " (more exist; narrow the folder or raise limit)" : ""}:\n` + out.join("\n"));
+  });
+
+  const who = (v) => v.byName || v.by || "unknown";
+  const when = (ms) => new Date(ms).toISOString();
+  server.registerTool("list_versions", {
+    title: "List a file's versions",
+    description: "List the saved versions of a file, newest first, including deletes. The drive keeps each version for 30 days after it stops being current. Each line gives the vid (the id to pass to read_version or restore_version), the version number, when it was saved (UTC), size, which key saved it, and how: merge (the drive merged two saves made at the same time), restore (brought back from history) or deleted. Works for deleted files too.",
+    inputSchema: {
+      path: P,
+      limit: z.number().int().min(1).max(200).optional().describe("Most versions to return."),
+      before: z.number().int().min(1).optional().describe("Only versions older than this vid (to page through a long history)."),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ path, limit, before }) => {
+    const r = await call("versions", { path, limit, before });
+    const b = await json(r);
+    if (!r.ok) return fail(explain(r.status, b, path));
+    const c = b.current;
+    const lines = b.versions.map((v) => `${v.vid}\tv${v.version}\t${when(v.saved)}\t${v.size}\t${who(v)}\t${v.deleted ? "deleted" : v.how || ""}`);
+    return text((c ? `${b.path} is now at version ${c.version} (${c.size} bytes, saved ${when(c.saved ?? c.mtime)} by ${who(c)}${c.how ? ", " + c.how : ""}).` : `${b.path} is deleted now; restore_version or undelete_file brings it back.`) +
+      (lines.length ? `\nOlder versions:\nvid\tversion\tsaved\tsize\tby\thow\n` + lines.join("\n") : "\nNo older versions are kept.") +
+      (b.next != null ? `\nMore exist: call again with before ${b.next}.` : ""));
+  });
+
+  server.registerTool("read_version", {
+    title: "Read an old version",
+    description: `Read an old version of a file, picked by vid (from list_versions) or by version number. Answers like read_file: text as is, binary as base64, at most ${READ_MAX} bytes per call (use offset and length for more).`,
+    inputSchema: {
+      path: P,
+      vid: z.number().int().min(1).optional().describe("The version's vid from list_versions."),
+      version: z.number().int().min(1).optional().describe("The version number, if you don't have the vid."),
+      offset: z.number().int().min(0).optional().describe("First byte to read. Default 0."),
+      length: z.number().int().min(1).max(READ_MAX).optional().describe(`How many bytes to read. Default and maximum ${READ_MAX}.`),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ path, vid, version, offset = 0, length = READ_MAX }) => {
+    if ((vid == null) === (version == null)) return fail("Pass exactly one of vid and version.");
+    return readPart(path, vid != null ? { vid } : { version }, offset, length);
+  });
+
+  server.registerTool("restore_version", {
+    title: "Restore an old version",
+    description: "Make an old version (by vid from list_versions) the file's content again. It is saved as a new version, so nothing in the history is lost and the restore can itself be undone. Also brings back a deleted file. Pass expected_version to restore only if nobody saved the file since you looked.",
+    inputSchema: {
+      path: P,
+      vid: z.number().int().min(1).describe("The version's vid from list_versions."),
+      expected_version: z.number().int().min(1).optional().describe("Only restore if the file is still at this version."),
+    },
+  }, async ({ path, vid, expected_version }) => {
+    const r = await call("revert", { path, vid, ifVersion: expected_version }, { method: "POST" });
+    const b = await json(r);
+    if (r.status === 409 && b.errno === "ECONFLICT") return fail(`conflict: ${path} is now at version ${b.version}, not ${expected_version}. Nothing was restored. Check list_versions and retry.`);
+    if (r.status === 404) return fail(`Not found: ${path} has no version with vid ${vid}. Call list_versions to see what is kept.`);
+    if (!r.ok) return fail(explain(r.status, b, path));
+    return text(`Restored ${b.path} from vid ${vid}: it is now version ${b.version}, ${b.size} bytes.`);
+  });
+
+  server.registerTool("undelete_file", {
+    title: "Bring back a deleted file",
+    description: "Bring back a file deleted in the last 30 days, with the content it had when it was deleted. Fails if a file exists at that path now. Use list_deleted to find deleted files, or restore_version to bring one back with an older content.",
+    inputSchema: { path: P },
+  }, async ({ path }) => {
+    const r = await call("undelete", { path }, { method: "POST" });
+    const b = await json(r);
+    if (r.status === 409) return fail(`${path} exists now, so there is nothing to undelete. Use list_versions and restore_version to go back to older content.`);
+    if (r.status === 404) return fail(`Not found: no deleted file at ${path} in the last 30 days. Use list_deleted to see what can be brought back.`);
+    if (!r.ok) return fail(explain(r.status, b, path));
+    return text(`Brought back ${b.path}: version ${b.version}, ${b.size} bytes.`);
+  });
+
+  server.registerTool("list_deleted", {
+    title: "List deleted files",
+    description: "List files deleted in the last 30 days inside a folder (and its subfolders) that do not exist now, newest delete first: when, size, which key deleted it, and path. Bring one back with undelete_file.",
+    inputSchema: { path: P.default("/").describe("Folder to look in. Default: the whole drive."), limit: z.number().int().min(1).max(500).optional().describe("Most files to return.") },
+    annotations: { readOnlyHint: true },
+  }, async ({ path, limit }) => {
+    const r = await call("deleted", { path, limit });
+    const b = await json(r);
+    if (!r.ok) return fail(explain(r.status, b, path));
+    if (!b.files.length) return text(`No deleted files in ${path} in the last 30 days.`);
+    return text(`${b.files.length} deleted file(s) in ${path}:\ndeleted\tsize\tby\tlast version\tpath\n` +
+      b.files.map((f) => `${when(f.deletedAt)}\t${f.size}\t${who(f)}\tv${f.version} (vid ${f.vid})\t${f.path}`).join("\n"));
   });
   return server;
 }

@@ -61,8 +61,18 @@ A file saved the way editors save (write a temporary file, then rename it over t
 other computers as a new file, as it would on a local disk: a program there that has the old file open
 keeps reading the old version, and the next open gets the new one. A read never mixes two versions.
 
-`remotessd-mount -status -cache <dir>` shows what is still waiting to upload, conflicts, refused
-uploads and the last error.
+## Two computers save the same file
+
+Every upload says which version of the file it started from. If the drive has a newer version by then:
+
+- A text file whose changes are on different lines is merged on the drive: the file holds both
+  changes, on both computers. The saving computer drops its own copy and reads the merged file.
+- If the changes overlap, or the file isn't text, the last save wins, and the other version stays in
+  the drive's history, where any client can list it and bring it back. No conflict copies are made.
+
+`remotessd-mount -status -cache <dir>` shows what is still waiting to upload, the saves merged
+(`merged`), the saves that replaced a change made elsewhere (`conflicts`), refused uploads and the last
+error.
 
 ## Options
 

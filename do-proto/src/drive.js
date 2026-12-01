@@ -6,9 +6,16 @@
 // big file changes only the chunks around it, and a client uploads only the chunks the drive lacks.
 // The drive records every chunk stored in R2 (table chunks), and a commit is refused (EMISSING, with
 // the list of missing keys) unless every chunk it lists is recorded with the right size.
-// Chunks never change and are never deleted, so a point-in-time restore of the
-// Durable Object brings files back. Clients can open a WebSocket (hibernation API) to get one message
-// for every change.
+// Chunks never change. Clients can open a WebSocket (hibernation API) to get one message for every change.
+//
+// History: every version of every file is kept (table versions) for RETENTION after it stopped being
+// current, with who saved it and whether it was a merge, a restore or a delete. A save that started from
+// an older version (`merge`, sent by the mount's uploader) is merged three ways when the file is text and
+// the edits don't overlap (src/merge.js); otherwise the last save wins and the other version stays in
+// history. A cleanup alarm drops expired versions, then deletes R2 chunks that no file or kept version
+// uses (see cleanup()). Expiry counts from when a version stopped being current, so every file as it was
+// at any moment of the retention window keeps its chunks, and a point-in-time restore of the Durable
+// Object still brings files back.
 //
 // For a mounted folder the drive also keeps explicit directories, symlinks, a mode per entry (for the
 // executable bit), a stable inode number per entry (the row id, kept across renames), rename that
@@ -18,6 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
 import { chunks as cdcChunks, CDC_MAX } from "./cdc.js";
+import { merge3, MERGE_MAX } from "./merge.js";
 
 const INLINE = 64 * 1024;
 const CAP_DEFAULT = 1_500_000; // hard cap on requests served by all drives together, ever (split evenly between drives); env CAP_TOTAL or CAP overrides
@@ -27,6 +35,12 @@ const READMANY_BYTES = 4 * 1024 * 1024; // most bytes returned by one readmany r
 const TREE_PAGE = 10000; // most entries returned by one tree request
 const BATCH_MAX = 1000; // most items in one batch request
 const BATCH_BYTES = 8 * 1024 * 1024; // most body bytes in one batch request
+const DAY = 86400_000;
+const RETENTION = 30 * DAY; // history kept after a version stops being current; env VERSION_RETENTION_MS overrides (tests)
+const CHUNK_GRACE = DAY; // an unreferenced chunk younger than this may belong to a commit in progress; env CHUNK_GRACE_MS
+const SWEEP_DELAY = 10 * 60_000; // a chunk marked unused is deleted from R2 this long after; env CHUNK_SWEEP_MS
+const CLEANUP_EVERY = 6 * 3600_000; // env CLEANUP_EVERY_MS
+const VCOLS = "path,fid,version,kind,mode,size,chunks,hash,inline,data,mtime,saved,ended,by,cid,how,bytes";
 
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
@@ -40,7 +54,12 @@ const err = (status, errno, extra) => ({ status, errno, ...extra });
 export class RemotessdDrive extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.env = env;
     this.nDrives = String(env.DRIVES || "main").split(",").length;
+    this.retention = Number(env.VERSION_RETENTION_MS) || RETENTION;
+    this.grace = Number(env.CHUNK_GRACE_MS) || CHUNK_GRACE;
+    this.sweepDelay = Number(env.CHUNK_SWEEP_MS) || SWEEP_DELAY;
+    this.cleanupEvery = Number(env.CLEANUP_EVERY_MS) || CLEANUP_EVERY;
     this.capTotal = Number(env.CAP_TOTAL) || Number(env.CAP) || CAP_DEFAULT;
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
@@ -50,13 +69,26 @@ export class RemotessdDrive extends DurableObject {
       CREATE INDEX IF NOT EXISTS files_parent ON files(parent);
       CREATE INDEX IF NOT EXISTS files_parent_path ON files(parent, path);
       CREATE TABLE IF NOT EXISTS meter(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS chunks(key TEXT PRIMARY KEY, size INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS chunks(key TEXT PRIMARY KEY, size INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS versions(vid INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, fid INTEGER,
+        version INTEGER NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL DEFAULT 420, size INTEGER NOT NULL, chunks TEXT NOT NULL,
+        hash TEXT, inline INTEGER NOT NULL DEFAULT 0, data BLOB, mtime INTEGER NOT NULL, saved INTEGER NOT NULL, ended INTEGER NOT NULL,
+        by TEXT, cid TEXT, how TEXT, bytes INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS versions_path ON versions(path, vid);
+      CREATE INDEX IF NOT EXISTS versions_ended ON versions(ended);`);
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
     const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
-    for (const c of ["ctime", "atime"]) {
+    for (const c of ["ctime", "atime", "saved"]) {
       if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
     }
+    // Who saved the current content (key id), from which client, and how ('merge', 'restore' or null).
+    for (const c of ["by", "cid", "how"]) if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} TEXT`);
+    // at: when the chunk was last stored or asked for; dead: marked unused, to be deleted from R2.
+    const ccols = this.sql.exec("PRAGMA table_info(chunks)").toArray().map((c) => c.name);
+    if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
+    if (!ccols.includes("dead")) this.sql.exec("ALTER TABLE chunks ADD COLUMN dead INTEGER NOT NULL DEFAULT 0");
+    this.sweeping = null; // { keys: Set, done: Promise } while chunks are being deleted from R2
     const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
     this.requests = m ? m.v : 0;
     this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, chunkDedup: 0, batchItems: 0 };
@@ -100,6 +132,7 @@ export class RemotessdDrive extends DurableObject {
   op(name, a = {}) {
     if (!this.tick(name)) return err(429, "EQUOTA");
     this.st.calls++;
+    if (a.drive) this.name = a.drive;
     switch (name) {
       case "tick": return { status: 200 };
       case "chunkhave": return this.chunkHave(a.key, a.size);
@@ -107,42 +140,53 @@ export class RemotessdDrive extends DurableObject {
       case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path);
-      case "read": return this.read(a.path);
+      case "read": return a.vid != null || a.version != null ? this.readVersion(a.path, a.vid, a.version) : this.read(a.path);
       case "readmany": return this.readMany(a.paths);
       case "tree": return this.tree(a.path, a.after, a.limit);
-      case "batch": return this.batch(a.items);
-      case "commit": return this.commit(a.path, a.f, a);
+      case "batch": return this.batch(a.items, a.by);
+      case "commit": return this.save(a.path, a.f, a);
       case "mkdir": return this.mkdir(a.path, a.mode, a.cid);
       case "symlink": return this.symlink(a.path, a.target, a.cid);
       case "mknod": return this.mknod(a.path, a.kind, a.mode, a.rdev, a.cid);
-      case "rm": return this.remove(a.path, a.ifVersion, a.cid);
+      case "rm": return this.remove(a.path, a.ifVersion, a.cid, a.by);
       case "rmdir": return this.rmdir(a.path, a.cid);
-      case "mv": return this.rename(a.path, a.to, a.cid);
+      case "mv": return this.rename(a.path, a.to, a.cid, a.by);
       case "attr": return this.attr(a.path, a);
       case "restore": return this.restore(a.t);
+      case "versions": return this.versions(a.path, a.limit, a.before);
+      case "deleted": return this.deleted(a.path, a.limit);
+      case "revert": return this.revert(a.path, a.vid, a);
+      case "undelete": return this.undelete(a.path, a);
+      case "cleanup": return this.cleanup();
       case "search": return this.search(a);
       case "where": return this.where();
     }
     return err(400, "EINVAL");
   }
   // Chunk upload, step 1 (counted): is this chunk already stored? Then the Worker skips the R2 write.
-  chunkHave(key, size) {
-    const r = this.q("SELECT size FROM chunks WHERE key=?", key)[0];
-    if (r && r.size === size) { this.st.chunkDedup++; return { status: 200, have: true }; }
+  // A chunk being deleted from R2 right now is waited for, so the client's upload lands after the delete.
+  // Asking for a chunk also marks it as recently wanted, which holds off its cleanup.
+  async chunkHave(key, size) {
+    if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
+    const r = this.q("SELECT size,dead FROM chunks WHERE key=?", key)[0];
+    if (r) this.q("UPDATE chunks SET at=? WHERE key=?", Date.now(), key);
+    if (r && r.size === size && !r.dead) { this.st.chunkDedup++; return { status: 200, have: true }; }
     return { status: 200, have: false };
   }
   // Chunk upload, step 2 (part of the same request, not counted again): the chunk is now in R2.
   chunkStored(key, size, wrote) {
-    this.q("INSERT INTO chunks(key,size) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET size=excluded.size", key, size);
+    this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
     if (wrote) { this.st.r2Puts++; this.st.r2PutBytes += size; }
+    this.setMeter("gc", 1);
+    this.armCleanup();
   }
   // Keys in list that the drive has no record of (or with another size).
   missingChunks(list) {
     const miss = [];
     for (const c of list) {
       if (!Array.isArray(c) || typeof c[0] !== "string" || !Number.isInteger(c[1])) return null;
-      const r = this.q("SELECT size FROM chunks WHERE key=?", c[0])[0];
-      if (!r || r.size !== c[1]) miss.push(c[0]);
+      const r = this.q("SELECT size,dead FROM chunks WHERE key=?", c[0])[0];
+      if (!r || r.size !== c[1] || r.dead) miss.push(c[0]);
     }
     return miss;
   }
@@ -189,13 +233,18 @@ export class RemotessdDrive extends DurableObject {
   // call, so they are committed together and the response leaves only after they are durable.
   // Items: { op: "commit", path, ifVersion, mode, mtime, f: { size, data, hash } | { size, chunks } }
   //        { op: "mkdir", path, mode } (succeeds if the folder already exists, like mkdir -p)
-  batch(items) {
+  // A commit item with `merge` whose base is out of date waits for its merge (which may read R2), so
+  // other requests can run between such items.
+  async batch(items, by) {
     const results = [];
     for (const it of (items || []).slice(0, BATCH_MAX)) {
       const path = norm(it.path);
       let r;
       try {
-        if (it.op === "commit") r = this.ctx.storage.transactionSync(() => this.commit(path, it.f, { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, cid: it.cid, replace: it.replace }));
+        if (it.op === "commit") {
+          const o = { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, cid: it.cid, replace: it.replace, merge: it.merge, by };
+          r = this.needsMerge(path, o) ? await this.save(path, it.f, o) : this.ctx.storage.transactionSync(() => this.commit(path, it.f, o));
+        }
         else if (it.op === "mkdir") {
           const cur = this.q("SELECT kind FROM files WHERE path=?", path)[0];
           if (cur && cur.kind === "d") { if (it.mode != null) this.q("UPDATE files SET mode=? WHERE path=?", it.mode, path); r = { status: 200, ...this.row(path) }; }
@@ -250,9 +299,10 @@ export class RemotessdDrive extends DurableObject {
   // replace: the content is a new file renamed over this path (an editor's atomic save), so it gets a
   // new id, as rename(2) gives it a new inode. Other clients then see a new file instead of the old
   // one changing under readers that have it open.
-  commit(path, f, { ifVersion, mode, mtime, atime, cid, replace } = {}) {
+  // by: key id of the saver; how: 'merge' or 'restore' for a version the drive made.
+  commit(path, f, { ifVersion, mode, mtime, atime, cid, replace, by, how } = {}) {
     if (path === "/") return err(400, "EISDIR");
-    const cur = this.q("SELECT version,kind,mode FROM files WHERE path=?", path)[0];
+    const cur = this.q("SELECT version,kind,mode,size FROM files WHERE path=?", path)[0];
     if (cur && cur.kind === "d") return err(400, "EISDIR");
     const have = cur ? cur.version : 0;
     if (ifVersion != null && ifVersion !== have) return err(409, ifVersion === 0 ? "EEXIST" : "ECONFLICT", { conflict: true, version: have });
@@ -262,19 +312,234 @@ export class RemotessdDrive extends DurableObject {
       if (!missing || list.reduce((t, c) => t + c[1], 0) !== f.size || (f.size > 0 && !list.length)) return err(400, "EINVAL");
       if (missing.length) return err(409, "EMISSING", { missing: [...new Set(missing)] });
     }
+    const now = Date.now();
     if (!cur) { const e = this.ensureParents(path); if (e) return err(400, e); }
-    else if (replace) this.q("DELETE FROM files WHERE path=?", path);
-    const version = have + 1;
+    else {
+      if (cur.kind === "f") this.archive(path, now, f.chunks || []);
+      if (replace) this.q("DELETE FROM files WHERE path=?", path);
+    }
+    // A file brought back or created again at a path with history continues its version numbers, so a
+    // version number never means two different contents of one path.
+    const version = (cur ? have : Math.max(0, this.q("SELECT MAX(version) AS v FROM versions WHERE path=?", path)[0].v || 0)) + 1;
     const inline = f.data ? 1 : 0;
     const m = mode != null ? mode : cur ? cur.mode : 0o644;
-    const now = Date.now();
-    this.q(`INSERT INTO files(path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime) VALUES(?,?,'f',?,?,?,?,?,?,?,?,?,?)
+    this.q(`INSERT INTO files(path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how) VALUES(?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(path) DO UPDATE SET kind='f',mode=excluded.mode,size=excluded.size,version=excluded.version,chunks=excluded.chunks,
-      hash=excluded.hash,inline=excluded.inline,data=excluded.data,mtime=excluded.mtime,ctime=excluded.ctime,atime=excluded.atime`,
-      path, parentOf(path), m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now, now, Number(atime) || 0);
+      hash=excluded.hash,inline=excluded.inline,data=excluded.data,mtime=excluded.mtime,ctime=excluded.ctime,atime=excluded.atime,
+      saved=excluded.saved,by=excluded.by,cid=excluded.cid,how=excluded.how`,
+      path, parentOf(path), m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now, now, Number(atime) || 0,
+      now, by || null, cid || null, how || null);
+    this.billed(f.size - (cur && cur.kind === "f" ? cur.size : 0));
     if (!cur) this.touch(parentOf(path), now);
-    this.emit({ type: "commit", path, version, c: cid });
+    this.emit({ type: "commit", path, version, c: how === "merge" ? undefined : cid, ...(how ? { how } : {}) });
     return { status: 200, ...this.row(path) };
+  }
+
+  // ---------- history ----------
+
+  // Storage accounting hook: d bytes of file data (current files plus kept history) were added or freed.
+  billed(d) {}
+  setMeter(k, v) { this.q("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, v); }
+  // What keeping the current content of path in history adds to storage once `next` (a chunk list)
+  // replaces it: an inline file costs its size, a chunked one the chunks the next version doesn't share.
+  archiveCost(path, next = []) {
+    const r = this.q("SELECT kind,size,inline,chunks FROM files WHERE path=?", path)[0];
+    if (!r || r.kind !== "f") return 0;
+    if (r.inline || r.size === 0) return r.size;
+    const keep = new Set(next.map((c) => c[0])), seen = new Set();
+    let n = 0;
+    for (const [k, sz] of JSON.parse(r.chunks)) if (!keep.has(k) && !seen.has(k)) { seen.add(k); n += sz; }
+    return n;
+  }
+  // Copies the current row of path into history (it stops being current now).
+  archive(path, now, next) {
+    const bytes = this.archiveCost(path, next);
+    this.q(`INSERT INTO versions(${VCOLS}) SELECT path,id,version,kind,mode,size,chunks,hash,inline,data,mtime,
+      CASE WHEN saved>0 THEN saved ELSE mtime END,?,by,cid,how,? FROM files WHERE path=? AND kind='f'`, now, bytes, path);
+    this.billed(bytes);
+    this.armCleanup();
+  }
+  verRow(path, vid, version) {
+    const r = vid != null
+      ? this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND path=? AND kind='f'`, Number(vid), path)[0]
+      : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY vid DESC LIMIT 1`, path, Number(version))[0];
+    return r && { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
+  }
+  readVersion(path, vid, version) {
+    const r = this.verRow(path, vid, version);
+    if (!r) return err(404, "ENOENT");
+    const { data, fid, bytes, ...rest } = r;
+    return { status: 200, ...rest, id: fid, data: data ? new Uint8Array(data) : null };
+  }
+  versions(path, limit, before) {
+    const n = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+    const cur = this.q("SELECT version,size,hash,mtime,saved,by,how,kind FROM files WHERE path=?", path)[0];
+    if (cur && cur.kind !== "f") return err(400, "EISDIR");
+    const rows = this.q(`SELECT vid,version,kind,size,hash,inline,mtime,saved,ended,by,how FROM versions WHERE path=? AND vid<? ORDER BY vid DESC LIMIT ?`,
+      path, Number(before) || Number.MAX_SAFE_INTEGER, n);
+    const versions = rows.map(({ kind, inline, ...r }) => ({ ...r, inline: !!inline, deleted: kind === "x" }));
+    const current = cur ? { version: cur.version, size: cur.size, hash: cur.hash, mtime: cur.mtime, saved: cur.saved || cur.mtime, by: cur.by, how: cur.how } : null;
+    if (!current && !versions.length) return err(404, "ENOENT");
+    return { status: 200, path, current, versions, next: rows.length === n ? rows[rows.length - 1].vid : null };
+  }
+  // Files under dir deleted within the retention window that don't exist now, latest delete first.
+  deleted(dir, limit) {
+    const n = Math.min(Math.max(Number(limit) || 200, 1), 1000);
+    const [lo, hi] = dir === "/" ? ["/", "0"] : [dir + "/", dir + "0"];
+    const rows = this.q(`SELECT v.path,v.vid,v.saved,v.by FROM versions v WHERE v.kind='x' AND v.path>? AND v.path<?
+      AND v.vid=(SELECT MAX(vid) FROM versions w WHERE w.path=v.path) AND NOT EXISTS(SELECT 1 FROM files f WHERE f.path=v.path)
+      ORDER BY v.vid DESC LIMIT ?`, lo, hi, n);
+    const files = [];
+    for (const t of rows) {
+      const c = this.q("SELECT vid,version,size FROM versions WHERE path=? AND kind='f' AND vid<? ORDER BY vid DESC LIMIT 1", t.path, t.vid)[0];
+      if (c) files.push({ path: t.path, deletedAt: t.saved, by: t.by, size: c.size, vid: c.vid, version: c.version });
+    }
+    return { status: 200, path: dir, files };
+  }
+  // Makes an old version current again, as a new version. Works on a deleted file too.
+  revert(path, vid, { ifVersion, cid, by } = {}) {
+    const r = this.verRow(path, vid, null);
+    if (!r) return err(404, "ENOENT", { error: "no such version" });
+    const f = r.inline ? { size: r.size, data: r.data ? new Uint8Array(r.data) : new Uint8Array(0), hash: r.hash } : { size: r.size, chunks: r.chunks };
+    return this.ctx.storage.transactionSync(() => this.commit(path, f, { ifVersion, mode: r.mode, cid, by, how: "restore" }));
+  }
+  undelete(path, a = {}) {
+    if (this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
+    const r = this.q("SELECT vid FROM versions WHERE path=? AND kind='f' ORDER BY vid DESC LIMIT 1", path)[0];
+    if (!r) return err(404, "ENOENT", { error: "nothing to bring back" });
+    return this.revert(path, r.vid, { cid: a.cid, by: a.by, ifVersion: 0 });
+  }
+
+  // ---------- merging concurrent saves ----------
+
+  // A save from the mount carries the version it started from (ifVersion) and `merge`. When the drive
+  // has moved on, the save is not refused: it is merged, or else it replaces the file (last save wins).
+  needsMerge(path, o) {
+    if (!o.merge || !(o.ifVersion > 0)) return false;
+    const cur = this.q("SELECT version,kind FROM files WHERE path=?", path)[0];
+    return !!cur && cur.kind === "f" && cur.version !== o.ifVersion;
+  }
+  async bytesOf(r) {
+    if (r.inline) return r.data ? new Uint8Array(r.data) : new Uint8Array(0);
+    const out = new Uint8Array(r.size);
+    let off = 0;
+    for (const [k] of r.chunks) {
+      const o = await this.env.CHUNKS.get(k);
+      if (!o) return null;
+      const b = new Uint8Array(await o.arrayBuffer());
+      out.set(b, off); off += b.length;
+    }
+    return off === r.size ? out : null;
+  }
+  async storeBytes(bytes) {
+    if (bytes.length <= INLINE) return { size: bytes.length, data: bytes, hash: hex(await crypto.subtle.digest("SHA-256", bytes)) };
+    const list = [];
+    for (const [off, n] of cdcChunks(bytes)) {
+      const part = bytes.subarray(off, off + n);
+      const key = `${this.chunkPrefix()}/c/` + hex(await crypto.subtle.digest("SHA-256", part));
+      if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
+      const have = this.q("SELECT size,dead FROM chunks WHERE key=?", key)[0];
+      if (!have || have.dead || have.size !== n) { await this.env.CHUNKS.put(key, part); this.chunkStored(key, n, true); }
+      list.push([key, n]);
+    }
+    return { size: bytes.length, chunks: list };
+  }
+  // The R2 key prefix of this drive's chunks (<drive>/c/<sha256>); the Worker passes the drive's name.
+  chunkPrefix() { return this.name; }
+  async save(path, f, o) {
+    if (!this.needsMerge(path, o)) return this.ctx.storage.transactionSync(() => this.commit(path, f, o));
+    if (!f.data) { // the chunks of this save must be on the drive first, as for any commit
+      const list = Array.isArray(f.chunks) ? f.chunks : null;
+      const missing = list && this.missingChunks(list);
+      if (!missing || list.reduce((t, c) => t + c[1], 0) !== f.size) return err(400, "EINVAL");
+      if (missing.length) return err(409, "EMISSING", { missing: [...new Set(missing)] });
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cur = this.row(path);
+      if (!cur || cur.kind !== "f") break;
+      // The drive already has exactly this content (a save resent after a lost answer): nothing to do.
+      if (f.data ? cur.inline && cur.hash === f.hash : !cur.inline && JSON.stringify(cur.chunks) === JSON.stringify(f.chunks)) return { status: 200, ...cur };
+      const base = this.verRow(path, null, o.ifVersion);
+      let merged = null;
+      if (base && base.size <= MERGE_MAX && cur.size <= MERGE_MAX && f.size <= MERGE_MAX) {
+        const curFull = cur.inline ? { ...cur, data: this.q("SELECT data FROM files WHERE path=?", path)[0].data } : cur;
+        const [b, t] = [await this.bytesOf(base), await this.bytesOf(curFull)];
+        const mine = f.data ? f.data : await this.bytesOf({ inline: false, size: f.size, chunks: f.chunks });
+        const m = b && t && mine && merge3(b, mine, t);
+        if (m) merged = await this.storeBytes(m);
+      }
+      // R2 reads and writes let other requests in: start over if the file changed meanwhile.
+      const now = this.q("SELECT version FROM files WHERE path=?", path)[0];
+      if (!now || now.version !== cur.version) continue;
+      return this.ctx.storage.transactionSync(() => {
+        // This save becomes a version of its own (kept in history), then the merged result follows it,
+        // so a later save from the same client that started from this one merges against it.
+        const mine = this.commit(path, f, { ...o, ifVersion: cur.version });
+        if (mine.status !== 200) return mine;
+        if (!merged) return { ...mine, overwrote: cur.version };
+        const r = this.commit(path, merged, { ...o, ifVersion: mine.version, replace: false, how: "merge" });
+        return r.status === 200 ? { ...r, merged: true, saved: mine.version, base: o.ifVersion } : r;
+      });
+    }
+    return this.ctx.storage.transactionSync(() => this.commit(path, f, { ...o, ifVersion: undefined }));
+  }
+
+  // ---------- cleanup ----------
+
+  armCleanup() {
+    if (this.armed) return;
+    this.armed = true;
+    this.ctx.storage.getAlarm().then((t) => { if (t == null) return this.ctx.storage.setAlarm(Date.now() + this.cleanupEvery); }).catch(() => { this.armed = false; });
+  }
+  async alarm() {
+    const r = await this.cleanup();
+    if (r.more || this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
+      await this.ctx.storage.setAlarm(Date.now() + (r.more ? 1000 : this.cleanupEvery));
+    } else this.armed = false;
+  }
+  meterOf(k) { const r = this.q("SELECT v FROM meter WHERE k=?", k)[0]; return r ? r.v : 0; }
+  // 1. Drop versions that stopped being current more than RETENTION ago (a file's current version is
+  //    never in the versions table). 2. Mark chunks that no file or kept version lists, and that are
+  //    older than CHUNK_GRACE (a younger one may belong to a commit in progress), as dead: a commit that
+  //    lists a dead chunk is answered EMISSING, so the client uploads it again. 3. Delete from R2 the
+  //    chunks marked dead more than SWEEP_DELAY ago and not asked for since. Steps 1 and 2 run without a
+  //    break, so no commit runs in between; during step 3 an upload of a chunk being deleted waits for
+  //    the delete (chunkHave). Running it again does no harm.
+  async cleanup() {
+    const now = Date.now();
+    let expired = 0, freed = 0, chunked = false;
+    for (let i = 0; i < 20; i++) {
+      const rows = this.q("SELECT vid,bytes,inline FROM versions WHERE ended<? ORDER BY ended LIMIT 500", now - this.retention);
+      for (const r of rows) { this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; if (!r.inline) chunked = true; }
+      expired += rows.length;
+      if (rows.length < 500) break;
+    }
+    this.billed(-freed);
+    let marked = 0, young = 0;
+    if (chunked) this.setMeter("gc", 1);
+    if (this.meterOf("gc")) {
+      const used = new Set();
+      for (const t of ["files", "versions"]) {
+        for (const r of this.q(`SELECT chunks FROM ${t} WHERE inline=0 AND kind='f' AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
+      }
+      for (const r of this.q("SELECT key,at FROM chunks WHERE dead=0")) {
+        if (used.has(r.key)) continue;
+        if (r.at > now - this.grace) { young++; continue; }
+        this.q("UPDATE chunks SET dead=1,at=? WHERE key=?", now, r.key); marked++;
+      }
+      if (!young) this.setMeter("gc", 0);
+    }
+    const dead = this.q("SELECT key FROM chunks WHERE dead=1 AND at<? LIMIT 1000", now - this.sweepDelay).map((r) => r.key);
+    let deleted = 0;
+    if (dead.length) {
+      let done;
+      this.sweeping = { keys: new Set(dead), done: new Promise((r) => (done = r)) };
+      try {
+        await this.env.CHUNKS.delete(dead);
+        for (const k of dead) deleted += this.q("DELETE FROM chunks WHERE key=? AND dead=1 RETURNING key", k).length;
+      } finally { this.sweeping = null; done(); }
+    }
+    return { status: 200, expired, freed, marked, young, deleted, more: expired >= 10000 || dead.length >= 1000 };
   }
   mkdir(path, mode, cid, parents) {
     if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
@@ -309,13 +574,19 @@ export class RemotessdDrive extends DurableObject {
     this.emit({ type: "mknod", path, c: cid });
     return { status: 200, ...this.row(path) };
   }
-  remove(path, ifVersion, cid) {
-    const cur = this.q("SELECT version,kind FROM files WHERE path=?", path)[0];
+  remove(path, ifVersion, cid, by) {
+    const cur = this.q("SELECT id,version,kind,size FROM files WHERE path=?", path)[0];
     if (!cur) return err(404, "ENOENT");
     if (cur.kind === "d") return err(400, "EISDIR");
     if (ifVersion != null && ifVersion !== cur.version) return err(409, "ECONFLICT", { conflict: true, version: cur.version });
+    const now = Date.now();
+    if (cur.kind === "f") { // the content goes to history, followed by a record of the delete
+      this.archive(path, now, []);
+      this.q(`INSERT INTO versions(${VCOLS}) VALUES(?,?,?,'x',420,0,'[]',NULL,0,NULL,?,?,?,?,?,'delete',0)`, path, cur.id, cur.version, now, now, now, by || null, cid || null);
+      this.billed(-cur.size);
+    }
     this.q("DELETE FROM files WHERE path=?", path);
-    this.touch(parentOf(path), Date.now());
+    this.touch(parentOf(path), now);
     this.emit({ type: "delete", path, c: cid });
     return { status: 200, ok: true };
   }
@@ -331,7 +602,7 @@ export class RemotessdDrive extends DurableObject {
   }
   // Atomic rename of a file, symlink or whole directory. Replaces an existing target the way
   // rename(2) does: a file over a file, or a directory over an empty directory.
-  rename(from, to, cid) {
+  rename(from, to, cid, by) {
     if (from === to) return { status: 200, ok: true, moved: 0 };
     if (to.startsWith(from + "/")) return err(400, "EINVAL");
     const src = this.q("SELECT kind FROM files WHERE path=?", from)[0];
@@ -343,9 +614,13 @@ export class RemotessdDrive extends DurableObject {
       if (src.kind === "d" && dst.kind !== "d") return err(400, "ENOTDIR");
       if (src.kind !== "d" && dst.kind === "d") return err(400, "EISDIR");
       if (dst.kind === "d" && this.q("SELECT 1 FROM files WHERE parent=? LIMIT 1", to).length) return err(409, "ENOTEMPTY");
+      if (dst.kind === "f") { this.archive(to, Date.now(), []); this.billed(-this.q("SELECT size FROM files WHERE path=?", to)[0].size); }
       this.q("DELETE FROM files WHERE path=?", to);
     }
     const now = Date.now();
+    // A file's history moves with it.
+    this.q("UPDATE versions SET path=? WHERE path=?", to, from);
+    if (src.kind === "d") this.q("UPDATE versions SET path=?||substr(path,?) WHERE path>? AND path<?", to, from.length + 1, from + "/", from + "0");
     this.q("UPDATE files SET path=?,parent=?,ctime=? WHERE path=?", to, p, now, from);
     this.touch(parentOf(from), now);
     this.touch(p, now);
@@ -427,6 +702,10 @@ export class RemotessdDrive extends DurableObject {
 async function putChunk(env, stub, drive, part, have) {
   const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part));
   if (have) return [key, part.length];
+  if (have == null) { // not asked yet: ask, which also waits for a cleanup deleting this chunk
+    const t = await stub.op("chunkhave", { key, size: part.length, uncounted: true });
+    if (t.status === 200 && t.have) return [key, part.length];
+  }
   // Same content = same key. R2 limits concurrent writes to one key, so if a put fails because
   // another writer is storing identical bytes, accept the chunk once it exists.
   try { await env.CHUNKS.put(key, part); } catch (e) {
@@ -491,7 +770,11 @@ export default {
     const stub = stubOf(drive);
     const path = norm(u.searchParams.get("path"));
     const cid = req.headers.get("x-client") || undefined;
-    const a = { path, cid, ifVersion: num(u.searchParams.get("ifVersion")), mode: num(u.searchParams.get("mode")), mtime: num(u.searchParams.get("mtime")), atime: num(u.searchParams.get("atime")) };
+    // base=N: an ordinary save that started from version N; if the file changed since, it is merged
+    // (text, edits apart) or replaces it (last save wins). ifVersion=N instead refuses the save.
+    const base = num(u.searchParams.get("base"));
+    const a = { path, cid, drive, ifVersion: base ?? num(u.searchParams.get("ifVersion")), merge: base != null || undefined,
+      mode: num(u.searchParams.get("mode")), mtime: num(u.searchParams.get("mtime")), atime: num(u.searchParams.get("atime")) };
     switch (op) {
       case "watch": {
         if (req.headers.get("upgrade") !== "websocket") return new Response("need websocket", { status: 426 });
@@ -511,12 +794,21 @@ export default {
         return out(await stub.op("restore", { t: Number(u.searchParams.get("t")) }));
       case "stats":
         return out(await stub.op("stats"));
+      case "versions":
+        return out(await stub.op("versions", { path, limit: num(u.searchParams.get("limit")), before: num(u.searchParams.get("before")) }));
+      case "deleted":
+        return out(await stub.op("deleted", { path, limit: num(u.searchParams.get("limit")) }));
+      case "revert": case "undelete":
+        if (req.method !== "POST") return out({ status: 405, errno: "EINVAL", error: "use POST" });
+        return out(await stub.op(op, { ...a, vid: num(u.searchParams.get("vid")) }));
+      case "cleanup":
+        return out(await stub.op("cleanup", {}));
       case "search":
         return out(await stub.op("search", { path, q: u.searchParams.get("q"), mode: u.searchParams.get("in") || undefined, limit: num(u.searchParams.get("limit")) }));
       case "where":
         return out({ ...(await stub.op("where")), workerColo: req.cf && req.cf.colo });
       case "read": {
-        const r = await stub.op("read", a);
+        const r = await stub.op("read", { ...a, vid: num(u.searchParams.get("vid")), version: num(u.searchParams.get("version")) });
         if (r.status !== 200) return out(r);
         const { data, status, ...md } = r;
         const headers = { "x-meta": JSON.stringify(md), "accept-ranges": "bytes" };
@@ -604,7 +896,7 @@ export default {
             it.f = { size: data.length, data, hash: hex(await crypto.subtle.digest("SHA-256", data)) };
           }
         }
-        return out(await stub.op("batch", { items }));
+        return out(await stub.op("batch", { items, drive }));
       }
       case "readmany": {
         const b = await jsonOf(req);
@@ -632,7 +924,7 @@ export default {
         let r = await stub.op("commit", { ...a, f });
         if (r.status === 409 && r.errno === "EMISSING") {
           const miss = new Set(r.missing);
-          for (const p of parts) if (miss.delete(p.key)) await putChunk(env, stub, drive, p.part, false);
+          for (const p of parts) if (miss.delete(p.key)) await putChunk(env, stub, drive, p.part, null);
           r = await stub.op("commit", { ...a, f, uncounted: true });
         }
         return out(r);

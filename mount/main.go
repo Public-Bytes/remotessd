@@ -83,6 +83,12 @@ type Meta struct {
 	tmpIno  uint64  // set for a file or folder created here and not yet on the drive
 	gone    bool    // deleted or replaced while still open here (link count 0)
 	pr      *jrec   // content still in the write-back journal, not on the drive yet
+
+	// Set on a commit answer: the drive merged this save with another (Saved is this save's own
+	// version), or this save replaced a version made elsewhere since its base (last save wins).
+	Merged    bool  `json:"merged,omitempty"`
+	Saved     int64 `json:"saved,omitempty"`
+	Overwrote int64 `json:"overwrote,omitempty"`
 }
 
 // Chunk is one piece of a big file: its R2 key (<drive>/c/<sha256>) and size. On the wire it is
