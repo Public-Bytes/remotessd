@@ -77,6 +77,10 @@ export const api = {
 
 // ---- drive
 export type Entry = { id: number; path: string; kind: "f" | "d" | "l"; mode: number; size: number; version: number; mtime: number; data?: string };
+// A past (or the current) version of a file. A delete shows up as a tombstone: deleted true, size 0.
+export type Version = { vid?: number; version: number; saved: number; ended?: number; size: number; hash: string;
+  by: string | null; byName: string | null; how: null | "merge" | "restore" | "delete"; deleted?: boolean };
+export type Deleted = { path: string; deletedAt: number; by: string | null; byName: string | null; size: number; vid: number; version: number };
 export type SearchHit = { path: string; kind: "f" | "d" | "l"; size: number; version: number; mtime: number; match: "name" | "content"; lines?: { line: number; text: string }[] };
 const q = (o: Record<string, string | number | undefined>) =>
   Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join("&");
@@ -90,7 +94,11 @@ export const drive = {
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
   search: (qs: string, path = "/") => json<{ results: SearchHit[]; truncated: boolean }>(d("search", { q: qs, path, limit: 100 })),
-  read: (path: string) => req(d("read", { path })),
+  read: (path: string, vid?: number) => req(d("read", { path, vid })),
+  versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
+  revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
+  undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
+  deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
   async removeTree(path: string, onStep?: (p: string) => void): Promise<void> {
     const { entries } = await drive.list(path);
     for (const e of entries) {
