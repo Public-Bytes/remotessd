@@ -7,7 +7,7 @@
 //   PLAYWRIGHT   path of the playwright package
 //   NO_KEYRING   1: keep the key in the encrypted file instead of the Keychain (a locked screen can't
 //                answer the Keychain's password prompt)
-import { writeFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { writeFileSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
@@ -17,7 +17,7 @@ import { join } from "node:path";
 const require = createRequire(import.meta.url);
 const { _electron: electron } = require(process.env.PLAYWRIGHT || "playwright");
 const { APP, DRIVE_KEY, APP_PATH } = process.env, DRIVE = process.env.DRIVE || "main";
-const home = mkdtempSync(join(tmpdir(), "rssd-mac-smoke-"));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "rssd-mac-smoke-")));
 const MOUNT = join(home, "remoteSSD"), RUN = `smoke-${Date.now()}`;
 const results = [];
 const check = (name, ok, extra = "") => { results.push({ name, ok: !!ok, extra }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? ": " + extra : ""}`); };
@@ -26,6 +26,7 @@ const isMounted = () => execFileSync("/sbin/mount", { encoding: "utf8" }).includ
 
 const appProc = await electron.launch({
   executablePath: join(APP_PATH, "Contents", "MacOS", "remoteSSD"), timeout: 60000,
+  args: [`--user-data-dir=${join(home, "userData")}`],
   env: { ...process.env, REMOTESSD_APP_ORIGIN: APP, REMOTESSD_DESKTOP_TEST: "1", REMOTESSD_MOUNT_DIR: MOUNT, HOME: home, REMOTESSD_NO_UPDATES: "1",
     ...(process.env.NO_KEYRING === "1" ? { REMOTESSD_NO_KEYRING: "1" } : {}) },
 });
