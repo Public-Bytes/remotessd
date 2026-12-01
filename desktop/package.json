@@ -44,7 +44,7 @@
     ],
     "directories": {
       "output": "dist",
-      "buildResources": "build"
+      "buildResources": "resources"
     },
     "linux": {
       "target": [
@@ -52,13 +52,14 @@
         "deb"
       ],
       "category": "Utility",
-      "icon": "build/icons",
+      "icon": "resources/icons",
       "synopsis": "Your remoteSSD drive as a folder",
       "desktop": {
         "entry": {
           "StartupWMClass": "remoteSSD"
         }
-      }
+      },
+      "syncDesktopName": true
     },
     "deb": {
       "depends": [
@@ -80,5 +81,6 @@
         "url": "https://app.remotessd.com/releases/desktop/linux"
       }
     ]
-  }
+  },
+  "desktopName": "remotessd-desktop.desktop"
 }

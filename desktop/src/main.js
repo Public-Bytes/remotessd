@@ -102,13 +102,16 @@ async function api(p, sessionKey, init = {}) {
 }
 const driveOf = (k) => (/^rssd_([0-9a-f]{20})_/.exec(k || "") || [])[1];
 
-let checking = false;
+// Signing out in the web app signs the desktop app out too. Only a session seen and then gone counts: a
+// session that expired while the app was closed doesn't stop a working mount.
+let checking = false, sawSession = false;
 async function checkSession() {
   if (checking) return;
   checking = true;
   try {
     const s = await getSession();
     if (s === undefined) return;
+    if (s) sawSession = true;
     if (s && (!account || account.origin !== ORIGIN || account.drive !== driveOf(s))) {
       const name = `Desktop: ${os.hostname()}`;
       const k = await api("/api/keys", s, { method: "POST", body: JSON.stringify({ name }) });
@@ -117,7 +120,8 @@ async function checkSession() {
       const where = keyStore.save(keyFile, account);
       log(`signed in: made key ${k.id} "${name}" for drive ${k.drive}, stored in ${where}`);
       if (settings.autoMount !== false) doMount();
-    } else if (!s && account) {
+    } else if (!s && account && sawSession) {
+      sawSession = false;
       log("signed out in the web app");
       await signOut({ fromWeb: true });
     }

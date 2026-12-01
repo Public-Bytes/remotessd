@@ -30,7 +30,9 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
 | `python/` | `remotessd`, a Python SDK (`Drive`, safe writes with retries, uploads and downloads). |
 | `mcp/` | A remote MCP server (Streamable HTTP) as a separate Worker, with OAuth 2.1 sign-in, reaching the drive Worker through a service binding. |
 | `web/` | The web app (React + Vite): files, agent keys, usage, billing, connection instructions. |
-| `docs/` | [`API.md`](docs/API.md) (HTTP API, MCP, CLI, SDK, agent sign-up) and [`BILLING.md`](docs/BILLING.md) (Stripe setup). |
+| `desktop/` | The Electron desktop app for Linux: the web app in a sandboxed window, plus the native mount, a tray icon with the drive's state, and updates. See [`docs/DESKTOP.md`](docs/DESKTOP.md). |
+| `release/` | Reproducible release builds of `remotessd-mount` (`build.sh`), the installer (`install.sh`) and upload to R2 (`publish.sh`). |
+| `docs/` | [`API.md`](docs/API.md) (HTTP API, MCP, CLI, SDK, agent sign-up), [`MOUNT.md`](docs/MOUNT.md) (mount guarantees), [`DESKTOP.md`](docs/DESKTOP.md) (Linux releases, installer, desktop app) and [`BILLING.md`](docs/BILLING.md) (Stripe setup). |
 
 ## Requirements
 
@@ -48,6 +50,9 @@ for f in do-proto/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f";
 
 # Web app
 (cd web && npm ci && npm run build)          # output in web/dist, served by the drive Worker
+
+# Desktop app (Linux): run it, or package an AppImage and .deb (see docs/DESKTOP.md)
+(cd desktop && npm ci && npm run check && REMOTESSD_MOUNT_BIN=../mount/remotessd-mount npm start)
 
 # MCP server dependencies
 (cd mcp && npm ci)
@@ -75,6 +80,7 @@ The remaining tests run against a deployed drive (see below) and are configured 
 | `node do-proto/test-ops.mjs` | `BASE`, `TEST_KEY` |
 | `node do-proto/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
 | `node web/test/e2e.mjs`, `node web/test/join-e2e.mjs` | `APP` or `BASE`, `TEST_KEY` (and Playwright) |
+| `xvfb-run -a node desktop/test/e2e.mjs` | `APP`, `TEST_KEY` (dev mode), Playwright from `web/`, FUSE |
 | `mount/test/*` (crash, journal damage, network loss, git, SQLite, atomic saves, big files, pjdfstest, benchmarks; see `mount/test/README.md`) | `DRIVE_URL`, `DRIVE_KEY`, `DRIVE`, and two mount points `MOUNT_A`/`MOUNT_B` |
 
 Each test file's header describes its variables in detail.
@@ -120,6 +126,10 @@ The MCP Worker must be in the same account as the drive Worker (service binding 
 
 ### 3. Mount
 
+On Linux, `curl -fsSL https://remotessd.com/install.sh | sh` installs a released binary and
+`remotessd mount` mounts the drive with the CLI's saved login (see [docs/DESKTOP.md](docs/DESKTOP.md)).
+To build and run it yourself:
+
 ```sh
 cd mount && go build -o remotessd-mount .
 DRIVE_URL=https://app.example.com DRIVE_KEY=rssd_... DRIVE=- MOUNTPOINT=$HOME/remotessd ./mount.sh up
@@ -153,8 +163,9 @@ and set its `KEY` and `TEST_KEY` secrets too.
 | `DRIVE_CAP` | var, tests only | Safety valve for test deployments: each drive serves at most this many requests in its lifetime, then answers HTTP 429. Unset (the production default) means no lifetime cap; plan limits are the only limits. |
 | `MAX_ACCOUNTS` | var | Most accounts that can be created; `0` or unset means no limit. |
 | `DRIVES` | var | Comma-separated drive names reachable with the dev `KEY` (dev mode). |
+| `RELEASES_PREFIX` | var | Key prefix of release files in the `RELEASES` bucket, served at `/releases/*` and `/install.sh` (default `releases/`). |
 
-Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `DB` (D1), `ASSETS` (web app), `EMAIL` (send_email).
+Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: release files), `DB` (D1), `ASSETS` (web app), `EMAIL` (send_email).
 
 ### MCP server (`mcp/`)
 
@@ -173,6 +184,10 @@ Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `DB` (D1), `ASSETS` (web app)
 | `REMOTESSD_CONFIG_DIR` | CLI | Where `login` saves its settings (default `~/.config/remotessd`). |
 | `DRIVE_URL`, `DRIVE_KEY` | mount | Drive service and key for `remotessd-mount`. |
 | `DRIVE`, `MOUNTPOINT`, `CACHE_DIR`, `MOUNT_BIN`, `MOUNT_LOG` | `mount/mount.sh` | Drive name, mount point, cache directory, binary and log file. |
+| `REMOTESSD_RELEASES` | install.sh, CLI `mount`, desktop app | Release base URL (default `https://app.remotessd.com/releases`). |
+| `REMOTESSD_INSTALL_DIR`, `REMOTESSD_VERSION` | install.sh, CLI `mount` | Where to install `remotessd-mount` and which version. |
+| `REMOTESSD_MOUNT_BIN` | CLI `mount`, desktop app | Use this `remotessd-mount` binary. |
+| `REMOTESSD_APP_ORIGIN`, `REMOTESSD_MOUNT_DIR` | desktop app | The one origin its window shows (default `https://app.remotessd.com`) and the mount folder (default `~/remoteSSD`). |
 
 Keys and secrets belong in `wrangler secret put`, your shell environment or a git-ignored `.env`; never in
 config files.
