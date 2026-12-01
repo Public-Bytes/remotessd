@@ -131,7 +131,7 @@ export class AccountDrive extends BaseDrive {
     const at = Date.now() + 30_000;
     if (this.alarmAt == null || this.alarmAt > at) this.setAlarmAt(at).catch(() => { this.flushDue = false; });
   }
-  // The request meter of drive.js (test cap) is written every 200 requests instead of every 20, and with usage.
+  // The request total of drive.js is written only under a test cap, every 200 requests and with usage.
   tick(op) {
     if (this.requests >= this.cap()) return false;
     this.requests++;
@@ -160,7 +160,7 @@ export class AccountDrive extends BaseDrive {
   // Production leaves it unset; plan limits (monthly operations, storage) are the only limits there.
   cap() { return Number(this.env.DRIVE_CAP) || Infinity; }
 
-  // The request total (drive.js) is kept only for a test cap; production doesn't write it.
+  // Writes the month's usage, and the request total of drive.js when a test cap needs it.
   flushUsage() {
     this.flushDue = false;
     this.sql.exec("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", "ops:" + this.month, this.monthOps);
