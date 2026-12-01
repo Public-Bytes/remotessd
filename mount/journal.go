@@ -40,8 +40,9 @@ package main
 //   - Barriers wait only for the earlier records they depend on (barrierDep):
 //       a lock file renamed into place in a git repository (index, HEAD, refs, packed-refs) waits
 //       for the objects and refs written before it in the same repository, so another computer
-//       never sees a ref or index ahead of the objects it names; config.lock waits for nothing
-//       more than its own path. Until the barrier is reached the drive still holds the lock file,
+//       never sees a ref or index ahead of the objects it names; config.lock, and a HEAD.lock
+//       holding a symbolic ref (no barrier at all, see FS.symref), wait for nothing more than
+//       their own path. Until the barrier is reached the drive still holds the lock file,
 //       so other computers see the lock as held. A new lock of the same name on this computer
 //       waits until the drive has the earlier rename.
 //       Another *.lock renamed into place waits for earlier records in its folder and below.
