@@ -1676,7 +1676,8 @@ func (j *Journal) run() {
 				}
 				j.hotQ[k] = r
 				k++
-				if r.state == jQueued && j.startable(r) && j.admit(r, now, true) {
+				full := (j.nInline >= 2400 || j.inBytes >= 40<<20) && j.nBig >= 6 && j.nOps >= 24
+				if !full && r.state == jQueued && j.startable(r) && j.admit(r, now, true) {
 					started = true
 				}
 			}
