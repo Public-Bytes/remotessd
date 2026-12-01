@@ -81,8 +81,9 @@ export class AccountDrive extends BaseDrive {
     this.sql = { exec(...a) { const c = raw.exec(...a); self.cursors.push(c); return c; }, get databaseSize() { return raw.databaseSize; } };
     const b = env.CHUNKS;
     this.env = b ? { ...env, CHUNKS: {
-      put: (...a) => { this.used.r2Write++; return b.put(...a); },
-      get: (...a) => { this.used.r2Read++; return b.get(...a); },
+      put: (...a) => { this.used.r2Write++; this.used.mb += (a[1] && a[1].byteLength || 0) / MB; return b.put(...a); },
+      // Bytes read back (packs of small files, old versions, merges) are processed here: charged per MB.
+      get: async (...a) => { this.used.r2Read++; const o = await b.get(...a); if (o) this.used.mb += (o.range && o.range.length != null ? o.range.length : o.size) / MB; return o; },
       head: (...a) => { this.used.r2Read++; return b.head(...a); },
       list: (...a) => { this.used.r2Write++; return b.list(...a); },
       delete: (...a) => b.delete(...a), // free
@@ -107,7 +108,14 @@ export class AccountDrive extends BaseDrive {
     this.applyIndexLimit();
   }
   // The plan's limit on the drive's SQLite index (names, folders, small files), below the hard guard.
-  applyIndexLimit() { this.sqliteMax = Math.min(this.sqliteHard, this.limits().index || Infinity); }
+  // The hot set of small files kept in SQLite is held to half of it, so content moves to R2 packs before
+  // the index fills up.
+  applyIndexLimit() {
+    const index = this.limits().index || Infinity;
+    this.sqliteMax = Math.min(this.sqliteHard, index);
+    if (this.hotHard == null) this.hotHard = this.hotMax;
+    if (this.hotHard != null) this.hotMax = Math.min(this.hotHard, index / 2);
+  }
   // Adds what this object used since the last call (rows, R2 calls, alarm runs, bytes) to the month's
   // operations. Returns the operations added.
   settle() {

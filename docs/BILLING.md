@@ -9,10 +9,11 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 | Team | $40 per seat per month, seats = quantity | 20M operations and 1 TB per seat |
 
 The limits live in `do-proto/src/plans.js`. The prices live in `do-proto/billing/stripe-setup.mjs`. Each
-plan also limits the drive's SQLite index (file names, folders and the bytes of files up to 64 KB, held
-in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. SQLite storage costs
-about 13 times what R2 storage does, so it has its own limit. Over it, new files and folders are refused
-with 507 ENOSPC (`index: true`), as when the drive's hard SQLite limit is near.
+plan also limits the drive's SQLite index (file names, folders and the hot set of small files' bytes,
+held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. SQLite storage costs
+about 13 times what R2 storage does, so it has its own limit. The hot set is held to half of it (and at
+most 1 GB); colder small files move to R2 packs. Over the limit, new files and folders are refused with
+507 ENOSPC (`index: true`), as when the drive's hard SQLite limit is near.
 
 ## What counts as an operation
 
@@ -27,7 +28,7 @@ makes, and a little CPU. The rest of the request's cost is added on top, in frac
 | Each SQLite row read | 1/500 | $0.001 per million rows read |
 | Each object written to R2 (a chunk, a pack of history) | 10 | Class A, $4.50 per million, plus the wait |
 | Each object read from R2 (a chunk of a big-file read, an old version) | 1 | Class B, $0.36 per million, plus the wait |
-| Each MB hashed, chunked or base64-encoded | 0.5 | about 10 ms of CPU, $0.02 per CPU-second |
+| Each MB hashed, chunked, base64-encoded, or read back from R2 by the drive | 0.5 | about 10 ms of CPU, $0.02 per CPU-second |
 | Each MB uploaded with `PUT chunk` | 2 | the R2 space a chunk holds before a commit counts it (up to about 1.3 days) |
 | Each run of the drive's alarm | 1 | a Durable Object request and its wait |
 
@@ -67,6 +68,11 @@ one run of every operation type):
 | `write` of 3 MB, content already stored | 16.5 | 8 / 7 | 0 / 0 |
 | Merged save (two writers, text) | 37 | 29 / 18 | 0 / 0 |
 | `read` of an old version (packed in R2) | 2 | 1 / 0 | 0 / 1 |
+| `read` of a cold small file (packed in R2; it becomes hot again) | 8 | 5 / 3 | 0 / 1 |
+| `readmany` of 150 cold files in one folder | 8.8 | 154 / 3 | 0 / 1 |
+| `readmany` of 100 cold files in two folders | 3.5 | 101 / 0 | 0 / 2 |
+| `tree?data=1` or content `search` over 400 cold files | 5.2 | 807 / 0 | 0 / 2 (1.1 MB read) |
+| Later, packing a cold small file into R2 (when the hot set is full) | about 9 | about 4 written | 1 per 1,000 files or 4 MB |
 | `revert` to a packed version | 22 | 17 / 10 | 0 / 1 |
 | Change feed: opening it | 1 | | |
 | Change feed: messages to clients, and `ping` | 0 | | |
