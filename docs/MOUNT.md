@@ -18,6 +18,14 @@ After a crash or power cut, the next start of the mount replays the journal and 
 A damaged journal record is skipped, and a file whose saved copy is damaged is moved to
 `<cache>/.remotessd-conflicts` with a note. It is never uploaded as a damaged file.
 
+## File attributes
+
+A file keeps the inode number and change time (`ctime`) it had when it was created, through its upload
+and after the mount restarts, even with an empty cache: the drive stores both. Modification times have
+millisecond precision. Tools that compare these attributes with what they saved earlier, such as git's
+index, see an unchanged file as unchanged, so the first `git status` after a clone or a restart only
+reads attributes.
+
 ## Lock files
 
 Files whose names end in `.lock` (git's `index.lock`, `HEAD.lock` and ref locks, and similar) work
