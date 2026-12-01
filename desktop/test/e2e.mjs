@@ -13,6 +13,7 @@ const fingerprint = () => {
 };
 let browser = null;
 async function compareStyles(win, sessionKey, what) {
+  if (process.env.SKIP_STYLE_CHECK === "1") return; // needs a screen that draws and a Chromium download
   const size = await win.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   const mine = await win.evaluate(fingerprint);
   browser ??= await chromium.launch();
@@ -39,7 +40,7 @@ async function compareStyles(win, sessionKey, what) {
 // It checks: window security settings, the user agent token, the preload bridge, sign-in making a
 // "Desktop: <hostname>" key, mounting, tray states while files upload, the tray menu, and the quit
 // warning with uploads pending (choosing "Finish uploads, then quit" must leave everything on the drive).
-import { mkdirSync, writeFileSync, mkdtempSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, mkdtempSync, existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
@@ -76,6 +77,8 @@ const grab = (file) => {
 
 const args = [join(here, "..")];
 if (process.getuid?.() === 0) args.push("--no-sandbox"); // Chromium's OS sandbox refuses to run as root
+// A window screenshot needs a screen that draws (not asleep or locked); without one, go on without it.
+const shot = (win, path) => win.screenshot({ path, timeout: 8000 }).catch((e) => console.log("screenshot skipped:", e.message.split("\n")[0]));
 const appPath = process.env.APP_PATH;
 const appProc = await electron.launch({
   args: appPath ? [] : args, timeout: 60000,
@@ -84,6 +87,7 @@ const appProc = await electron.launch({
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), REMOTESSD_NO_UPDATES: "1" },
 });
 const states = [], loadErrors = [];
+for (const st of [appProc.process().stdout, appProc.process().stderr]) st.on("data", (b) => appendFileSync(join(OUT, "app.log"), b));
 appProc.process().stdout.on("data", (b) => {
   for (const l of b.toString().split("\n")) { if (/ (load failed|stylesheets missing):/.test(l)) loadErrors.push(l.replace(/^\S+ /, "")); const m = / state: (\S+) \((.*)\)$/.exec(l); if (m) states.push({ t: Date.now(), id: m[1], label: m[2] }); }
 });
@@ -102,7 +106,7 @@ try {
   win.on("response", (r) => { if (r.status() >= 400 && !r.url().includes("/api/")) failed.push(`${r.status()} ${r.url()}`); });
   await win.waitForLoadState("load");
   await sleep(1500);
-  await win.screenshot({ path: join(OUT, "1-window-signed-out.png") });
+  await shot(win, join(OUT, "1-window-signed-out.png"));
   await compareStyles(win, null, "signed-out page");
 
   // A stylesheet answered with an HTML page (as the asset host can do right after a deploy) must not
@@ -142,7 +146,7 @@ try {
   const keys = await (await fetch(`${APP}/api/keys`, { headers: { authorization: `Bearer ${session}` } })).json();
   check("the key shows in the account's key list", keys.keys?.some((k) => k.id === acct?.id && k.name === acct?.name));
   await sleep(1500);
-  await win.screenshot({ path: join(OUT, "2-window-signed-in.png") });
+  await shot(win, join(OUT, "2-window-signed-in.png"));
   await compareStyles(win, await win.evaluate(() => localStorage.getItem("remotessd_session")), "files page");
   check("no asset request failed", !failed.length && !loadErrors.length, [...failed, ...loadErrors].join("; ") || "none");
   check("Desktop key is listed in the web app's key list", (await win.evaluate(() => fetch("/api/keys", { headers: { authorization: "Bearer " + localStorage.getItem("remotessd_session") } }).then((r) => r.json()))).keys.some((k) => k.name.startsWith("Desktop: ")));
@@ -162,7 +166,7 @@ try {
   check("all saved files reached the drive", ls.entries?.length === 41, `${ls.entries?.length} entries`);
 
   await win.reload(); await sleep(2500);
-  await win.screenshot({ path: join(OUT, "3b-window-after-uploads.png") });
+  await shot(win, join(OUT, "3b-window-after-uploads.png"));
   await sleep(1000);
   await rssd(() => globalThis.__rssd.popupMenu());
   await sleep(2000);
