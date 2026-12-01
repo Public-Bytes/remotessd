@@ -191,6 +191,46 @@ function buildServer(call, limits = "") {
     return text(`Folder ${path} is ready.`);
   });
 
+  const cloneLine = (j) => j.state === "done"
+    ? `Cloned ${j.url} into ${j.path}: ${j.files} files, commit ${j.commit}, in ${(j.ms / 1000).toFixed(1)} s (${j.ops} operations). It is a normal Git working tree with .git; file contents download when opened.`
+    : j.state === "failed" ? `Clone failed: ${j.error}`
+    : `Clone job ${j.job} is ${j.state}${j.phase ? " (" + j.phase + ")" : ""}${j.files ? `, ${j.filesDone || 0}/${j.files} files` : ""}. Call clone_status with job "${j.job}" to follow it.`;
+  server.registerTool("clone_repository", {
+    title: "Clone a Git repository",
+    description: "Clone a Git repository (public https URL, or private with a token) into a folder of the shared drive. The clone runs on the drive's servers, so nothing is downloaded here: the files and a real .git folder appear in the drive at once, and git status, log, pull and commit work from any computer that mounts the drive. Waits up to about 50 seconds; a bigger repository keeps cloning in the background (follow it with clone_status). The folder must be new or empty.",
+    inputSchema: {
+      url: z.string().url().describe("https URL of the repository, for example https://github.com/owner/repo"),
+      path: P.optional().describe("Folder to clone into. Default: /<repository name>."),
+      ref: z.string().optional().describe("Branch, tag or commit id. Default: the repository's default branch."),
+      depth: z.number().int().min(0).optional().describe("Commits of history to fetch. Default 1; 0 = full history."),
+      token: z.string().optional().describe("Access token for a private repository. Used for this clone only and not stored after it."),
+    },
+  }, async ({ url, path, ref, depth, token }) => {
+    path = path || "/" + (url.replace(/\/+$/, "").split("/").pop() || "repo").replace(/\.git$/, "");
+    const r = await call("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, path, ref, depth, token }) });
+    let j = await json(r);
+    if (!r.ok) return fail(explain(r.status, j, path));
+    for (let t0 = Date.now(); j.state !== "done" && j.state !== "failed" && Date.now() - t0 < 50_000;) {
+      await new Promise((res) => setTimeout(res, 2000));
+      const s = await call("clone", { job: j.job });
+      const b = await json(s);
+      if (s.ok) j = b;
+    }
+    return j.state === "failed" ? fail(cloneLine(j)) : text(cloneLine(j));
+  });
+
+  server.registerTool("clone_status", {
+    title: "Follow a clone",
+    description: "Report a clone job started with clone_repository: queued, running (with progress), done, or failed with the reason. Without a job id, lists the drive's recent clone jobs.",
+    inputSchema: { job: z.string().optional().describe("The job id clone_repository returned.") },
+    annotations: { readOnlyHint: true },
+  }, async ({ job }) => {
+    const r = await call("clone", job ? { job } : {});
+    const b = await json(r);
+    if (!r.ok) return fail(explain(r.status, b, job || "/"));
+    return text(job ? cloneLine(b) : b.jobs.length ? b.jobs.map((j) => `${j.job}\t${j.state}\t${j.path}\t${j.url}${j.error ? "\t" + j.error : ""}`).join("\n") : "No clone jobs yet.");
+  });
+
   server.registerTool("search", {
     title: "Search files",
     description: "Find files by name and by text inside them. Name search matches the file or folder name (not the whole path). Text search looks inside text files up to 64 KB; bigger files and binary files are only found by name. Matching is a plain substring, case-insensitive for A-Z only (no regex, no word stemming). Returns at most `limit` results, with up to 3 matching lines per file.",

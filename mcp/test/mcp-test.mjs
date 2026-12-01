@@ -22,8 +22,8 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["delete", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
-  "restore_version", "safe_write_file", "search", "undelete_file", "write_file"]), "tools/list has the 13 tools", tools.join(","));
+ok(JSON.stringify(tools) === JSON.stringify(["clone_repository", "clone_status", "delete", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+  "restore_version", "safe_write_file", "search", "undelete_file", "write_file"]), "tools/list has the 15 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
@@ -106,6 +106,16 @@ ok(/deleted now/.test((await call("list_versions", { path: h })).text), "list_ve
 const ud = await call("undelete_file", { path: h });
 ok(!ud.isError && cli("cat", h) === "one", "undelete_file brings the file back", ud.text);
 ok((await call("undelete_file", { path: `${dir}/never.txt` })).isError, "undelete_file with nothing to bring back fails");
+
+// ---- Server-side clone (CLONE_REPO, default a one-file repository).
+const repo = process.env.CLONE_REPO || "https://github.com/octocat/Hello-World";
+const cdir = `${dir}/clone`;
+const cl = await call("clone_repository", { url: repo, path: cdir });
+ok(!cl.isError && /^Cloned .* \d+ files, commit [0-9a-f]{40}/.test(cl.text) && !/\.\d+ operations/.test(cl.text), "clone_repository clones on the server", cl.text);
+ok(cli("cat", `${cdir}/.git/HEAD`).startsWith("ref: refs/heads/"), "the clone has .git/HEAD");
+ok((await call("clone_repository", { url: repo, path: cdir })).isError, "clone_repository refuses a folder that isn't empty");
+const cs = await call("clone_status", {});
+ok(!cs.isError && cs.text.includes(cdir) && /\tdone\t/.test(cs.text), "clone_status lists the job", cs.text.split("\n")[0]);
 
 // ---- Wrong key: refused with HTTP 401 invalid_token before any tool runs (as the MCP authorization spec requires).
 const bad = new Client({ name: "bad", version: "1" });

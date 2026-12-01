@@ -1323,6 +1323,13 @@ export default {
         }
         return out(await stub.op("batch", { items, drive }));
       }
+      case "clone": { // server-side git clone (src/clone.js): POST starts a job, GET ?job= reports it
+        if (req.method === "POST") {
+          const b = await jsonOf(req);
+          return out(await stub.op("clone", { ...a, path: norm(b.path), url: b.url, ref: b.ref, depth: b.depth, token: b.token }));
+        }
+        return out(await stub.op("clonestatus", { ...a, job: u.searchParams.get("job") || undefined }));
+      }
       case "readmany": {
         const b = await jsonOf(req);
         return out(await stub.op("readmany", { paths: b.paths }));

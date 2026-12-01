@@ -268,6 +268,46 @@ Limits of this first version:
 - **Text only.** Files with a zero byte in their first 8,000 bytes are treated as binary and skipped.
 - **No index.** Each content search scans the inline files under `path` until it has enough matches. On a large drive, a rare word scans every small file. It counts one operation per 500 rows scanned, so narrow `path` when you can. Narrow `path` when you can.
 
+### clone: copy a Git repository into the drive
+
+The drive can clone a Git repository itself, on Cloudflare's side. Your computer downloads nothing and writes nothing: the files and a real `.git` folder appear in the drive at once, as entries whose contents download when something opens them. Afterwards `git status`, `git log`, `git pull` and commits work from any computer that mounts the drive.
+
+`POST /d/<drive>/clone` with a JSON body starts a job:
+
+```json
+{"url": "https://github.com/owner/repo", "path": "/src/repo", "ref": "main", "depth": 1}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `url` | An `https://` Git URL on any smart-HTTP host (GitHub, GitLab, Bitbucket, Gitea, your own). `.git` at the end is optional. |
+| `path` | A new folder, or an empty one. Its parent folders are created. |
+| `ref` | Optional: a branch, a tag or a full commit id. Default: the repository's default branch. |
+| `depth` | Optional: how many commits of history to fetch. Default `1`; `0` fetches all of it. |
+| `token` | Optional: an access token for a private repository (sent as HTTP Basic auth with user `x-access-token`, which GitHub and GitLab accept). It is kept only while the job runs and deleted when it ends. |
+
+The answer is `202` with the job:
+
+```json
+{"job": "6f0c…", "state": "queued", "url": "https://github.com/owner/repo", "path": "/src/repo", "depth": 1, "created": 1796…}
+```
+
+`GET /d/<drive>/clone/<job>` reports it. `state` is `queued`, `running`, `done` or `failed`. While running, `phase` says what it does (`downloading` with `received` bytes, `indexing` with `objectsDone` of `objects`, `writing` with `filesDone` of `files`). A finished job has `files`, `commit`, `ms` (run time) and `ops` (operations charged); a failed one has `error`. `GET /d/<drive>/clone` lists the drive's last 20 jobs.
+
+How it works:
+
+- The drive speaks Git's smart HTTP protocol (v2, or v0 for older servers) and stores the pack the server sends in R2 as it arrives. That pack becomes `.git/objects/pack/pack-<id>.pack` as is, with the `.idx` built on the server, so history is stored once and compressed.
+- Small files are packed together into 4 MB R2 objects; bigger ones are split into chunks like any big file. The drive writes one metadata row per file and folder, a few hundred per transaction.
+- The folder appears when the job finishes, all at once. The change feed sends one event for it (`{"type": "subtree", "path": "/src/repo"}`) instead of one per file; clients reload that folder.
+- `.git/index` carries the same size and time as the drive reports for each file, and `.git/config` sets `core.checkStat = minimal` and `core.trustctime = false` (the inode numbers and owners of a mounted folder aren't known in advance). So the first `git status` on a mounted computer reads no file contents.
+- Like `git clone --depth`, a shallow clone fetches one branch; `git fetch --unshallow` brings the rest of the history.
+
+Limits: the pack may be up to 2 GB and a single file up to 64 MB, and the tree up to 500,000 files. Submodules become empty folders, as after a plain `git clone`. A key limited to a folder can clone only inside it; a read-only key can't clone (`403 EROFS`).
+
+Each plan runs a few clone jobs at once and starts a limited number per month (Free: 1 at a time, 20 a month; Personal: 2 and 200; Team: 3 and 200 per seat); over that, `429 EBUSY` or `429 EQUOTA`. A clone is charged by what it costs to run, in operations: mostly one SQLite row per file and folder plus its index entries, plus R2 writes and the job's run time. It comes to about 6 operations per file (microsoft/TypeScript at depth 1, 69,719 files, costs about 425,000 operations). A job that would not fit in the month's remaining operations is refused before it writes anything.
+
+From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository`, `drive.clone()` in the Python SDK, and "Clone a repository" in the web app's Files page.
+
 ### watch: the change feed
 
 `GET /d/<drive>/watch?key=<key>` with a WebSocket upgrade (`wss://`). Each change to the drive arrives as one JSON text message:
@@ -279,7 +319,7 @@ Limits of this first version:
 
 | Field | Meaning |
 | --- | --- |
-| `type` | One of `commit` (a file saved), `mkdir`, `symlink`, `delete` (file or folder), `rename` and `attr` (mode or time changed). |
+| `type` | One of `commit` (a file saved), `mkdir`, `symlink`, `delete` (file or folder), `rename`, `attr` (mode or time changed) and `subtree` (a whole folder tree appeared at once, after a server-side clone: reload `path`). |
 | `c` | The writer's `x-client` header, so a client can skip its own changes. |
 | `t` | Server time in milliseconds. |
 
@@ -413,6 +453,8 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |
 | `undelete_file` | Brings back a deleted file with its last content. Fails if a file is there now. |
 | `list_deleted` | Lists files deleted in the last 30 days under a folder. Read-only. |
+| `clone_repository` | Clones a Git repository into a folder of the drive, on the server (see "clone" above). Waits up to about 50 seconds, then reports the job. |
+| `clone_status` | Reports a clone job, or lists recent ones. Read-only. |
 
 The tool descriptions tell the model the safe-write retry loop. A conflict answer says exactly what to do next. Writes through MCP are limited to 10 MB. Each tool call is one drive request, except `make_folder`, which makes one per path level, and `delete` on a folder, which makes two.
 
@@ -430,6 +472,7 @@ remotessd cat --version 3 /shared/todo.md        # an old version; or --vid V wi
 remotessd revert /shared/todo.md 42              # vid 42's content becomes a new version; --if-unchanged V makes it safe
 remotessd deleted /shared                        # files deleted in the last 30 days under /shared
 remotessd undelete /shared/old.md                # exit 4 if a file is there now, 3 if there is nothing to bring back
+remotessd clone https://github.com/owner/repo /src/repo   # server-side clone; waits with progress (--no-wait, --ref, --depth, --token-stdin)
 ```
 
 Run `remotessd help` for every command. Exit codes:
@@ -464,6 +507,7 @@ old = d.read_version("/notes.md", vid=h["versions"][0]["vid"])   # or version=N
 d.revert("/notes.md", h["versions"][0]["vid"], if_version=h["current"]["version"])   # saved as a new version
 for f in d.deleted("/docs"):                                 # deleted in the last 30 days: path, deletedAt, size, vid, version
     d.undelete(f["path"])                                    # Conflict if a file is there now
+job = d.clone("https://github.com/owner/repo", "/src/repo")   # server-side clone; waits; job["files"], job["ms"]
 ```
 
 `versions(path, limit=None, before=None)` returns one page of history; pass `before=h["next"]` for the next. `read_version` takes exactly one of `vid` and `version`, and raises `NotFound` for a version that isn't kept. `revert` and `undelete` return the file's new `Entry`.

@@ -1105,7 +1105,7 @@ func (f *FS) watchOnce() error {
 				f.dropDir(ev.To, true)
 			}
 		}
-		if ev.Type == "delete" {
+		if ev.Type == "delete" || ev.Type == "subtree" { // subtree: a whole tree appeared at once (server-side clone)
 			f.dropDir(ev.Path, true)
 		}
 		f.mu.Unlock()

@@ -80,6 +80,8 @@ export type Entry = { id: number; path: string; kind: "f" | "d" | "l"; mode: num
 // A past (or the current) version of a file. A delete shows up as a tombstone: deleted true, size 0.
 export type Version = { vid?: number; version: number; saved: number; ended?: number; size: number; hash: string;
   by: string | null; byName: string | null; how: null | "merge" | "restore" | "delete"; deleted?: boolean };
+export type CloneJob = { job: string; state: "queued" | "running" | "done" | "failed"; phase?: string; path: string; url: string; received?: number;
+  objects?: number; objectsDone?: number; files?: number; filesDone?: number; ops?: number; ms: number; error?: string };
 export type Deleted = { path: string; deletedAt: number; by: string | null; byName: string | null; size: number; vid: number; version: number };
 export type SearchHit = { path: string; kind: "f" | "d" | "l"; size: number; version: number; mtime: number; match: "name" | "content"; lines?: { line: number; text: string }[] };
 const q = (o: Record<string, string | number | undefined>) =>
@@ -99,6 +101,9 @@ export const drive = {
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
   undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
   deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
+  clone: (b: { url: string; path: string; ref?: string; token?: string }) =>
+    json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
+  cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),
   async removeTree(path: string, onStep?: (p: string) => void): Promise<void> {
     const { entries } = await drive.list(path);
     for (const e of entries) {

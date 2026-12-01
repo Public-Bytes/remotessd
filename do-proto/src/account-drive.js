@@ -13,6 +13,7 @@
 // The Worker (app.js) hashes the bearer key and passes { h, op, method } as the third argument of op().
 import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
+import { cloneOp, cloneInternal } from "./clone.js";
 
 const err = (status, errno, error, extra) => ({ status, errno, error, ...extra });
 const month = () => new Date().toISOString().slice(0, 7);
@@ -26,7 +27,7 @@ const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.s
 const MIN_TTL = 300, MAX_TTL = 12 * 3600;
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 // Operations that only read. Every other operation is treated as a write (fail-safe for new ops).
-export const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted"]);
+export const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "search", "stats", "versions", "deleted", "clonestatus"]);
 // Operations only the Worker's own code or a dev key may use: "where" reports the drive's location,
 // "chunkstored" records a chunk the Worker has just put in R2 (part of a chunk upload or a write),
 // "cleanup" runs the history and chunk cleanup now instead of at its next alarm.
@@ -34,8 +35,9 @@ const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout"]);
-const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key"]);
+// clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge"]);
+const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
 // counted in operations at list prices (docs/BILLING.md has the sources):
@@ -43,8 +45,9 @@ const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_ke
 //   (with the time the object waits for it); R2 read (class B) $0.36/M -> 1; an alarm run (a Durable
 //   Object request and its wait) -> 1; a MB hashed, chunked or base64-encoded (about 10 ms of CPU at
 //   $0.02 per CPU-second) -> 0.5; a MB uploaded as a chunk, which also holds R2 space before any commit
-//   counts it (up to about 1.3 days until cleanup, $0.015 per GB-month) -> 2.
-export const WEIGHT = { rowWritten: 2, rowRead: 1 / 500, r2Write: 10, r2Read: 1, alarm: 1, mb: 0.5, upMb: 2 };
+//   counts it (up to about 1.3 days until cleanup, $0.015 per GB-month) -> 2; a second of a clone job's
+//   Durable Object duration ($12.50 per million GB-s at 128 MB, rounded up to 0.128 GB) -> 3.2.
+export const WEIGHT = { rowWritten: 2, rowRead: 1 / 500, r2Write: 10, r2Read: 1, alarm: 1, mb: 0.5, upMb: 2, doSec: 3.2 };
 // Account calls (/api: usage, keys, whoami) count one operation each and are still answered over the
 // limit, up to this many a day, so a person can always see their usage and upgrade.
 const OVER_LIMIT_ACCOUNT_CALLS = 2000;
@@ -77,7 +80,7 @@ export class AccountDrive extends BaseDrive {
     // cursors (their rowsRead/rowsWritten counters are what Cloudflare bills) and count R2 calls.
     const raw = ctx.storage.sql, self = this;
     this.cursors = [];
-    this.used = { rowsRead: 0, rowsWritten: 0, r2Write: 0, r2Read: 0, alarms: 0, mb: 0, upMb: 0 };
+    this.used = { rowsRead: 0, rowsWritten: 0, r2Write: 0, r2Read: 0, alarms: 0, mb: 0, upMb: 0, doSec: 0 };
     this.sql = { exec(...a) { const c = raw.exec(...a); self.cursors.push(c); return c; }, get databaseSize() { return raw.databaseSize; } };
     const b = env.CHUNKS;
     this.env = b ? { ...env, CHUNKS: {
@@ -125,7 +128,7 @@ export class AccountDrive extends BaseDrive {
     for (const c of this.cursors) { u.rowsRead += c.rowsRead; u.rowsWritten += c.rowsWritten; }
     this.cursors = [];
     const ops = u.rowsWritten * WEIGHT.rowWritten + u.rowsRead * WEIGHT.rowRead + u.r2Write * WEIGHT.r2Write
-      + u.r2Read * WEIGHT.r2Read + u.alarms * WEIGHT.alarm + u.mb * WEIGHT.mb + u.upMb * WEIGHT.upMb;
+      + u.r2Read * WEIGHT.r2Read + u.alarms * WEIGHT.alarm + u.mb * WEIGHT.mb + u.upMb * WEIGHT.upMb + u.doSec * WEIGHT.doSec;
     const used = { ...u };
     for (const k in u) u[k] = 0;
     if (ops) { this.rollMonth(); this.monthOps += ops; this.scheduleFlush(); }
@@ -214,7 +217,7 @@ export class AccountDrive extends BaseDrive {
     if (!s) return null;
     const deny = (p) => err(403, "EACCES", `this key is limited to ${s}`, p ? { path: p } : undefined);
     switch (name) {
-      case "tick": case "stats": case "chunkhave": case "chunkstored": return null; // chunks are by content hash; a chunk key alone reveals nothing
+      case "tick": case "stats": case "chunkhave": case "chunkstored": case "clonestatus": return null; // chunks are by content hash; a chunk key alone reveals nothing
       case "restore": return err(403, "EACCES", "restoring the drive needs a key for the whole drive");
       case "readmany": { const bad = (a.paths || []).map(norm).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
       case "batch": { const bad = (a.items || []).map((it) => norm(it && it.path)).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
@@ -261,7 +264,7 @@ export class AccountDrive extends BaseDrive {
     }
     if (d) { this.lastCost = { ops: 1, ...this.settle().used }; return d; }
     a.by = k.id || k.kind;
-    const r = await super.op(name, a);
+    const r = name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
     this.lastCost = { ops: (a.uncounted ? 0 : 1) + s.ops, ...s.used };
@@ -387,6 +390,7 @@ export class AccountDrive extends BaseDrive {
     const internal = auth && auth.internal === true; // set only by app.js's own calls, never from a request
     if (INTERNAL_OPS.has(name) && !internal) return err(403, "EACCES", "internal operation");
     switch (name) {
+      case "clone_apply": case "clone_end": case "clone_charge": return cloneInternal(this, name, a, WEIGHT); // from a clone job (src/clone.js)
       case "signin": { // internal: first touch of a new drive, and every sign-in. Adds a session key.
         const fresh = !this.acct.drive;
         if (fresh) {

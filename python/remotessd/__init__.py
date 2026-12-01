@@ -409,3 +409,34 @@ class Drive:
             for e in self.list(path):
                 self.delete(e.path, recursive=True)
         self._req("POST", "rmdir", {"path": path})
+
+    # ---------- server-side clone ----------
+    def clone(self, url: str, path: Optional[str] = None, ref: Optional[str] = None, depth: Optional[int] = None,
+              token: Optional[str] = None, wait: bool = True, timeout: float = 1800,
+              progress: Optional[Callable[[dict], None]] = None) -> dict:
+        """Clone a Git repository into the drive on the server side and return the job.
+
+        Nothing is downloaded here: the working tree and a real .git folder appear in the drive at once.
+        `path` defaults to /<repository name>; `depth` defaults to 1 (0 = full history); `token` is for a
+        private repository and is kept only while the job runs. With wait=True, polls until the job is done
+        (calling progress(job) on every poll) and raises RemoteSSDError if it failed.
+        """
+        if path is None:
+            path = "/" + re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1] or "repo")
+        body = {k: v for k, v in {"url": url, "path": _norm(path), "ref": ref, "depth": depth, "token": token}.items() if v is not None}
+        job = self._req("POST", "clone", {}, what=_norm(path), json=body).json()
+        end = time.monotonic() + timeout
+        while wait and job.get("state") not in ("done", "failed"):
+            if time.monotonic() > end:
+                raise RemoteSSDError(f"clone job {job['job']} still {job.get('state')} after {timeout}s", 0, "ETIMEDOUT", job)
+            time.sleep(1.5)
+            job = self.clone_status(job["job"])
+            if progress:
+                progress(job)
+        if job.get("state") == "failed":
+            raise RemoteSSDError(f"clone failed: {job.get('error')}", 0, "EFAILED", job)
+        return job
+
+    def clone_status(self, job: Optional[str] = None) -> dict:
+        """One clone job's state (queued, running, done or failed, with progress), or {"jobs": [...]} without a job id."""
+        return self._req("GET", "clone", {"job": job}, what="clone").json()

@@ -51,8 +51,8 @@
     { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } }
   ],
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["signin@remotessd.com"] }],
-  "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],
+  "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }, { "name": "CLONE", "class_name": "RemotessdClone" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }, { "tag": "v2", "new_sqlite_classes": ["RemotessdClone"] }],
   // RELEASES serves /releases/* and /install.sh from objects under RELEASES_PREFIX (default "releases/");
   // it may be the chunk bucket or a bucket of its own.
   "r2_buckets": [{ "binding": "CHUNKS", "bucket_name": "remotessd-chunks" }, { "binding": "RELEASES", "bucket_name": "remotessd-chunks" }],

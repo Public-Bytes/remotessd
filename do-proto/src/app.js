@@ -17,6 +17,7 @@ import { releases } from "./releases.js";
 export { hintFor };
 
 export { AccountDrive as RemotessdDrive };
+export { CloneJob as RemotessdClone } from "./clone.js";
 
 const LINK_TTL = 15 * 60 * 1000;
 const TOKEN_RE = /^rssd_([0-9a-f]{20})_([A-Za-z0-9_-]{43})$/;
@@ -201,7 +202,9 @@ async function hashedAsset(req, env) {
 
 export default {
   async fetch(req, env, ctx) {
-    const u = new URL(req.url);
+    let u = new URL(req.url);
+    const cj = u.pathname.match(/^(\/d\/[\w-]+\/clone)\/([0-9a-f]{24})$/); // GET /d/<drive>/clone/<job>
+    if (cj) { u.pathname = cj[1]; u.searchParams.set("job", cj[2]); req = new Request(u, req); u = new URL(req.url); }
     try {
       if (u.pathname.startsWith("/api/")) return await api(req, env, u);
       if (u.pathname === "/join.txt") return joinTxt(env, u);
