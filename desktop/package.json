@@ -13,11 +13,13 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/mount.js",
     "dist": "electron-builder --linux AppImage deb",
     "dist:x64": "electron-builder --linux AppImage deb --x64",
     "dist:arm64": "electron-builder --linux AppImage deb --arm64",
-    "prepare-mount": "sh scripts/prepare-mount.sh"
+    "prepare-mount": "sh scripts/prepare-mount.sh",
+    "dist:mac": "electron-builder --mac dmg zip --universal",
+    "prepare-mount-mac": "sh scripts/prepare-mount-mac.sh"
   },
   "dependencies": {
     "electron-updater": "6.8.12"
@@ -36,12 +38,6 @@
       "assets/**",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "bin/linux-${arch}/remotessd-mount",
-        "to": "bin/remotessd-mount"
-      }
-    ],
     "directories": {
       "output": "dist",
       "buildResources": "resources"
@@ -59,7 +55,13 @@
           "StartupWMClass": "remoteSSD"
         }
       },
-      "syncDesktopName": true
+      "syncDesktopName": true,
+      "extraResources": [
+        {
+          "from": "bin/linux-${arch}/remotessd-mount",
+          "to": "bin/remotessd-mount"
+        }
+      ]
     },
     "deb": {
       "depends": [
@@ -80,7 +82,40 @@
         "provider": "generic",
         "url": "https://app.remotessd.com/releases/desktop/linux"
       }
-    ]
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "resources/icons/1024x1024.png",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "resources/mac/entitlements.plist",
+      "entitlementsInherit": "resources/mac/entitlements.plist",
+      "minimumSystemVersion": "13.0",
+      "extendInfo": {
+        "LSUIElement": false,
+        "NSNetworkVolumesUsageDescription": "remoteSSD shows your drive as a folder through a network volume on this Mac."
+      },
+      "extraResources": [
+        {
+          "from": "bin/darwin-universal/remotessd-mount",
+          "to": "bin/remotessd-mount"
+        }
+      ],
+      "x64ArchFiles": "Contents/Resources/bin/remotessd-mount",
+      "publish": [
+        {
+          "provider": "generic",
+          "url": "https://app.remotessd.com/releases/desktop/mac"
+        }
+      ]
+    },
+    "dmg": {
+      "sign": false
+    }
   },
   "desktopName": "remotessd-desktop.desktop"
 }

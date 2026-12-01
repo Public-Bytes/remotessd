@@ -27,6 +27,7 @@ const MOUNT_DIR = path.resolve(env.REMOTESSD_MOUNT_DIR || settings.mountDir || p
 const UA_TOKEN = `remoteSSD-Desktop/${app.getVersion()}`;
 const TEST = env.REMOTESSD_DESKTOP_TEST === "1";
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+const MAC = process.platform === "darwin";
 
 app.userAgentFallback = `${app.userAgentFallback} ${UA_TOKEN}`;
 if (!app.requestSingleInstanceLock()) app.exit(0);
@@ -42,14 +43,16 @@ function openExternal(u) {
 }
 
 // ---------- window ----------
+const startHidden = process.argv.includes("--hidden") || (MAC && app.getLoginItemSettings().wasOpenedAtLogin);
 function createWindow() {
   win = new BrowserWindow({
-    width: 1100, height: 760, minWidth: 380, minHeight: 500, show: !process.argv.includes("--hidden"),
+    width: 1100, height: 760, minWidth: 380, minHeight: 500, show: !startHidden,
     title: "remoteSSD", icon: path.join(__dirname, "..", "assets", "icon.png"), autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, "preload.js"), sandbox: true, contextIsolation: true, nodeIntegration: false,
       webviewTag: false, spellcheck: false, navigateOnDragDrop: false },
   });
   win.setMenuBarVisibility(false);
+  if (MAC) { win.on("show", () => app.dock?.show()); win.on("hide", () => app.dock?.hide()); }
   win.on("close", (e) => { if (!quitting) { e.preventDefault(); win.hide(); } }); // the tray keeps the app running
   win.webContents.on("did-finish-load", () => { checkSession(); checkStyles(); });
   win.webContents.on("did-navigate-in-page", () => checkSession());
@@ -191,7 +194,8 @@ const parentWin = () => (win && win.isVisible() ? [win] : []);
 
 // ---------- tray ----------
 const icons = {};
-const icon = (name) => icons[name] || (icons[name] = nativeImage.createFromPath(path.join(__dirname, "..", "assets", `tray-${name}.png`)));
+// The macOS menu bar takes template images (black and clear), which it tints for light and dark menu bars.
+const icon = (name) => icons[name] || (icons[name] = nativeImage.createFromPath(path.join(__dirname, "..", "assets", MAC ? `tray-${name}Template.png` : `tray-${name}.png`)));
 let state = { id: "signed-out", label: "Not signed in" }, lastStatus = null;
 
 function computeState(st) {
@@ -244,8 +248,11 @@ async function poll() {
   update();
 }
 
-// ---------- start at login (XDG autostart) ----------
-const autostart = {
+// ---------- start at login (macOS Login Items; XDG autostart on Linux) ----------
+const autostart = MAC ? {
+  enabled() { return app.getLoginItemSettings().openAtLogin; },
+  set(on) { app.setLoginItemSettings({ openAtLogin: on, args: ["--hidden"] }); },
+} : {
   file: path.join(env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "remotessd.desktop"),
   enabled() { return fs.existsSync(this.file); },
   set(on) {
@@ -256,14 +263,15 @@ const autostart = {
   },
 };
 
-// ---------- updates (electron-updater, generic provider: <releases>/desktop/linux/latest-linux.yml) ----------
+// ---------- updates (electron-updater, generic provider: <releases>/desktop/linux/latest-linux.yml,
+// <releases>/desktop/mac/latest-mac.yml) ----------
 const updater = {
   au: null,
   init() {
     if (!app.isPackaged || env.REMOTESSD_NO_UPDATES === "1") return;
     try {
       const { autoUpdater } = require("electron-updater");
-      autoUpdater.setFeedURL({ provider: "generic", url: `${RELEASES}/desktop/${process.platform}` });
+      autoUpdater.setFeedURL({ provider: "generic", url: `${RELEASES}/desktop/${MAC ? "mac" : "linux"}` });
       autoUpdater.logger = { info: log, warn: log, error: log, debug: () => {} };
       autoUpdater.on("update-downloaded", (i) => { log(`update ${i.version} downloaded; installs on quit`); });
       this.au = autoUpdater;
@@ -305,6 +313,7 @@ app.on("before-quit", async (e) => {
 // ---------- start ----------
 app.on("second-instance", () => { if (win) { win.show(); win.focus(); } });
 app.whenReady().then(() => {
+  if (MAC) app.dock?.hide(); // a menu-bar app: the window shows in the Dock only while it is open
   account = keyStore.load(keyFile); // safeStorage can decrypt only once the app is ready
   const ua = session.defaultSession.getUserAgent();
   if (!ua.includes(UA_TOKEN)) session.defaultSession.setUserAgent(`${ua} ${UA_TOKEN}`);
@@ -327,7 +336,8 @@ app.whenReady().then(() => {
     if (["script", "stylesheet"].includes(d.resourceType)) badAsset = true;
   });
   tray = new Tray(icon("offline"));
-  tray.on("click", () => { win.show(); win.focus(); });
+  // On macOS a click opens the menu, as for every menu-bar item.
+  if (!MAC) tray.on("click", () => { win.show(); win.focus(); });
   createWindow();
   update();
   if (account && settings.autoMount !== false) doMount();

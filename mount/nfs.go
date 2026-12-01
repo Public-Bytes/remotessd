@@ -653,8 +653,8 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	}
 	unmount = func() error {
 		x.release("/")
-		out, e := exec.Command("/sbin/umount", mnt).CombinedOutput()
-		if e != nil {
+		// Already unmounted (by the app or the user) is fine.
+		if out, e := exec.Command("/sbin/umount", mnt).CombinedOutput(); e != nil && nfsMounted(mnt) {
 			return fmt.Errorf("umount: %v: %s", e, strings.TrimSpace(string(out)))
 		}
 		ln.Close()
