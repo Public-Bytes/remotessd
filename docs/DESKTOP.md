@@ -90,6 +90,11 @@ apps can wrap the same web app with Capacitor (see "Web app and native shells" i
 - The user agent ends in `remoteSSD-Desktop/<version>`, which the web app uses to detect the shell.
 - Before loading the origin, the app calls `GET /api/mobile/compatibility`; if the service can't be
   reached it shows an offline page and tries again.
+- If a script or stylesheet of the page fails or comes back as an HTML page, the app clears its cache
+  and reloads (up to four times). The drive Worker also answers a missing `/assets/*` file with a 404
+  that isn't cached, instead of the web app's HTML page with the year-long asset cache header: right
+  after a deploy, new hashed files can be missing at some locations for a short while, and a browser
+  that kept the HTML copy would show the app without styles until its cache was cleared.
 
 ### Sign-in and the drive key
 

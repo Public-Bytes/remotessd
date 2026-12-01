@@ -51,10 +51,32 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
   win.on("close", (e) => { if (!quitting) { e.preventDefault(); win.hide(); } }); // the tray keeps the app running
-  win.webContents.on("did-finish-load", () => checkSession());
+  win.webContents.on("did-finish-load", () => { checkSession(); checkStyles(); });
   win.webContents.on("did-navigate-in-page", () => checkSession());
   win.on("focus", () => { checkSession(); if (offline) loadApp(); });
   loadApp();
+}
+
+// Every script and stylesheet of the page must have loaded. Right after a deploy, the static asset host
+// can answer a new hashed asset with the app's HTML page for a short while; the page refuses it (nosniff)
+// and is left unstyled or blank, and the assets' year-long cache lifetime would keep it that way. So
+// clear the cache and reload, a few times at most, with growing waits.
+let styleRetries = 0, badAsset = false;
+async function checkStyles() {
+  if (!win || offline || !sameOrigin(win.webContents.getURL())) return;
+  const broken = badAsset;
+  badAsset = false;
+  let bad = broken ? ["(script or stylesheet refused)"] : [];
+  try {
+    bad = bad.concat(await win.webContents.executeJavaScriptInIsolatedWorld(1002, [{ code: `[...document.querySelectorAll('link[rel="stylesheet"]')]
+      .filter((l) => { try { return !l.sheet || l.sheet.cssRules.length === 0; } catch { return true; } }).map((l) => l.href)` }]));
+  } catch { return; }
+  if (!bad.length) { styleRetries = 0; return; }
+  log("stylesheets missing:", bad.join(", "));
+  if (styleRetries++ < 4) {
+    await session.defaultSession.clearCache();
+    setTimeout(() => win.webContents.reloadIgnoringCache(), 3000 * styleRetries);
+  }
 }
 
 // Like the phone shells, check the service answers before pointing the window at it.
@@ -157,12 +179,15 @@ async function doUnmount() {
   busy = "Unmounting (finishing uploads)…"; update();
   const r = await mount.stop();
   if (!r.ok) {
-    const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Cancel", "Unmount anyway"], defaultId: 0, cancelId: 0,
+    const { response } = await dialog.showMessageBox(...parentWin(), { type: "warning", buttons: ["Cancel", "Unmount anyway"], defaultId: 0, cancelId: 0,
       message: "The remoteSSD folder is in use", detail: `${r.error || "A program has files open in it."}\n\nUnmount anyway? Programs using it will lose access; saved changes still upload next time.` });
     if (response === 1) await mount.stop({ force: true });
   }
   busy = null; update();
 }
+
+// Dialogs sit on the window when it is open, and stand alone when only the tray is showing.
+const parentWin = () => (win && win.isVisible() ? [win] : []);
 
 // ---------- tray ----------
 const icons = {};
@@ -264,7 +289,7 @@ app.on("before-quit", async (e) => {
   const pending = st?.pending || 0;
   let force = false;
   if (pending > 0) {
-    const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
+    const { response } = await dialog.showMessageBox(...parentWin(), { type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
       message: `${pending} change${pending > 1 ? "s haven't" : " hasn't"} reached the drive yet`,
       detail: "They are saved on this computer. If you quit now, they upload the next time remoteSSD runs, and other computers won't see them until then." });
     if (response === 0) return;
@@ -285,6 +310,22 @@ app.whenReady().then(() => {
   if (!ua.includes(UA_TOKEN)) session.defaultSession.setUserAgent(`${ua} ${UA_TOKEN}`);
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(perm === "clipboard-sanitized-write"));
   session.defaultSession.on("will-download", (e, item) => { e.preventDefault(); openExternal(item.getURL()); });
+  // Failed loads from the app's origin go to the log, so a broken page can be diagnosed.
+  const appUrls = { urls: [`${ORIGIN}/*`] };
+  session.defaultSession.webRequest.onCompleted(appUrls, (d) => {
+    const type = String(Object.entries(d.responseHeaders || {}).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "");
+    // A script or stylesheet answered with an HTML page is refused by the page (nosniff); see checkStyles.
+    const wrongType = ["script", "stylesheet"].includes(d.resourceType) && /text\/html/.test(type);
+    if (d.statusCode >= 400 || wrongType) {
+      log(`load failed: ${d.statusCode} ${type || "-"} ${d.resourceType} ${d.url.split("?")[0]}`);
+      if (["script", "stylesheet"].includes(d.resourceType)) badAsset = true;
+    }
+  });
+  session.defaultSession.webRequest.onErrorOccurred(appUrls, (d) => {
+    if (["net::ERR_ABORTED", "net::ERR_CACHE_MISS"].includes(d.error)) return; // navigation aborts and cache-only probes
+    log(`load failed: ${d.error} ${d.resourceType} ${d.url.split("?")[0]}`);
+    if (["script", "stylesheet"].includes(d.resourceType)) badAsset = true;
+  });
   tray = new Tray(icon("offline"));
   tray.on("click", () => { win.show(); win.focus(); });
   createWindow();
@@ -296,7 +337,8 @@ app.whenReady().then(() => {
     // Hooks for automated tests (Playwright's Electron driver evaluates in this process).
     globalThis.__rssd = { state: () => state, status: () => lastStatus, account: () => account && { id: account.id, drive: account.drive, name: account.name },
       menu: () => buildMenu().items.map((i) => ({ label: i.label, enabled: i.enabled, type: i.type })),
-      popupMenu: () => buildMenu().popup({ window: win, x: 40, y: 40 }), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut };
+      popupMenu: () => { win.show(); win.focus(); (globalThis.__rssdMenu = buildMenu()).popup({ window: win, x: 40, y: 40 }); },
+      closeMenu: () => globalThis.__rssdMenu?.closePopup(win), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut };
   }
 });
 app.on("window-all-closed", () => {}); // stay in the tray

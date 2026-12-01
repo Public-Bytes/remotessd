@@ -1,3 +1,30 @@
+// The page must look as it does in a browser: the same computed styles for the app's main elements.
+const fingerprint = () => {
+  const cs = (sel, props) => { const el = document.querySelector(sel); return el ? Object.fromEntries(props.map((p) => [p, getComputedStyle(el)[p]])) : null; };
+  return {
+    stylesheetRules: [...document.styleSheets].reduce((n, s) => { try { return n + s.cssRules.length; } catch { return n; } }, 0),
+    body: cs("body", ["fontFamily", "fontSize", "backgroundColor", "margin"]),
+    app: cs(".app", ["display", "gridTemplateColumns"]),
+    h1: cs("h1", ["fontSize", "fontWeight"]),
+    button: cs("button", ["borderRadius", "height", "fontFamily"]),
+    svg: cs("svg", ["width", "height"]),
+    lexendLoaded: document.fonts.check("15px Lexend"),
+  };
+};
+let browser = null;
+async function compareStyles(win, sessionKey, what) {
+  const size = await win.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  const mine = await win.evaluate(fingerprint);
+  browser ??= await chromium.launch();
+  const page = await browser.newPage({ viewport: size, colorScheme: await win.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") });
+  if (sessionKey) await page.addInitScript((k) => localStorage.setItem("remotessd_session", k), sessionKey);
+  await page.goto(APP + "/"); await page.waitForLoadState("networkidle"); await sleep(1000);
+  const theirs = await page.evaluate(fingerprint);
+  await page.close();
+  const same = JSON.stringify(mine) === JSON.stringify(theirs);
+  check(`${what} is styled as in a browser`, mine.stylesheetRules > 0 && same, same ? `${mine.stylesheetRules} CSS rules, font ${mine.body?.fontFamily.split(",")[0]}` : `desktop ${JSON.stringify(mine)} browser ${JSON.stringify(theirs)}`);
+}
+
 // End-to-end test of the desktop app against a dev deployment of the drive Worker, on Linux with FUSE.
 // Run under a virtual display:  xvfb-run -a -s "-screen 0 1280x800x24" node desktop/test/e2e.mjs
 //
@@ -26,7 +53,7 @@ const EMAIL = process.env.EMAIL || "desktop-e2e@example.com";
 const OUT = process.env.OUT || "e2e-out";
 mkdirSync(OUT, { recursive: true });
 const require = createRequire(import.meta.url);
-const { _electron: electron } = require(process.env.PLAYWRIGHT || join(here, "../../web/node_modules/playwright"));
+const { _electron: electron, chromium } = require(process.env.PLAYWRIGHT || join(here, "../../web/node_modules/playwright"));
 
 const home = mkdtempSync(join(tmpdir(), "rssd-desktop-e2e-"));
 const MOUNT = join(home, "remoteSSD");
@@ -47,9 +74,9 @@ const appProc = await electron.launch({
   env: { ...process.env, REMOTESSD_APP_ORIGIN: APP, REMOTESSD_DESKTOP_TEST: "1", REMOTESSD_MOUNT_DIR: MOUNT, HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), REMOTESSD_NO_UPDATES: "1" },
 });
-const states = [];
+const states = [], loadErrors = [];
 appProc.process().stdout.on("data", (b) => {
-  for (const l of b.toString().split("\n")) { const m = / state: (\S+) \((.*)\)$/.exec(l); if (m) states.push({ t: Date.now(), id: m[1], label: m[2] }); }
+  for (const l of b.toString().split("\n")) { if (/ (load failed|stylesheets missing):/.test(l)) loadErrors.push(l.replace(/^\S+ /, "")); const m = / state: (\S+) \((.*)\)$/.exec(l); if (m) states.push({ t: Date.now(), id: m[1], label: m[2] }); }
 });
 const rssd = (fn, arg) => appProc.evaluate(fn, arg);
 const waitState = async (want, ms) => {
@@ -60,9 +87,23 @@ const waitState = async (want, ms) => {
 
 try {
   const win = await appProc.firstWindow();
+  // Every request the page makes that fails or answers with an error, for the "no failed asset" check.
+  const failed = [];
+  win.on("requestfailed", (r) => { if (r.url().startsWith(APP) && r.failure()?.errorText !== "net::ERR_ABORTED") failed.push(`${r.failure()?.errorText} ${r.url()}`); });
+  win.on("response", (r) => { if (r.status() >= 400 && !r.url().includes("/api/")) failed.push(`${r.status()} ${r.url()}`); });
   await win.waitForLoadState("load");
   await sleep(1500);
   await win.screenshot({ path: join(OUT, "1-window-signed-out.png") });
+  await compareStyles(win, null, "signed-out page");
+
+  // A stylesheet answered with an HTML page (as the asset host can do right after a deploy) must not
+  // leave the app unstyled: the shell notices, clears its cache and reloads.
+  await win.route("**/assets/*.css", (r) => r.fulfill({ status: 200, contentType: "text/html", headers: { "x-content-type-options": "nosniff" }, body: "<!doctype html>" }), { times: 1 });
+  await win.reload();
+  let recovered = false;
+  for (let i = 0; i < 40 && !recovered; i++) { await sleep(500); recovered = await win.evaluate(() => [...document.styleSheets].some((s) => { try { return s.cssRules.length > 0; } catch { return false; } })).catch(() => false); }
+  check("a stylesheet served as HTML is recovered by reloading", recovered && loadErrors.some((l) => l.includes("stylesheets missing")), loadErrors.join("; "));
+  loadErrors.length = 0; failed.length = 0;
 
   // Window security: the renderer gets nothing but the bridge.
   const prefs = await rssd(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; const p = w.webContents.getLastWebPreferences(); return { sandbox: p.sandbox, contextIsolation: p.contextIsolation, nodeIntegration: p.nodeIntegration }; });
@@ -93,6 +134,8 @@ try {
   check("the key shows in the account's key list", keys.keys?.some((k) => k.id === acct?.id && k.name === acct?.name));
   await sleep(1500);
   await win.screenshot({ path: join(OUT, "2-window-signed-in.png") });
+  await compareStyles(win, await win.evaluate(() => localStorage.getItem("remotessd_session")), "files page");
+  check("no asset request failed", !failed.length && !loadErrors.length, [...failed, ...loadErrors].join("; ") || "none");
   check("Desktop key is listed in the web app's key list", (await win.evaluate(() => fetch("/api/keys", { headers: { authorization: "Bearer " + localStorage.getItem("remotessd_session") } }).then((r) => r.json()))).keys.some((k) => k.name.startsWith("Desktop: ")));
 
   // Files saved in the folder: the tray goes to "Uploading N files" and back to "Mounted".
@@ -102,7 +145,7 @@ try {
   for (let i = 0; i < 40; i++) writeFileSync(join(MOUNT, RUN, `f${i}.txt`), `file ${i} ${Date.now()}\n`);
   writeFileSync(join(MOUNT, RUN, "big.bin"), big);
   const sU = await waitState(["uploading"], 8000);
-  if (sU.id === "uploading") { await rssd(() => globalThis.__rssd.popupMenu()); await sleep(1200); grab(join(OUT, "3-tray-menu-uploading.png")); await win.keyboard.press("Escape").catch(() => {}); }
+  if (sU.id === "uploading") { await rssd(() => globalThis.__rssd.popupMenu()); await sleep(1200); grab(join(OUT, "3-tray-menu-uploading.png")); await rssd(() => globalThis.__rssd.closeMenu()); await sleep(500); }
   const s2 = await waitState(["mounted"], 120000);
   const seen = states.slice(n0).map((s) => s.label);
   check("tray shows uploads, then up to date", seen.some((l) => /^Uploading \d+ file/.test(l)) && s2.id === "mounted", seen.join(" -> "));
@@ -111,13 +154,14 @@ try {
 
   await win.reload(); await sleep(2500);
   await win.screenshot({ path: join(OUT, "3b-window-after-uploads.png") });
+  await sleep(1000);
   await rssd(() => globalThis.__rssd.popupMenu());
-  await sleep(1200);
+  await sleep(2000);
   grab(join(OUT, "4-tray-menu-mounted.png"));
   const menu = await rssd(() => globalThis.__rssd.menu());
   writeFileSync(join(OUT, "tray-menu.json"), JSON.stringify(menu, null, 2));
   check("tray menu has the expected items", ["Open remoteSSD", "Open folder", "Unmount drive", "Sign out", "Quit remoteSSD"].every((l) => menu.some((i) => i.label === l)), menu.map((i) => i.label).join(" | "));
-  await win.keyboard.press("Escape").catch(() => {});
+  await rssd(() => globalThis.__rssd.closeMenu()); await sleep(500);
 
   // Quit with an upload pending: the app warns; "Finish uploads, then quit" drains the journal.
   writeFileSync(join(MOUNT, RUN, "last.bin"), randomBytes(12 << 20));
@@ -139,6 +183,7 @@ try {
 } finally {
   try { execFileSync("fusermount3", ["-uz", MOUNT], { stdio: "ignore" }); } catch {}
 }
+await browser?.close();
 writeFileSync(join(OUT, "results.json"), JSON.stringify(results, null, 2));
 const failed = results.filter((r) => !r.ok).length;
 console.log(`${results.length - failed}/${results.length} passed`);
