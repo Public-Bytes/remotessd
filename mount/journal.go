@@ -22,8 +22,8 @@ package main
 // one is fsynced before its record is written.
 // On start the log is replayed in order. A torn or damaged record fails its CRC and is skipped (the
 // reader looks for the next good record); a save whose content is missing or damaged is moved to
-// the conflicts folder and reported. When the log passes 64 MB it is rewritten to hold only the
-// records still pending.
+// the conflicts folder and reported. When the log passes 64 MB (or twice what the last rewrite
+// kept) it is rewritten to hold only the records still pending.
 //
 // Ordering model:
 //   - The local view changes at once: lookups and listings show pending records over the drive's
@@ -205,6 +205,7 @@ type Journal struct {
 	log     *os.File
 	logGen  int
 	logSize int64
+	logMax  int64 // compact when the log passes this: 64 MB, or twice what the last compaction kept
 }
 
 // A save waits lingerShort before it is sent, or lingerLong when the same path was saved within
@@ -659,7 +660,10 @@ func (j *Journal) compact() error {
 			os.Remove(filepath.Join(j.dir, "log-"+strconv.Itoa(g)))
 		}
 	}
-	j.log, j.logGen, j.logSize = nf, gen, int64(buf.Len())
+	// A long backlog (a clone of tens of thousands of files) keeps most records live: compacting
+	// again at the next 64 MB rewrote all of them over and over, holding up every close meanwhile.
+	j.log, j.logGen, j.logSize, j.logMax = nf, gen, int64(buf.Len()), 2*int64(buf.Len())
+
 	return nil
 }
 
@@ -717,7 +721,7 @@ func (j *Journal) writer() {
 		case j.syncKick <- struct{}{}:
 		default:
 		}
-		if j.logSize > 64<<20 && j.transit.Load() == 0 {
+		if j.logSize > max(j.logMax, 64<<20) && j.transit.Load() == 0 {
 			j.logMu.Lock() // the syncer must not fsync a log being replaced
 			if err := j.compact(); err != nil {
 				log.Printf("journal: compacting the log failed: %v", err)
