@@ -56,6 +56,7 @@ Each prints `PASS ...` or `FAIL ...` on its last line and exits non-zero on fail
 | `atomic-save.py <dirA> <dirB> <saves>` | Editor-style saves (temp file, fsync, rename) read in a loop on both mounts: every read is one whole version. |
 | `atomic-load.sh <saves>` | The same while a large git clone keeps the writer's mount busy. |
 | `visibility.py <dirA> <dirB>` | How long a save on one mount takes to be read on the other (p50, p90, max). |
+| `backlog.sh [rounds]` | The same while a large git clone fills the writer's upload queue, plus how long a `git commit` and a `git config` in another repository take to reach the other mount. |
 | `conflict.sh` | Two writers on one file: the last save wins and the conflict is counted. |
 | `refused.sh` | An upload the drive refuses (read-only key in `RO_KEY`) is kept in `<cache>/.remotessd-conflicts` and reported. |
 | `bigfile.sh` | A 1 GiB file edited in place and with 1 MiB inserted: each change uploads at most `UPLOAD_MAX` (10 MB), and the other mount reads the exact new sha256. |
