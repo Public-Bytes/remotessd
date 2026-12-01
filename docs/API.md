@@ -163,37 +163,55 @@ restore (`restore?t=`) is still there for undoing many changes at once.
 Each drive is one Durable Object with its own SQLite database, which Cloudflare limits to 10 GB. What
 goes where:
 
-- **Current files up to 64 KB:** their bytes are in SQLite, so listings and reads of small files need no
-  second lookup.
+- **Current files up to 64 KB:** recently written or read ones (the hot set, up to 1 GB per drive) keep
+  their bytes in SQLite, so listings and reads of them need no second lookup. When the hot set is full,
+  the drive moves the least recently used ones to R2 in packs of up to 1,000 files or 4 MB, written
+  in path order so a folder's files share a pack. SQLite keeps their metadata. To clients they are
+  still small (`inline`) files, read the same way:
+  - `read` of a packed file is one R2 range read. A packed file that is read goes back into the hot
+    set while it has room, and leaves it again later without another R2 write.
+  - `readmany`, `tree?data=1` and content `search` read packed files with one R2 request per pack, or
+    per run of nearby files in it. A cold read of a 50-file folder took 1 R2 request; 1,000 files from
+    20 folders took 2.
+  - `list` carries the bytes of hot files only; fetch packed ones with `readmany`.
 - **Bigger files:** in R2, in content-defined chunks. SQLite holds only the chunk list.
 - **Old versions of small files:** about a minute after a version stops being current, the drive moves
-  its bytes to R2 and keeps only a small record in SQLite. Many versions go into one R2 object (a
-  pack, stored and cleaned up like a chunk), and identical content packed within a day is stored once. Reading, restoring,
-  undeleting and merging against an old version work the same wherever its bytes are.
+  its bytes to R2 and keeps only a small record in SQLite. They go into packs like current files, and
+  identical content packed within a day is stored once. Reading, restoring, undeleting and merging
+  against an old version work the same wherever its bytes are.
 - **Expired history:** 30 days after a version stopped being current, it is deleted, and so is the
-  R2 data that nothing else uses (after a grace period, as for chunks).
+  R2 data that nothing else uses (after a grace period, as for chunks). A pack stays while any current
+  file or kept version points into it.
 
 Approximate SQLite cost, measured on a test drive:
 
 | Item | SQLite bytes |
 | --- | --- |
-| A file or folder (metadata, 40-character path) | about 300, plus the bytes of a file up to 64 KB |
+| A file or folder (metadata, 20 to 40-character path) | about 350 to 480 (measured: 476 per file over 100,000 packed source files of 3 KB on average) |
+| A file in the hot set | the same, plus its bytes (at most 1 GB in all) |
 | A kept version of a small file, after its bytes moved to R2 | about 630 |
 | A kept version of a big file | about 630, plus about 90 per chunk (a 100 MB file has about 100 chunks) |
 
-At 8 GB of SQLite (`SQLITE_SOFT_MAX`) the drive refuses saves, new folders, symlinks and restores with
+The drive's limit is the metadata: at 8 GB of SQLite not counting the hot set (`SQLITE_SOFT_MAX`) the
+drive refuses saves, new folders, symlinks and restores with
 `507 {"errno": "ENOSPC", "index": true, "error": "This drive's file index is full ..."}`, well before
-the 10 GB hard limit. Reads, deletes, moves and renames still work, so space can be freed: a deleted
-small file's bytes leave SQLite when its history moves to R2. What one drive holds, roughly:
+the 10 GB hard limit. Reads, deletes, moves and renames still work. The bytes of small files don't
+count; if a burst of saves fills SQLite to 9.5 GB before the hot set is packed, saves get
+`507 ENOSPC` with `"retry": true` for the minute that takes. What one drive holds, roughly:
 
-- up to about 7.5 GB of files of 64 KB or less (for example 1.5 million files of 4 KB), or
+- about 16 million files or folders of any size up to the plan's storage. At that count the plan's
+  500 GB (or 1 TB per Team seat) is reached when files average about 30 KB or more; a drive of
+  smaller files holds 16 million of them (for example 50 GB of 3 KB files), or
 - about 12 million kept versions (all saves of the last 30 days, about 400,000 a day), or
-- about 25 million folders or big files (metadata only; a big file adds about 90 bytes per chunk), or
-- any mix of these in proportion. Big files count only their metadata, so the plan's storage
-  (500 GB, or 1 TB per Team seat) is reached long before this limit when most data is in big files.
+- any mix of these in proportion. A big file adds about 90 bytes per chunk.
 
 `GET /api/usage` and the operator endpoint `/__stats` report `sqliteBytes` (in use, free pages not
-counted) and `sqliteLimit`.
+counted), `sqliteLimit`, `hotBytes` and `metadataBytes` (SQLite minus the hot set).
+
+**R2 operations behind it** (measured): packing writes one R2 object per pack (100,000 files of 3 KB
+took about 100 writes, not one per save); a packed `read` is one R2 read; a cold `readmany` or
+`tree?data=1` is one R2 read per pack it touches (1 for a 50-file folder). Each file write costs about
+10 SQLite rows written, and packing it about 4 more.
 
 ### Chunked upload for big files
 
@@ -280,6 +298,7 @@ These serve the mount and drive administration. Each is one operation.
 | `POST symlink?path=&target=` | Create a symlink. |
 | `POST attr?path=&mode=&mtime=` | Set the mode or time. |
 | `POST readmany` with `{"paths": [...]}` | Get the bytes of many small files in one call, up to 4 MB. |
+| `GET tree?path=[&after=&limit=&data=1]` | Every entry under a folder, grouped by folder, up to 10,000 per page (`next` is the `after` of the next page). With `data=1`, files of 32 KB or less carry their bytes in `data` (base64), up to 4 MB per page. |
 | `POST restore?t=<ms>` | Restore the whole drive to a time. |
 | `GET stats` | Request counters. |
 
