@@ -13,7 +13,8 @@ echo "$want" > "$MOUNT_C/precious-$$.txt"; echo "close rc=$?"
 echo "read back at once: $(cat "$MOUNT_C/precious-$$.txt")"
 sleep 4
 "$MOUNT_BIN" -status -cache "$C" | grep -E "refused|lastError|pending "
-f=$(ls "$C/.remotessd-conflicts/" | grep -v '\.json$' | grep "precious-$$" | head -1)
+# The shell may close the file once before writing (an empty save), so take the latest kept copy.
+f=$(ls "$C/.remotessd-conflicts/" | grep -v '\.json$' | grep "precious-$$" | sort | tail -1)
 got=$(cat "$C/.remotessd-conflicts/$f" 2>/dev/null)
 echo "kept: $f"; cat "$C/.remotessd-conflicts/$f.json" 2>/dev/null; echo
 mount_down "$MOUNT_C" "$C"
