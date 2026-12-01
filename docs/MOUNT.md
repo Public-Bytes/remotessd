@@ -83,3 +83,33 @@ error.
 | `-lock-barrier` | on | A lock file's rename reaches the drive only after the changes it depends on (see Lock files). |
 | `-close-fsync` | off | `close()` also waits for the journal fsync (safe against power cuts at every close, slower). |
 | `-drain-timeout` | 2m | On unmount, how long to wait for pending uploads. They resume at the next mount either way. |
+
+## macOS
+
+macOS has no built-in way for a program to act as a file system without a kernel extension, except
+Apple's FSKit (macOS 15.4 and later) and network shares. `remotessd-mount` uses a network share: it
+serves the drive as an NFS version 3 server on `127.0.0.1` and mounts it with the system's own NFS
+client (`-nfs`, the default on macOS). Nothing is installed in the system and no administrator
+password is needed. The journal, write-back, caches and change feed are the same code as on Linux.
+
+- `close()` and `fsync()`: the server answers writes as unstable and the NFS client sends a commit on
+  `close()` and `fsync()`; the commit puts the file in the journal and flushes it, so the guarantees in
+  the table above hold. If the mount program dies before a commit, the restarted server has a new write
+  verifier and the client sends the data again.
+- If the mount program stops, the folder stays mounted and programs using it wait (the mount is
+  `hard`). Starting `remotessd-mount` again with the same `-cache` takes over the same port and the
+  folder carries on, with no lost saves. `umount <folder>` or SIGTERM to the program ends it cleanly.
+- Other computers' changes show within about a second: the NFS client keeps attributes for at most
+  `-ttl` (1 s).
+- Locks (`flock`, `fcntl`) work between programs on this Mac only (`locallocks`), as on Linux.
+- Spotlight doesn't index the folder (`mdutil -s` reports indexing disabled) and Time Machine skips it,
+  as for any network volume.
+- Only what programs read is downloaded. Finder's icon and gallery views show previews, and macOS reads
+  part of each file shown to make one: about 1 MB of an image, and often a whole PDF. Files not shown,
+  and files in folders not opened, aren't read. Over NFS the mount can't tell which program reads, so
+  it doesn't read ahead across a folder, and reads ahead in a file only once the file is read in order
+  past its first 4 MB.
+- Limits: a file renamed while a program still has it open can't be written through the old name
+  any more (NFS file handles name a path). Uploads aren't prioritized per program, since an NFS server
+  doesn't see which program made a call. Finder keeps extended attributes in `._name` files, which are
+  synced like other files.

@@ -1,16 +1,28 @@
-// Runs and watches remotessd-mount, the native FUSE client. The app and the `remotessd mount` CLI use the
-// same cache folder per drive (~/.cache/remotessd/mount-<drive>), so either sees a mount the other started,
-// and the mount's lock on that folder keeps them from mounting the drive twice.
+// Runs and watches remotessd-mount, the native client: a FUSE mount on Linux, and on macOS a local NFS
+// server that the system's NFS client mounts (no kernel extension). The app and the `remotessd mount` CLI
+// use the same cache folder per drive, so either sees a mount the other started, and the mount's lock on
+// that folder keeps them from mounting the drive twice.
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 
-const cacheBase = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "remotessd");
+const mac = process.platform === "darwin";
+const cacheBase = () => mac ? path.join(os.homedir(), "Library", "Caches", "remotessd")
+  : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "remotessd");
 const unescapeMnt = (s) => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
 
+// On macOS this reads the mount table instead of touching the folder: a mount whose server is gone
+// would hang a stat until the server is back.
 function isMounted(dir) {
+  if (mac) {
+    // The mount table names the real path (/var is /private/var); resolve the parent, not the mount.
+    let real = dir;
+    try { real = path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir)); } catch {}
+    const r = spawnSync("/sbin/mount", [], { encoding: "utf8", timeout: 5000 });
+    return (r.stdout || "").split("\n").some((l) => l.includes(` on ${dir} (`) || l.includes(` on ${real} (`));
+  }
   try { return fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").some((l) => unescapeMnt(l.split(" ")[4] || "") === dir); }
   catch { return false; }
 }
@@ -26,7 +38,7 @@ function which(name) {
 // The binary shipped inside the app comes first, so the app and its mount client update together.
 function findBinary(resourcesPath) {
   const cands = [process.env.REMOTESSD_MOUNT_BIN, resourcesPath && path.join(resourcesPath, "bin", "remotessd-mount"),
-    path.join(__dirname, "..", "bin", `linux-${process.arch}`, "remotessd-mount"), which("remotessd-mount")];
+    path.join(__dirname, "..", "bin", mac ? "darwin-universal" : `linux-${process.arch}`, "remotessd-mount"), which("remotessd-mount")];
   return cands.find((p) => { try { return p && (fs.accessSync(p, fs.constants.X_OK), true); } catch { return false; } }) || null;
 }
 
@@ -57,12 +69,16 @@ class Mount {
     if (this.mounted) return "already";
     const bin = findBinary(this.resourcesPath);
     if (!bin) throw new Error("remotessd-mount was not found; reinstall the app or run the install script");
-    if (!fs.existsSync("/dev/fuse") || !which("fusermount3")) throw new Error("FUSE 3 is missing: install the fuse3 package");
-    // A mount whose program died leaves "Transport endpoint is not connected" behind.
-    if (isMounted(c.dir)) try { fs.statSync(c.dir); } catch { spawnSync("fusermount3", ["-uz", c.dir]); }
-    fs.mkdirSync(c.dir, { recursive: true });
+    if (!mac) {
+      if (!fs.existsSync("/dev/fuse") || !which("fusermount3")) throw new Error("FUSE 3 is missing: install the fuse3 package");
+      // A mount whose program died leaves "Transport endpoint is not connected" behind.
+      if (isMounted(c.dir)) try { fs.statSync(c.dir); } catch { spawnSync("fusermount3", ["-uz", c.dir]); }
+    }
+    // On macOS a mount left by a program that died stays in place; the new server takes over its port.
+    if (!isMounted(c.dir)) fs.mkdirSync(c.dir, { recursive: true });
     fs.mkdirSync(c.cache, { recursive: true, mode: 0o700 });
     const out = fs.openSync(c.logFile, "a", 0o600);
+    this.logStart = fs.fstatSync(out).size;
     const args = ["-drive", c.drive, "-mount", c.dir, "-cache", c.cache, "-stats", "127.0.0.1:0"];
     const child = spawn(bin, args, { env: { ...process.env, DRIVE_URL: c.origin, DRIVE_KEY: c.key }, stdio: ["ignore", out, out] });
     fs.closeSync(out);
@@ -72,9 +88,16 @@ class Mount {
       this.exit = { code, sig, at: Date.now(), expected: !!child.stopping };
       this.log(`mount exited code=${code} sig=${sig}`);
     });
-    for (let i = 0; i < 60 && !this.mounted && this.child; i++) await new Promise((r) => setTimeout(r, 250));
-    if (!this.mounted) throw new Error("the drive did not mount: " + this.lastLog());
+    for (let i = 0; i < 60 && !this.serving() && this.child; i++) await new Promise((r) => setTimeout(r, 250));
+    if (!this.serving()) throw new Error("the drive did not mount: " + this.lastLog());
     return "started";
+  }
+
+  // Mounted, and (on macOS, where the mount outlives its server) the server answers.
+  serving() {
+    if (!this.mounted) return false;
+    if (!mac) return true;
+    try { return /\bmounted \S+ on /.test(fs.readFileSync(this.cfg.logFile, "utf8").slice(this.logStart || 0)); } catch { return false; }
   }
 
   // Unmounts, then waits for the mount program to upload what is pending and exit. With force, a mount
@@ -90,8 +113,11 @@ class Mount {
     }
     const pid = this.child ? this.child.pid : Number((() => { try { return fs.readFileSync(path.join(c.cache, "lock"), "utf8").trim(); } catch { return ""; } })());
     if (this.child) this.child.stopping = true;
-    const r = spawnSync("fusermount3", ["-u", ...(force ? ["-z"] : []), c.dir], { encoding: "utf8" });
+    const r = mac ? spawnSync("/sbin/umount", [...(force ? ["-f"] : []), c.dir], { encoding: "utf8", timeout: 30_000 })
+      : spawnSync("fusermount3", ["-u", ...(force ? ["-z"] : []), c.dir], { encoding: "utf8" });
     if (r.status !== 0) return { ok: false, busy: /busy/i.test(r.stderr || ""), error: (r.stderr || "").trim() };
+    // The NFS server doesn't see the unmount: tell it to finish its uploads and exit.
+    if (mac && pid) try { process.kill(pid, "SIGTERM"); } catch {}
     const limit = force ? 5000 : 160_000, t0 = Date.now();
     while (pid && Date.now() - t0 < limit) {
       try { process.kill(pid, 0); } catch { break; }

@@ -1,6 +1,6 @@
-# Linux releases and the desktop app
+# Releases and the desktop app
 
-This page covers how the native clients are built, published and installed on Linux: the
+This page covers how the native clients are built, published and installed on Linux and macOS: the
 `remotessd-mount` binary, `install.sh`, `remotessd mount` in the CLI, and the Electron desktop app.
 
 ## The release host
@@ -25,6 +25,9 @@ mount/<version>/SHA256SUMS
 desktop/linux/latest-linux.yml                 electron-updater feed (generic provider)
 desktop/linux/remoteSSD-<version>-x86_64.AppImage
 desktop/linux/remoteSSD-<version>-amd64.deb    (and the arm64 builds)
+desktop/mac/latest-mac.yml                     electron-updater feed for macOS
+desktop/mac/remoteSSD-<version>-universal.zip  what the updater downloads
+desktop/mac/remoteSSD-<version>-universal.dmg  what people download and open
 ```
 
 Any static file host works. The drive Worker can serve it from R2: requests to `/releases/<path>` and
@@ -138,8 +141,38 @@ depends on `fuse3`). Run `scripts/prepare-mount.sh` first to copy the mount bina
 The AppImage updates itself with electron-updater from `<release base>/desktop/linux/latest-linux.yml`.
 Linux builds are not code-signed.
 
+### macOS
+
+The Mac app is one universal (Apple silicon and Intel) `remoteSSD.app` with `remotessd-mount` in
+`Contents/Resources/bin`. It mounts the drive through a local NFS server (see the macOS section of
+[MOUNT.md](MOUNT.md)), so it needs no system extension and no administrator password.
+
+- The tray icon is a menu-bar item with the same states and menu as on Linux; its icons are template
+  images that follow the light or dark menu bar. The app has no Dock icon while its window is closed.
+- The drive key is encrypted with `safeStorage`, which on macOS keeps its key in the login Keychain.
+- "Start at login" adds the app to Login Items (System Settings, General, Login Items); started at
+  login, it opens with its window hidden.
+- The cache folder is `~/Library/Caches/remotessd/mount-<drive>`, the mount folder `~/remoteSSD`.
+- Updates: electron-updater reads `<release base>/desktop/mac/latest-mac.yml` and installs the zip.
+
+Build on a Mac with Go and Node:
+
+```sh
+cd desktop && npm ci
+sh scripts/prepare-mount-mac.sh            # universal remotessd-mount into bin/darwin-universal
+npm run dist:mac                           # dist/remoteSSD-<version>-universal.dmg and .zip
+mkdir -p ../dist/releases/desktop/mac && cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
+```
+
+`dist:mac` signs with the Developer ID Application identity in the keychain, with the hardened runtime
+and `resources/mac/entitlements.plist` (JIT for V8), and notarizes when `APPLE_API_KEY`,
+`APPLE_API_KEY_ID` and `APPLE_API_ISSUER` (or `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and
+`APPLE_TEAM_ID`) are set; electron-builder staples the ticket. Updates on macOS only install over a
+signed app.
+
 ### Tests
 
 `desktop/test/e2e.mjs` drives the app with Playwright against a dev deployment (`APP`, `TEST_KEY`) on
-a Linux machine with FUSE, under `xvfb-run`. It checks the window settings, the user agent, the bridge,
+a Linux machine with FUSE, under `xvfb-run`, or on a Mac (`APP_PATH=<path>/remoteSSD.app` tests a
+packaged build). It checks the window settings, the user agent, the bridge,
 sign-in creating the key, mounting, tray states while files upload, the tray menu, and the quit warning.
