@@ -1888,7 +1888,12 @@ func (j *Journal) send(r *jrec) {
 			v = o[1]
 		}
 		hdr["ifVersion"] = v
-		hdr["merge"] = true // a stale base is merged on the drive (or the last save wins), not refused
+		if !r.replay {
+			// A stale base is merged on the drive (or the last save wins), not refused. Not after a
+			// restart: the base may be stale only because this computer's own earlier save landed
+			// before the crash, and merging the two would make a version nobody saved.
+			hdr["merge"] = true
+		}
 	}
 	if r.ID == 0 {
 		// A file created here (often renamed over an existing one, as editors save): if the path
