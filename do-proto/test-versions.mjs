@@ -3,7 +3,7 @@
 // The cleanup part runs only with DEV_KEY (the deployment's dev KEY) and a short VERSION_RETENTION_MS on the
 // deployment (RETENTION_MS here, at most 10 minutes); it waits for the retention to pass.
 // The part on old small-file versions moved to R2 needs DEV_KEY and a short OFFLOAD_DELAY_MS (a few seconds).
-// GUARD=1 runs only the SQLite soft-limit check, against a deployment with SQLITE_SOFT_MAX at about 400000.
+// The SQLite soft limit is checked by test-capacity.mjs (GUARD=1).
 import { createHash } from "node:crypto";
 
 const BASE = process.env.BASE, TEST_KEY = process.env.TEST_KEY, DEV_KEY = process.env.DEV_KEY;
@@ -38,28 +38,6 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const blob = (seed, n) => { const b = Buffer.alloc(n); let x = seed; for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; b[i] = x >>> 24; } return b; };
 // Waits until the alarm has moved every old inline version out of SQLite.
 const offloaded = async () => { for (let i = 0; i < 40; i++) { const s = (await dk("stats")).j; if (s.versionsInSqlite === 0) return s; await sleep(2000); } return (await dk("stats")).j; };
-
-// ---- SQLite soft limit (separate run, GUARD=1, small SQLITE_SOFT_MAX) ----
-if (process.env.GUARD) {
-  let refused = null, kept = [], r;
-  for (let i = 0; i < 40 && !refused; i++) {
-    r = await put(A, `/fill/f${i}.bin`, blob(1000 + i, 60_000));
-    if (r.status === 200) kept.push(`/fill/f${i}.bin`); else refused = r;
-  }
-  ok(refused && refused.status === 507 && refused.j.errno === "ENOSPC" && refused.j.index === true && /file index is full/.test(refused.j.error), "a save over the SQLite soft limit is refused with a clear ENOSPC error", refused && refused.j);
-  const u = await usage(S);
-  ok(u.sqliteBytes >= u.sqliteLimit && u.sqliteLimit > 0, "usage shows the drive's SQLite size at its limit", u);
-  ok((await d(A, "mkdir", { path: "/newdir" }, { method: "POST" })).status === 507, "making a folder is refused too");
-  ok((await d(A, "read", { path: kept[0] })).b.equals(blob(1000, 60_000)), "reads still work at the limit");
-  for (const p of kept) r = await d(A, "rm", { path: p }, { method: "POST" });
-  ok(r.status === 200, "deletes still work at the limit", r.j);
-  const s = await offloaded();
-  ok(s.versionsInSqlite === 0, "the deleted files' content moves out of SQLite", s);
-  r = await put(A, "/after.txt", "room again\n");
-  ok(r.status === 200, "after deleting, saves work again", { r: r.j, u: await usage(S) });
-  console.log(`\n${passes} passed, ${fails} failed`);
-  process.exit(fails ? 1 : 0);
-}
 
 // ---- merging (ordinary saves that started from an older version: base=N) ----
 const lines = (n, f = (i) => `line ${i}`) => Array.from({ length: n }, (_, i) => f(i + 1)).join("\n") + "\n";
