@@ -212,6 +212,14 @@ if (DEV_KEY) {
   const grow = Math.max(size1, size2) - size0;
   ok(grow < N * SZ * 0.15, `SQLite stays flat while versions grow (${size0} -> ${size1} -> ${size2} bytes after ${2 * N} saves of ${SZ} bytes)`, { size0, size1, size2 });
   console.log(`  info: SQLite ${size0} -> ${size1} -> ${size2} bytes; ${((size2 - size0) / (2 * N)).toFixed(0)} bytes per kept version`);
+  // Metadata cost of a file: 500 empty files with 40-character paths in one batch.
+  const items = Array.from({ length: 500 }, (_, i) => ({ op: "commit", path: `/meta/${String(i).padStart(4, "0")}-${"n".repeat(29)}`, f: { len: 0 } }));
+  const hdr = Buffer.from(JSON.stringify({ items })), hl = Buffer.alloc(4); hl.writeUInt32BE(hdr.length);
+  const fm0 = (await dk("stats")).j.sqliteBytes;
+  r = await d(A, "batch", {}, { method: "POST", body: Buffer.concat([hl, hdr]), raw: true });
+  const fm1 = (await dk("stats")).j.sqliteBytes;
+  ok(r.status === 200 && r.j.results.every((x) => x.status === 200) && (fm1 - fm0) / 500 < 1500, "500 empty files take little SQLite each", { per: (fm1 - fm0) / 500 });
+  console.log(`  info: ${((fm1 - fm0) / 500).toFixed(0)} bytes of SQLite per file (metadata, 40-character path)`);
   // Read, restore, merge and undelete of moved versions.
   let vl = (await d(A, "versions", { path: "/small/f0.bin", limit: 1000 })).j.versions;
   const oldest = vl[vl.length - 1];

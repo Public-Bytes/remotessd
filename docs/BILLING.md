@@ -10,6 +10,23 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 
 The limits live in `do-proto/src/plans.js`. The prices live in `do-proto/billing/stripe-setup.mjs`.
 
+### What file history costs to run
+
+Old versions of small files are packed into R2 objects (see "How a drive stores files and history" in
+API.md). Their bytes count toward the plan's storage exactly as before, so R2 holds no more history than
+the person pays storage for (a pack can outlive its own versions by at most about a day). Worst case for
+one Personal drive in a month, at list prices (R2: $0.015 per GB-month, $4.50 per million writes,
+$0.36 per million reads):
+
+- writes: at most one pack per minute plus one per 1,000 versions or 4 MB, so at most about 170,000
+  (about $0.80), however many saves there are;
+- reads: one per read, restore, undelete or merge of an old version, each a billed operation, so at most
+  10 million (about $3.60);
+- storage: within the plan's 500 GB, the same R2 space a drive of big files already uses (about $7.75).
+
+That is under $13 against the $15 price; for a Team seat it is under $25 against $40. Deleting from R2 is
+free. Moving history out of SQLite ($0.20 per GB-month) lowers the cost.
+
 ## API
 
 Every call except the webhook needs the person's session key (`Authorization: Bearer rssd_...`). Agent keys get 403.

@@ -158,6 +158,43 @@ is renamed. Kept versions count toward storage; each request below is one operat
 A file that is deleted and brought back, or created again, continues its version numbers. Whole-drive
 restore (`restore?t=`) is still there for undoing many changes at once.
 
+### How a drive stores files and history, and how much it holds
+
+Each drive is one Durable Object with its own SQLite database, which Cloudflare limits to 10 GB. What
+goes where:
+
+- **Current files up to 64 KB:** their bytes are in SQLite, so listings and reads of small files need no
+  second lookup.
+- **Bigger files:** in R2, in content-defined chunks. SQLite holds only the chunk list.
+- **Old versions of small files:** about a minute after a version stops being current, the drive moves
+  its bytes to R2 and keeps only a small record in SQLite. Many versions go into one R2 object (a
+  pack, stored and cleaned up like a chunk), and identical content packed within a day is stored once. Reading, restoring,
+  undeleting and merging against an old version work the same wherever its bytes are.
+- **Expired history:** 30 days after a version stopped being current, it is deleted, and so is the
+  R2 data that nothing else uses (after a grace period, as for chunks).
+
+Approximate SQLite cost, measured on a test drive:
+
+| Item | SQLite bytes |
+| --- | --- |
+| A file or folder (metadata, 40-character path) | about 300, plus the bytes of a file up to 64 KB |
+| A kept version of a small file, after its bytes moved to R2 | about 630 |
+| A kept version of a big file | about 630, plus about 90 per chunk (a 100 MB file has about 100 chunks) |
+
+At 8 GB of SQLite (`SQLITE_SOFT_MAX`) the drive refuses saves, new folders, symlinks and restores with
+`507 {"errno": "ENOSPC", "index": true, "error": "This drive's file index is full ..."}`, well before
+the 10 GB hard limit. Reads, deletes, moves and renames still work, so space can be freed: a deleted
+small file's bytes leave SQLite when its history moves to R2. What one drive holds, roughly:
+
+- up to about 7.5 GB of files of 64 KB or less (for example 1.5 million files of 4 KB), or
+- about 12 million kept versions (all saves of the last 30 days, about 400,000 a day), or
+- about 25 million folders or big files (metadata only; a big file adds about 90 bytes per chunk), or
+- any mix of these in proportion. Big files count only their metadata, so the plan's storage
+  (500 GB, or 1 TB per Team seat) is reached long before this limit when most data is in big files.
+
+`GET /api/usage` and the operator endpoint `/__stats` report `sqliteBytes` (in use, free pages not
+counted) and `sqliteLimit`.
+
 ### Chunked upload for big files
 
 1. `PUT /d/<drive>/chunk` with up to 4 MB of the file as the body. It returns `{"key": "<drive>/c/<sha256>", "size": N}`. Every chunk except the last must be exactly 4,194,304 bytes. Chunks can go up in parallel, and identical chunks are stored once.
