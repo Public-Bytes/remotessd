@@ -317,12 +317,15 @@ func (a *API) meta(method, op string, q url.Values, body []byte) (*Meta, error) 
 // drive applies in one call and answers only after they are durable. close() still waits for its
 // own item's answer, so nothing is acknowledged before the drive has it.
 // At most max batch requests are in flight; while they are, new items queue up and form the next
-// batch.
+// batch. Priority items (someone waits for them, or hot journal records) go in batches of their own
+// ahead of the queue, with 2 more requests in flight, so a backlog never delays them by more than
+// one request.
 type bItem struct {
 	hdr   map[string]any
 	data  []byte // bytes of an inline file
 	done  chan bRes
 	after func(*Meta, error)
+	pri   bool
 }
 
 type bRes struct {
@@ -335,7 +338,9 @@ type Batcher struct {
 	cnt      *Counters
 	mu       sync.Mutex
 	q        []*bItem
+	hq       []*bItem // priority items
 	inflight int
+	hotIn    int // priority requests in the 2 extra slots
 	max      int
 	dirs     int // folder creations sent or queued and not answered yet
 	idle     *sync.Cond
@@ -352,14 +357,36 @@ func (b *Batcher) add(it *bItem) {
 	if it.hdr["op"] == "mkdir" {
 		b.dirs++
 	}
-	b.q = append(b.q, it)
+	if it.pri {
+		b.hq = append(b.hq, it)
+	} else {
+		b.q = append(b.q, it)
+	}
 	b.kick()
 	b.mu.Unlock()
 }
 
+// bump moves a queued item ahead, as a priority item.
+func (b *Batcher) bump(it *bItem) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if it.pri {
+		return
+	}
+	it.pri = true
+	for i, x := range b.q {
+		if x == it {
+			b.q = append(b.q[:i:i], b.q[i+1:]...)
+			b.hq = append(b.hq, it)
+			b.kick()
+			return
+		}
+	}
+}
+
 // do queues one item and waits for the drive's answer to it.
 func (b *Batcher) do(hdr map[string]any, data []byte) (*Meta, error) {
-	it := &bItem{hdr: hdr, data: data, done: make(chan bRes, 1)}
+	it := &bItem{hdr: hdr, data: data, done: make(chan bRes, 1), pri: true}
 	b.add(it)
 	r := <-it.done
 	return r.m, r.err
@@ -377,20 +404,32 @@ func (b *Batcher) drainDirs() {
 
 // kick starts batch requests while there are free slots. Call with b.mu held.
 func (b *Batcher) kick() {
-	for b.inflight < b.max && len(b.q) > 0 {
+	take := func(q *[]*bItem) []*bItem {
 		n, nb := 0, 0
-		for n < len(b.q) && n < 500 && (n == 0 || nb+len(b.q[n].data) <= 4<<20) {
-			nb += len(b.q[n].data)
+		for n < len(*q) && n < 500 && (n == 0 || nb+len((*q)[n].data) <= 4<<20) {
+			nb += len((*q)[n].data)
 			n++
 		}
-		items := append([]*bItem(nil), b.q[:n]...)
-		b.q = b.q[n:]
+		items := append([]*bItem(nil), (*q)[:n]...)
+		clear((*q)[:n])
+		*q = (*q)[n:]
+		return items
+	}
+	for len(b.hq) > 0 && b.hotIn < 2 {
+		b.hotIn++
+		go b.send(take(&b.hq), true)
+	}
+	for b.inflight < b.max && len(b.hq)+len(b.q) > 0 {
 		b.inflight++
-		go b.send(items)
+		if len(b.hq) > 0 {
+			go b.send(take(&b.hq), false)
+		} else {
+			go b.send(take(&b.q), false)
+		}
 	}
 }
 
-func (b *Batcher) send(items []*bItem) {
+func (b *Batcher) send(items []*bItem, extra bool) {
 	hdrs := make([]map[string]any, len(items))
 	var data bytes.Buffer
 	for i, it := range items {
@@ -440,7 +479,11 @@ func (b *Batcher) send(items []*bItem) {
 		}
 	}
 	b.mu.Lock()
-	b.inflight--
+	if extra {
+		b.hotIn--
+	} else {
+		b.inflight--
+	}
 	b.dirs -= ndirs
 	if b.dirs == 0 {
 		b.idle.Broadcast()
@@ -731,6 +774,7 @@ func (f *FS) listing(dir string) (map[string]*Meta, syscall.Errno) {
 
 func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) {
 	live := f.live.Load()
+	since := f.j.mark()
 	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}}, nil)
 	f.cnt.misc("listFetch", 1)
 	var res struct {
@@ -756,7 +800,7 @@ func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err == nil {
-		f.j.overlay(dir, ents)
+		f.j.overlay(dir, ents, since)
 	}
 	if netErr(err) {
 		f.offline.Store(true)
@@ -1326,6 +1370,7 @@ func (f *FS) fetchTree(root string) {
 	f.treeRoots[root] = true
 	g0 := f.gen
 	f.mu.Unlock()
+	jg0 := f.j.mark()
 	var after []byte
 	var curParent string
 	var cur map[string]*Meta
@@ -1340,7 +1385,7 @@ func (f *FS) fetchTree(root string) {
 		}
 		put := func(p string, ents map[string]*Meta) {
 			if f.dirs[p] == nil {
-				f.j.overlay(p, ents)
+				f.j.overlay(p, ents, jg0)
 				f.dirs[p] = &dirState{entries: ents}
 				f.cnt.misc("treeDirs", 1)
 			}
@@ -1402,7 +1447,7 @@ func (f *FS) fetchTree(root string) {
 		if ok {
 			for i, d := range done {
 				if f.dirs[d] == nil {
-					f.j.overlay(d, doneEnts[i])
+					f.j.overlay(d, doneEnts[i], jg0)
 					f.dirs[d] = &dirState{entries: doneEnts[i]}
 					f.cnt.misc("treeDirs", 1)
 				}
@@ -1734,8 +1779,9 @@ type node struct {
 	lastVer   int64
 	lastKey   string    // the content version last reported for this inode
 	changedAt time.Time // when this inode's content was last seen to change
-	base      int64 // drive version of the file when it was opened for writing (0 = none)
-	meta      *Meta // what this inode was when last looked up; kept after the name is replaced
+	base      int64     // drive version of the file when it was opened for writing (0 = none)
+	meta      *Meta     // what this inode was when last looked up; kept after the name is replaced
+	wpid      uint32    // process that last wrote to it
 }
 
 type handle struct {
@@ -2037,7 +2083,7 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 		} else if e != syscall.ENOENT {
 			return nil, e
 		}
-		m = n.f.j.mkdir(p, md)
+		m = n.f.j.mkdir(p, md, callerPid(ctx))
 		n.f.setEntry(p, m)
 	} else if n.f.live.Load() {
 		if _, e := n.f.lookup(p); e == 0 {
@@ -2151,7 +2197,7 @@ func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
 			}
 		}
 		if m.ID != 0 || m.pr != nil {
-			if err := n.f.j.unlink(p); err != nil {
+			if err := n.f.j.unlink(p, callerPid(ctx)); err != nil {
 				return syscall.EIO
 			}
 		}
@@ -2235,7 +2281,7 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		// A lock file renamed into place (git's refs and index) also waits there for everything
 		// journaled before it, so another computer never sees a ref or index ahead of the files it
 		// names; until then the lock stays held on the drive.
-		nm, err := n.f.j.rename(from, to, src, isLock(from) && n.f.lockBarrier)
+		nm, err := n.f.j.rename(from, to, src, isLock(from) && n.f.lockBarrier, callerPid(ctx))
 		if err != nil {
 			return syscall.EIO
 		}
@@ -2245,8 +2291,8 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		n.f.touchDir(parentOf(to))
 		return 0
 	}
-	if (isLock(from) || isLock(to)) && n.f.lockBarrier {
-		n.f.j.waitBefore()
+	if isLock(from) && n.f.lockBarrier {
+		n.f.j.waitDeps(from, to)
 	}
 	if n.f.j != nil {
 		// Otherwise (a folder, or a rename onto a lock file) the rename goes to the drive after the
@@ -2591,6 +2637,14 @@ func (n *node) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int6
 	return fuse.ReadResultData(dest[:k]), 0
 }
 
+// callerPid is the process that made a request (0 when unknown).
+func callerPid(ctx context.Context) uint32 {
+	if c, ok := fuse.FromContext(ctx); ok {
+		return c.Pid
+	}
+	return 0
+}
+
 func (n *node) Write(ctx context.Context, fh fs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -2605,6 +2659,7 @@ func (n *node) Write(ctx context.Context, fh fs.FileHandle, data []byte, off int
 		return uint32(k), syscall.EIO
 	}
 	n.dirty = true
+	n.wpid = callerPid(ctx)
 	return uint32(k), 0
 }
 

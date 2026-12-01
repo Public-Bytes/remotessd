@@ -27,18 +27,33 @@ package main
 //
 // Ordering model:
 //   - The local view changes at once: lookups and listings show pending records over the drive's
-//     state (new names, and names deleted or renamed away hidden).
-//   - Records that touch the same path reach the drive in the order they were made; records on
-//     different paths go in any order and in parallel. A rename, delete, attribute change or symlink
-//     also waits for pending folders above it. A save that has not started yet is replaced by a newer
-//     save, delete or rename onto its path (only the latest version is uploaded). A commit creates
-//     missing parent folders on the drive, and a folder record is mkdir -p, so a file never waits
-//     for its folder.
-//   - Barriers: a lock file renamed into place (*.lock, git's refs and index) and a folder removal
-//     reach the drive only after every record made before them. Another computer therefore never
-//     sees a ref or index ahead of the objects it names: until the barrier is reached, the drive
-//     still holds the lock file, so other computers see the lock as held. A new lock of the same
-//     name on this computer waits until the drive has the earlier rename.
+//     state (new names, and names deleted or renamed away hidden). A listing fetched while some of
+//     this computer's changes reached the drive is corrected with them (mark/overlay), so a file
+//     never shows an older version because its upload finished during the fetch.
+//   - Per path: records that touch the same path reach the drive in the order they were made.
+//     Records on different paths go in any order and in parallel. A save that has not started yet
+//     is replaced by a newer save, delete or rename onto its path (only the latest version is
+//     uploaded), unless a barrier waits for it.
+//   - Parents before children: a rename, delete, attribute change or symlink waits for pending
+//     folders above it. A commit creates missing parent folders on the drive, and a folder record
+//     is mkdir -p, so a file never waits for its folder.
+//   - Barriers wait only for the earlier records they depend on (barrierDep):
+//       a lock file renamed into place in a git repository (index, HEAD, refs, packed-refs) waits
+//       for the objects and refs written before it in the same repository, so another computer
+//       never sees a ref or index ahead of the objects it names; config.lock waits for nothing
+//       more than its own path. Until the barrier is reached the drive still holds the lock file,
+//       so other computers see the lock as held. A new lock of the same name on this computer
+//       waits until the drive has the earlier rename.
+//       Another *.lock renamed into place waits for earlier records in its folder and below.
+//       A folder removal waits for earlier records at or under the folder.
+//   - Priority: a record is hot when a person is probably waiting for it: a save of up to hotMax
+//     or a folder, rename or delete made by a process that journaled at most burstN records in the
+//     current and the previous second (a clone, unpack or install soon passes that and is bulk), a
+//     lock file renamed into place, and every record someone waits for (fsync of a lock file,
+//     sync, a rename or create that needs it). The records a hot record waits for under the rules
+//     above become hot too, so priority never breaks the order. The uploader starts hot records
+//     first, with slots bulk records can't fill, and the batcher sends them in requests of their
+//     own ahead of the bulk queue. Bulk records go in the order they were made.
 //   - What waits for the drive: creating, writing and closing a lock file (exclusive create of
 //     *.lock is checked on the drive, so two computers can't both hold it; other exclusive creates
 //     are checked at upload, -excl-async=false makes them wait), renames of folders, an fsync of the
@@ -102,7 +117,7 @@ type jrec struct {
 	At     int64   `json:"at,omitempty"`   // when it was journaled (ms)
 	Mem    bool    `json:"mem,omitempty"`  // the bytes follow the JSON in the record
 	From   string  `json:"from,omitempty"` // mvd: the path renamed to Path
-	Bar    bool    `json:"bar,omitempty"`  // starts only after every earlier record has finished
+	Bar    bool    `json:"bar,omitempty"`  // starts only after the earlier records it depends on (deps)
 	Src    *Meta   `json:"src,omitempty"`  // mvd: the file being moved, as it was at the rename
 	Atime  int64   `json:"atime,omitempty"`
 	Target string  `json:"target,omitempty"` // sl: the symlink's target
@@ -113,7 +128,14 @@ type jrec struct {
 	mem []byte // the content of a small file, until uploaded (under Journal.mu once journaled)
 
 	state  int
-	urgent bool
+	urgent bool    // someone waits for it: no linger
+	hot    bool    // sent ahead of bulk backlog (see "Priority" above)
+	deps   []*jrec // barrier: earlier records it waits for
+	pin    int     // barriers waiting for this record: a newer save must not replace it
+	moving bool    // moveLocal is journaling a new path for it: not started meanwhile
+	bi     *bItem  // its batch item while queued in the batcher
+	pid    uint32  // process that made the change (0 = unknown)
+	dep    func(*jrec) bool
 	force  bool // send without the version check (after a conflict: last save wins)
 	replay bool // left by the last run: it may have reached the drive before its "done" record
 	done   chan struct{}
@@ -140,16 +162,20 @@ type Journal struct {
 	seq       int64
 	order     []*jrec // write records in seq order; head is the first not finished
 	head      int
-	pend      map[string]*jrec   // path -> latest live write
-	busy      map[string]*jrec   // path -> record in flight
-	gone      map[string]*jrec   // path -> pending delete or rename away (hidden locally)
-	chain     map[string][]*jrec // path -> unfinished records touching it, in the order made
-	lastBar   *jrec              // latest barrier record
-	recent    map[string]int64   // path -> when it was last saved (ms), for the linger
-	nOps      int                // folder, rename, delete and attribute records in flight
-	unsynced  atomic.Bool        // records appended since the last fsync of the log
-	syncMu    sync.Mutex         // syncWait
-	logMu     sync.Mutex         // fsync of the log vs. replacing it
+	pend      map[string]*jrec             // path -> latest live write
+	busy      map[string]*jrec             // path -> record in flight
+	gone      map[string]*jrec             // path -> pending delete or rename away (hidden locally)
+	chain     map[string][]*jrec           // path -> unfinished records touching it, in the order made
+	bars      []*jrec                      // unfinished barriers
+	hotQ      []*jrec                      // hot records not finished, roughly in seq order
+	rate      map[uint32]*rateWin          // writer pid -> records journaled recently (burst detection)
+	finGen    int64                        // count of finished records, for listings fetched meanwhile
+	landed    map[string]map[string]landed // folder -> name -> latest record finished there
+	recent    map[string]int64             // path -> when it was last saved (ms), for the linger
+	nOps      int                          // folder, rename, delete and attribute records in flight
+	unsynced  atomic.Bool                  // records appended since the last fsync of the log
+	syncMu    sync.Mutex                   // syncWait
+	logMu     sync.Mutex                   // fsync of the log vs. replacing it
 	syncWait  []chan error
 	dataSync  []string // data files written since the last fsync
 	syncKick  chan struct{}
@@ -191,9 +217,162 @@ const (
 
 func isLock(p string) bool { return strings.HasSuffix(p, ".lock") }
 
+// Hot records go ahead of bulk backlog: see "Priority" at the top of this file.
+const (
+	hotMax = 4 << 20 // largest save that can be hot
+	burstN = 32      // records per second that make a process a bulk writer
+)
+
+type rateWin struct{ start, cur, prev int64 }
+
+// bursty counts a record of pid and reports whether pid journaled more than burstN records in the
+// current or the previous second. Call with j.mu held.
+func (j *Journal) bursty(pid uint32) bool {
+	now := time.Now().UnixMilli()
+	w := j.rate[pid]
+	if w == nil {
+		if len(j.rate) > 4096 {
+			j.rate = map[uint32]*rateWin{}
+		}
+		w = &rateWin{start: now}
+		j.rate[pid] = w
+	}
+	if d := now - w.start; d >= 1000 {
+		w.prev = w.cur
+		if d >= 2000 {
+			w.prev = 0
+		}
+		w.cur, w.start = 0, now
+	}
+	w.cur++
+	return w.cur > burstN || w.prev > burstN
+}
+
+// promote makes r hot, and with it every record r waits for: earlier records of its paths, a
+// pending folder above it, and a barrier's dependencies. Call with j.mu held.
+func (j *Journal) promote(r *jrec) {
+	if r.hot || r.state >= jDone {
+		return
+	}
+	r.hot = true
+	j.hotQ = append(j.hotQ, r)
+	if r.bi != nil {
+		j.f.batch.bump(r.bi)
+	}
+	for _, p := range r.paths() {
+		for _, x := range j.chain[p] {
+			if x == r {
+				break
+			}
+			j.promote(x)
+		}
+	}
+	for _, x := range r.deps {
+		j.promote(x)
+	}
+	if r.Op != "w" && r.Op != "md" {
+		for c := parentOf(r.Path); c != "/"; c = parentOf(c) {
+			if l := j.chain[c]; len(l) > 0 && l[0].Op == "md" {
+				j.promote(l[0])
+			}
+		}
+	}
+	j.cond.Broadcast()
+}
+
+// gitRepo returns the repository folder of a path inside a git repository (the .git folder, or a
+// bare repository), or "".
+func gitRepo(p string) string {
+	if i := strings.Index(p, "/.git/"); i >= 0 {
+		return p[:i+5]
+	}
+	if i := strings.LastIndex(p, "/refs/"); i >= 0 {
+		return p[:i]
+	}
+	if d := parentOf(p); strings.HasSuffix(d, ".git") {
+		return d
+	}
+	return ""
+}
+
+// gitRefOrObject: p is an object, pack, ref or HEAD-like file of the repository at repo.
+func gitRefOrObject(repo, p string) bool {
+	if !under(p, repo) {
+		return false
+	}
+	rest, b := p[len(repo):], baseOf(p)
+	return strings.Contains(rest, "/objects/") || strings.Contains(rest, "/refs/") ||
+		strings.HasSuffix(b, "HEAD") || b == "packed-refs" || b == "shallow"
+}
+
+// barrierDep returns which earlier records barrier r waits for, or nil for none:
+//   - a folder removal: records at or under the folder;
+//   - a lock file renamed into place in a git repository: the repository's objects and refs (not
+//     for config, which names no objects);
+//   - another lock file renamed into place: records in the lock's folder and below it.
+func barrierDep(r *jrec) func(*jrec) bool {
+	touches := func(x *jrec, ok func(string) bool) bool { return ok(x.Path) || (x.From != "" && ok(x.From)) }
+	if r.Op == "rd" {
+		return func(x *jrec) bool { return touches(x, func(p string) bool { return under(p, r.Path) }) }
+	}
+	if repo := gitRepo(r.From); repo != "" {
+		if baseOf(r.Path) == "config" {
+			return nil
+		}
+		return func(x *jrec) bool { return touches(x, func(p string) bool { return gitRefOrObject(repo, p) }) }
+	}
+	dir := parentOf(r.From)
+	return func(x *jrec) bool { return touches(x, func(p string) bool { return under(p, dir) }) }
+}
+
+type landed struct {
+	gen, at int64
+	r       *jrec
+}
+
+// mark returns a position in the sequence of finished records. A folder listing fetched after it
+// is passed to overlay with it, so changes that reached the drive meanwhile still show.
+func (j *Journal) mark() int64 {
+	if j == nil {
+		return 0
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.finGen
+}
+
+// noteLanded remembers that r finished on the drive, for listings that were already being fetched.
+// Call with j.mu held.
+func (j *Journal) noteLanded(r *jrec) {
+	j.finGen++
+	now := time.Now().UnixMilli()
+	for _, p := range r.paths() {
+		d := j.landed[parentOf(p)]
+		if d == nil {
+			d = map[string]landed{}
+			j.landed[parentOf(p)] = d
+		}
+		d[baseOf(p)] = landed{j.finGen, now, r}
+	}
+	if j.finGen%4096 == 0 {
+		// Forget records that finished before any listing fetch still in progress began.
+		for dir, d := range j.landed {
+			for n, l := range d {
+				if l.at < now-60000 {
+					delete(d, n)
+				}
+			}
+			if len(d) == 0 {
+				delete(j.landed, dir)
+			}
+		}
+	}
+}
+
 func openJournal(f *FS, cacheDir string) (*Journal, error) {
 	j := &Journal{f: f, dir: filepath.Join(cacheDir, "journal"), cdir: filepath.Join(cacheDir, ".remotessd-conflicts"),
 		pend: map[string]*jrec{}, busy: map[string]*jrec{}, gone: map[string]*jrec{}, chain: map[string][]*jrec{}, recent: map[string]int64{}, kids: map[string]map[string]int{}, own: map[string][2]int64{},
+		rate: map[uint32]*rateWin{}, landed: map[string]map[string]landed{},
 		wq: make(chan *jw, 4096), syncKick: make(chan struct{}, 1)}
 	j.ddir = filepath.Join(j.dir, "d")
 	j.cond = sync.NewCond(&j.mu)
@@ -685,10 +864,10 @@ func (j *Journal) addKids(p string, d int) {
 	}
 }
 
-// coalescible: a queued save that a newer change of its path may replace. A save made before the
-// latest barrier is kept, so the barrier still covers it.
+// coalescible: a queued save that a newer change of its path may replace. A save a barrier waits
+// for is kept, so the barrier still covers it.
 func (j *Journal) coalescible(r *jrec) bool {
-	return r != nil && r.Op == "w" && r.state == jQueued && (j.lastBar == nil || r.Seq > j.lastBar.Seq || j.lastBar.state >= jDone)
+	return r != nil && r.Op == "w" && r.state == jQueued && r.pin == 0
 }
 
 // setPend applies a new record to the local view. Call with j.mu held.
@@ -765,16 +944,40 @@ func (j *Journal) insert(r *jrec) {
 		}
 		j.recent[r.Path] = now
 	}
-	if r.Bar && r.Op == "mvd" {
-		j.lastBar = r
+	if r.Bar {
+		if r.dep = barrierDep(r); r.dep != nil {
+			for _, x := range j.order[j.head:] {
+				if x.Seq < r.Seq && x.state < jDone && r.dep(x) {
+					r.deps = append(r.deps, x)
+					x.pin++
+				}
+			}
+		}
+	}
+	// A record journaled before a barrier that is already queued (records are queued once written
+	// to the log, not always in seq order).
+	for _, b := range j.bars {
+		if b.Seq > r.Seq && b.dep != nil && b.dep(r) {
+			b.deps = append(b.deps, r)
+			r.pin++
+			if b.hot {
+				j.promote(r)
+			}
+		}
+	}
+	if r.Bar {
+		j.bars = append(j.bars, r)
 	}
 	j.count++
 	j.setPend(r)
+	if (r.Bar && r.Op == "mvd") || (!r.replay && (r.Op != "w" || r.Size <= hotMax) && !j.bursty(r.pid)) {
+		j.promote(r)
+	}
 	j.cond.Broadcast()
 }
 
-// startable: no earlier unfinished record shares a path with r, a barrier has nothing unfinished
-// before it, and a rename, delete or attribute change waits for pending folders above its path.
+// startable: no earlier unfinished record shares a path with r, a barrier's dependencies are
+// finished, and a rename, delete or attribute change waits for pending folders above its path.
 // Call with j.mu held.
 func (j *Journal) startable(r *jrec) bool {
 	for _, p := range r.paths() {
@@ -782,8 +985,21 @@ func (j *Journal) startable(r *jrec) bool {
 			return false
 		}
 	}
-	if r.Bar && j.order[j.head] != r {
+	if r.moving {
 		return false
+	}
+	if len(r.deps) > 0 {
+		k := 0
+		for _, x := range r.deps {
+			if x.state < jDone {
+				r.deps[k] = x
+				k++
+			}
+		}
+		clear(r.deps[k:])
+		if r.deps = r.deps[:k]; k > 0 {
+			return false
+		}
 	}
 	if r.Op == "mvd" || r.Op == "rm" || r.Op == "at" || r.Op == "sl" {
 		for c := parentOf(r.Path); c != "/"; c = parentOf(c) {
@@ -802,6 +1018,22 @@ func (j *Journal) finishLocked(r *jrec, st int) {
 	}
 	r.state = st
 	j.dropPend(r)
+	if st == jDone {
+		j.noteLanded(r)
+	}
+	if r.Bar {
+		for _, x := range r.deps {
+			x.pin--
+		}
+		r.deps = nil
+		for i, b := range j.bars {
+			if b == r {
+				j.bars = append(j.bars[:i:i], j.bars[i+1:]...)
+				break
+			}
+		}
+	}
+	r.bi = nil
 	for _, p := range r.paths() {
 		if j.gone[p] == r {
 			delete(j.gone, p)
@@ -852,12 +1084,31 @@ func (j *Journal) finishLocked(r *jrec, st int) {
 
 // overlay puts pending changes into a folder listing: new files and folders, and folders that exist
 // only because of them, and hides names deleted or renamed away here.
-func (j *Journal) overlay(dir string, ents map[string]*Meta) {
+// since is a mark() taken before the listing was fetched: changes of this computer that reached the
+// drive after it may be missing from the listing, so they are applied too.
+func (j *Journal) overlay(dir string, ents map[string]*Meta, since int64) {
 	if j == nil {
 		return
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	for name, l := range j.landed[dir] {
+		p := join(dir, name)
+		if l.gen <= since || j.pend[p] != nil || j.gone[p] != nil {
+			continue
+		}
+		switch r := l.r; {
+		case r.Op == "rm" || r.Op == "rd" || (r.Op == "mvd" && p == r.From):
+			delete(ents, name)
+		case r.up != nil:
+			c := *r.up
+			c.Data = nil
+			if r.Op == "sl" {
+				c.Data = []byte(r.Target)
+			}
+			ents[name] = &c
+		}
+	}
 	for p := range j.gone {
 		if parentOf(p) == dir && j.pend[p] == nil {
 			delete(ents, baseOf(p))
@@ -932,7 +1183,7 @@ func (j *Journal) write(n *node, p string) syscall.Errno {
 	size := st.Size()
 	j.mu.Lock()
 	j.seq++
-	r := &jrec{Seq: j.seq, Op: "w", Path: p, Size: size, At: time.Now().UnixMilli(), done: make(chan struct{})}
+	r := &jrec{Seq: j.seq, Op: "w", Path: p, Size: size, At: time.Now().UnixMilli(), done: make(chan struct{}), pid: n.wpid}
 	prev := j.pend[p]
 	j.mu.Unlock()
 	// The drive version this content started from.
@@ -1073,15 +1324,21 @@ func (j *Journal) moveLocal(from, to string, dstBase int64) (bool, error) {
 	}
 	j.seq++
 	mv := &jrec{Seq: j.seq, Op: "mv", Ref: r.Seq, Path: to, Base: dstBase}
+	// Once the mv record is in the log, a replay sends this save to the new name, so it must not
+	// start to the old one meanwhile.
+	r.moving = true
 	j.mu.Unlock()
 	j.transit.Add(1)
 	defer j.transit.Add(-1)
-	if err := j.appendW(mv, j.closeSync, true); err != nil {
-		return true, err
-	}
+	err := j.appendW(mv, j.closeSync, true)
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if r.state != jQueued { // started meanwhile (fsync elsewhere): it's on its way to the old name
+	r.moving = false
+	j.cond.Broadcast()
+	if err != nil {
+		return true, err
+	}
+	if r.state != jQueued { // replaced or deleted meanwhile
 		return false, nil
 	}
 	if len(j.chain[from]) != 1 {
@@ -1118,6 +1375,7 @@ func (j *Journal) cancel(p string) (localOnly bool) {
 		}
 		if r.state == jInflight {
 			r.urgent = true
+			j.promote(r)
 			ch := r.done
 			j.mu.Unlock()
 			<-ch
@@ -1142,7 +1400,7 @@ func (j *Journal) cancel(p string) (localOnly bool) {
 
 // unlink records a delete of p. A file that exists only in the journal is dropped and its delete never
 // reaches the drive; otherwise a delete record follows the pending changes of p.
-func (j *Journal) unlink(p string) error {
+func (j *Journal) unlink(p string, pid uint32) error {
 	j.mu.Lock()
 	if r := j.pend[p]; r != nil && r.Op == "w" && r.state == jQueued && r.ID == 0 && r.Base == 0 && len(j.chain[p]) == 1 {
 		j.finishLocked(r, jCancelled)
@@ -1152,7 +1410,7 @@ func (j *Journal) unlink(p string) error {
 		return j.appendW(x, !r.Mem, true) // its data file is removed: the cancel must not be lost
 	}
 	j.seq++
-	rm := &jrec{Seq: j.seq, Op: "rm", Path: p, At: time.Now().UnixMilli(), done: make(chan struct{})}
+	rm := &jrec{Seq: j.seq, Op: "rm", Path: p, At: time.Now().UnixMilli(), done: make(chan struct{}), pid: pid}
 	j.insert(rm)
 	j.mu.Unlock()
 	return j.appendW(rm, false, true)
@@ -1162,10 +1420,10 @@ func (j *Journal) unlink(p string) error {
 // drive's rename follows the pending changes of both paths. With bar, it also waits for every
 // change made before it (a lock file renamed into place: another computer must not see a ref or
 // index before the files it names, and sees the lock held until then).
-func (j *Journal) rename(from, to string, src *Meta, bar bool) (*Meta, error) {
+func (j *Journal) rename(from, to string, src *Meta, bar bool, pid uint32) (*Meta, error) {
 	j.mu.Lock()
 	j.seq++
-	r := &jrec{Seq: j.seq, Op: "mvd", Path: to, From: from, Bar: bar, At: time.Now().UnixMilli(), done: make(chan struct{})}
+	r := &jrec{Seq: j.seq, Op: "mvd", Path: to, From: from, Bar: bar, At: time.Now().UnixMilli(), done: make(chan struct{}), pid: pid}
 	c := *src
 	c.Data = nil
 	r.srcM = &c
@@ -1200,10 +1458,10 @@ func (j *Journal) rename(from, to string, src *Meta, bar bool) (*Meta, error) {
 }
 
 // mkdir records a new folder.
-func (j *Journal) mkdir(p string, mode uint32) *Meta {
+func (j *Journal) mkdir(p string, mode uint32, pid uint32) *Meta {
 	j.mu.Lock()
 	j.seq++
-	r := &jrec{Seq: j.seq, Op: "md", Path: p, Mode: &mode, At: time.Now().UnixMilli(), done: make(chan struct{})}
+	r := &jrec{Seq: j.seq, Op: "md", Path: p, Mode: &mode, At: time.Now().UnixMilli(), done: make(chan struct{}), pid: pid}
 	r.meta = j.metaOf(r)
 	j.insert(r)
 	j.mu.Unlock()
@@ -1322,6 +1580,7 @@ func (j *Journal) waitPath(p string) {
 		}
 		for _, x := range l {
 			x.urgent = true
+			j.promote(x)
 		}
 		r := l[len(l)-1]
 		j.cond.Broadcast()
@@ -1344,6 +1603,7 @@ func (j *Journal) waitUnder(dir string) {
 		for _, r := range j.order[j.head:] {
 			if (r.state == jQueued || r.state == jInflight) && (dir == "/" || under(r.Path, dir) || (r.From != "" && under(r.From, dir))) {
 				r.urgent = true
+				j.promote(r)
 				w = r // wait for the latest; most earlier ones are done by then
 			}
 		}
@@ -1360,16 +1620,29 @@ func (j *Journal) waitUnder(dir string) {
 
 func under(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }
 
-// waitBefore waits for every write journaled so far (a barrier).
-func (j *Journal) waitBefore() {
+// waitDeps waits for the records a lock file renamed from `from` to `to` depends on (see
+// barrierDep), for a rename that goes to the drive at once instead of through the journal.
+func (j *Journal) waitDeps(from, to string) {
 	if j == nil {
 		return
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	s := j.seq
-	for j.head < len(j.order) && j.order[j.head].Seq <= s {
-		ch := j.order[j.head].done
+	dep := barrierDep(&jrec{Op: "mvd", From: from, Path: to})
+	if dep == nil {
+		return
+	}
+	var wait []*jrec
+	for _, r := range j.order[j.head:] {
+		if r.state < jDone && dep(r) {
+			r.urgent = true
+			j.promote(r)
+			wait = append(wait, r)
+		}
+	}
+	j.cond.Broadcast()
+	for _, r := range wait {
+		ch := r.done
 		j.mu.Unlock()
 		<-ch
 		j.mu.Lock()
@@ -1395,50 +1668,31 @@ func (j *Journal) run() {
 		started := false
 		now := time.Now().UnixMilli()
 		if time.Now().After(j.pause) {
-			// In order; urgent records (someone waits for them) skip the linger. The scan stops as
-			// soon as nothing more can start, so it stays short while uploads are the bottleneck.
+			// Hot records first, with slots that bulk records can't fill.
+			k := 0
+			for _, r := range j.hotQ {
+				if r.state >= jDone {
+					continue
+				}
+				j.hotQ[k] = r
+				k++
+				if r.state == jQueued && j.startable(r) && j.admit(r, now, true) {
+					started = true
+				}
+			}
+			clear(j.hotQ[k:])
+			j.hotQ = j.hotQ[:k]
+			// Then in order; urgent records (someone waits for them) skip the linger. The scan
+			// stops as soon as nothing more can start, so it stays short while uploads are the
+			// bottleneck.
 			for _, r := range j.order[j.head:] {
 				smallFull := j.nInline >= 2000 || j.inBytes >= 32<<20
 				if smallFull && j.nBig >= 4 && j.nOps >= 16 {
 					break
 				}
-				if r.state != jQueued || !j.startable(r) {
-					continue
-				}
-				if r.Op != "w" {
-					if r.Op != "md" {
-						if j.nOps >= 16 {
-							continue
-						}
-						j.nOps++
-					}
-					r.state = jInflight
-					j.busy[r.Path] = r
-					go j.send(r)
+				if r.state == jQueued && j.startable(r) && j.admit(r, now, false) {
 					started = true
-					continue
 				}
-				if !r.urgent && now-r.At < r.linger && j.count < 2000 {
-					// A moment's wait lets a file saved twice in a row (or created empty and
-					// then written) upload once, and lets more files share a batch.
-					continue
-				}
-				if r.Size <= inlineMax {
-					if j.nInline >= 2000 || j.inBytes+r.Size > 32<<20 {
-						continue
-					}
-					j.nInline++
-					j.inBytes += r.Size
-				} else {
-					if j.nBig >= 4 {
-						continue
-					}
-					j.nBig++
-				}
-				r.state = jInflight
-				j.busy[r.Path] = r
-				go j.send(r)
-				started = true
 			}
 		}
 		// At most one scan every few milliseconds: closes and uploads wake the uploader many
@@ -1452,6 +1706,43 @@ func (j *Journal) run() {
 	}
 }
 
+// admit starts r if a slot is free: up to 16 renames, deletes and attribute changes, 2000 small
+// saves (32 MB) and 4 big ones at a time, and for hot records a further 8, 400 (8 MB) and 2.
+// Call with j.mu held.
+func (j *Journal) admit(r *jrec, now int64, hot bool) bool {
+	ops, nIn, inB, big := 16, 2000, int64(32<<20), 4
+	if hot {
+		ops, nIn, inB, big = 24, 2400, 40<<20, 6
+	}
+	switch {
+	case r.Op == "md":
+	case r.Op != "w":
+		if j.nOps >= ops {
+			return false
+		}
+		j.nOps++
+	case !r.urgent && now-r.At < r.linger && j.count < 2000:
+		// A moment's wait lets a file saved twice in a row (or created empty and then written)
+		// upload once, and lets more files share a batch.
+		return false
+	case r.Size <= inlineMax:
+		if j.nInline >= nIn || j.inBytes+r.Size > inB {
+			return false
+		}
+		j.nInline++
+		j.inBytes += r.Size
+	default:
+		if j.nBig >= big {
+			return false
+		}
+		j.nBig++
+	}
+	r.state = jInflight
+	j.busy[r.Path] = r
+	go j.send(r)
+	return true
+}
+
 // sendOp sends a folder, rename, delete or attribute record.
 func (j *Journal) sendOp(r *jrec) {
 	var m *Meta
@@ -1462,7 +1753,7 @@ func (j *Journal) sendOp(r *jrec) {
 		if r.Mode != nil {
 			hdr["mode"] = *r.Mode
 		}
-		j.f.batch.add(&bItem{hdr: hdr, after: func(m *Meta, err error) { go j.result(r, m, err, nil) }})
+		j.addItem(r, &bItem{hdr: hdr, after: func(m *Meta, err error) { go j.result(r, m, err, nil) }})
 		return
 	case "mvd":
 		m, err = j.f.api.meta("POST", "mv", url.Values{"path": {r.From}, "to": {r.Path}}, nil)
@@ -1526,6 +1817,9 @@ func (j *Journal) opResult(r *jrec, m *Meta, err error) {
 			delete(j.own, r.Path)
 		}
 	}
+	if err == nil {
+		r.up = m
+	}
 	latest := j.pend[r.Path] == r
 	j.finishLocked(r, jDone)
 	j.seq++
@@ -1560,6 +1854,15 @@ func (j *Journal) opResult(r *jrec, m *Meta, err error) {
 			}
 		})
 	}
+}
+
+// addItem queues r's batch item, ahead of bulk items when r is hot or urgent.
+func (j *Journal) addItem(r *jrec, it *bItem) {
+	j.mu.Lock()
+	it.pri = r.hot || r.urgent
+	r.bi = it
+	j.mu.Unlock()
+	j.f.batch.add(it)
 }
 
 func (j *Journal) send(r *jrec) {
@@ -1603,7 +1906,7 @@ func (j *Journal) send(r *jrec) {
 			return
 		}
 		hdr["f"] = map[string]any{"len": len(b)}
-		j.f.batch.add(&bItem{hdr: hdr, data: b, after: func(m *Meta, err error) { go j.result(r, m, err, b) }})
+		j.addItem(r, &bItem{hdr: hdr, data: b, after: func(m *Meta, err error) { go j.result(r, m, err, b) }})
 		return
 	}
 	df, err := os.Open(r.data(j))
@@ -1620,6 +1923,7 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 	var ae *apiErr
 	isApi := errors.As(err, &ae)
 	j.mu.Lock()
+	r.bi = nil
 	if r.Op != "w" {
 		j.opResult(r, m, err)
 		return
