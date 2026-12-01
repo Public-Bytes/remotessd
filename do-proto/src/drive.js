@@ -82,6 +82,14 @@ const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart
 export const badPath = (p) => typeof p !== "string" || p.includes("\0") || p.split("/").some((s) => s === "." || s === "..");
 const CREATES = new Set(["commit", "mkdir", "symlink", "mknod", "revert", "undelete"]);
 const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime";
+// A client may name the inode number of an entry it creates, so the number it showed while the entry was
+// pending stays the same after the upload and on its next start (git compares inode numbers and ctime in
+// its index). Clients show id + 1 as an entry's inode number, so the entry takes the id ino - 1 when that id
+// is free: a primary key lookup, with no column or index that every new entry would write. Accepted only in
+// the range clients pick from (ids the drive hands out stay far below it) and below 2^53 (JSON numbers).
+const INO_MIN = 2 ** 48;
+const okIno = (n) => Number.isSafeInteger(n) && n > INO_MIN ? n : 0;
+const okTime = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
 // A packed small file is still inline to clients: its pack reference stays internal.
 const meta = (r) => r && { ...r, chunks: r.inline ? [] : JSON.parse(r.chunks), inline: !!r.inline };
 const b64 = (b) => Buffer.from(b).toString("base64");
@@ -245,12 +253,12 @@ export class RemotessdDrive extends DurableObject {
       case "tree": return this.tree(a.path, a.after, a.limit, a.data);
       case "batch": return this.batch(a.items, a.by);
       case "commit": return this.save(a.path, a.f, a);
-      case "mkdir": return this.mkdir(a.path, a.mode, a.cid);
-      case "symlink": return this.symlink(a.path, a.target, a.cid);
+      case "mkdir": return this.mkdir(a.path, a.mode, a.cid, false, a.ino);
+      case "symlink": return this.symlink(a.path, a.target, a.cid, a);
       case "mknod": return this.mknod(a.path, a.kind, a.mode, a.rdev, a.cid);
       case "rm": return this.remove(a.path, a.ifVersion, a.cid, a.by);
       case "rmdir": return this.rmdir(a.path, a.cid);
-      case "mv": return this.rename(a.path, a.to, a.cid, a.by);
+      case "mv": return this.rename(a.path, a.to, a.cid, a.by, a.ctime);
       case "attr": return this.attr(a.path, a);
       case "restore": return this.restore(a.t);
       case "versions": return this.versions(a.path, a.limit, a.before);
@@ -406,8 +414,8 @@ export class RemotessdDrive extends DurableObject {
   // Several changes in one request, applied in order. Each item gets its own result (one failing
   // item does not undo the others). Every item's SQLite writes happen in this one synchronous
   // call, so they are committed together and the response leaves only after they are durable.
-  // Items: { op: "commit", path, ifVersion, mode, mtime, f: { size, data, hash } | { size, chunks } }
-  //        { op: "mkdir", path, mode } (succeeds if the folder already exists, like mkdir -p)
+  // Items: { op: "commit", path, ifVersion, mode, mtime, ctime, ino, f: { size, data, hash } | { size, chunks } }
+  //        { op: "mkdir", path, mode, ino } (succeeds if the folder already exists, like mkdir -p)
   // A commit item with `merge` whose base is out of date waits for its merge (which may read R2), so
   // other requests can run between such items.
   async batch(items, by) {
@@ -425,13 +433,13 @@ export class RemotessdDrive extends DurableObject {
       try {
         if (badPath(path)) r = err(400, "EINVAL", { error: "a path may not contain . or .. as a name, or a NUL" });
         else if (it.op === "commit") {
-          const o = { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, cid: it.cid, replace: it.replace, merge: it.merge, by };
+          const o = { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, ctime: it.ctime, ino: it.ino, cid: it.cid, replace: it.replace, merge: it.merge, by };
           r = this.needsMerge(path, o) ? await this.save(path, it.f, o) : this.ctx.storage.transactionSync(() => this.commit(path, it.f, o));
         }
         else if (it.op === "mkdir") {
           const cur = this.q("SELECT kind FROM files WHERE path=?", path)[0];
           if (cur && cur.kind === "d") { if (it.mode != null) this.q("UPDATE files SET mode=? WHERE path=?", it.mode, path); r = { status: 200, ...this.row(path) }; }
-          else r = this.ctx.storage.transactionSync(() => this.mkdir(path, it.mode, it.cid, true));
+          else r = this.ctx.storage.transactionSync(() => this.mkdir(path, it.mode, it.cid, true, it.ino));
         } else r = err(400, "EINVAL");
       } catch (e) { r = err(500, "EIO", { error: String(e).slice(0, 200) }); }
       results.push(r);
@@ -485,7 +493,9 @@ export class RemotessdDrive extends DurableObject {
   // new id, as rename(2) gives it a new inode. Other clients then see a new file instead of the old
   // one changing under readers that have it open.
   // by: key id of the saver; how: 'merge' or 'restore' for a version the drive made.
-  commit(path, f, { ifVersion, mode, mtime, atime, cid, replace, by, how } = {}) {
+  // ctime, ino: what the saving client showed for this file (see okIno); ctime is ignored for a merge,
+  // which makes content nobody saved.
+  commit(path, f, { ifVersion, mode, mtime, atime, ctime, ino, cid, replace, by, how } = {}) {
     if (path === "/") return err(400, "EISDIR");
     const cur = this.q("SELECT version,kind,mode,size,length(data) AS dl FROM files WHERE path=?", path)[0];
     if (cur && cur.kind === "d") return err(400, "EISDIR");
@@ -510,10 +520,11 @@ export class RemotessdDrive extends DurableObject {
     const version = (cur ? have : Math.max(0, this.q("SELECT MAX(version) AS v FROM versions WHERE path=?", path)[0].v || 0)) + 1;
     const inline = f.data ? 1 : 0;
     const m = mode != null ? mode : cur ? cur.mode : 0o644;
-    const vals = [m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now, now, Number(atime) || 0, now, by || null, cid || null, how || null, now];
-    // An existing entry is updated in place (no index changes); a new one gets the next id.
+    const vals = [m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now,
+      (how !== "merge" && okTime(ctime)) || now, Number(atime) || 0, now, by || null, cid || null, how || null, now];
+    // An existing entry is updated in place (no index changes); a new one gets the client's inode number or the next id.
     if (cur && !replace) this.q("UPDATE files SET kind='f',mode=?,size=?,version=?,chunks=?,hash=?,inline=?,data=?,mtime=?,ctime=?,atime=?,saved=?,by=?,cid=?,how=?,used=? WHERE path=?", ...vals, path);
-    else this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how,used) VALUES(?,?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", this.newId("idnext"), path, parentOf(path), ...vals);
+    else this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how,used) VALUES(?,?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", this.entryId(ino), path, parentOf(path), ...vals);
     if (inline) this.armOffload();
     this.billed(f.size - (cur && cur.kind === "f" ? cur.size : 0));
     if (!cur) this.touch(parentOf(path), now);
@@ -951,25 +962,28 @@ export class RemotessdDrive extends DurableObject {
     }
     return { status: 200, expired, freed, marked, young, deleted, more: expired >= 10000 || dead.length >= 1000 };
   }
-  mkdir(path, mode, cid, parents) {
+  // The id of a new entry: from the client's inode number (see okIno) unless another entry has it, else the next id.
+  entryId(ino) { const n = okIno(Number(ino)); return n && !this.q("SELECT 1 FROM files WHERE id=?", n - 1).length ? n - 1 : this.newId("idnext"); }
+  mkdir(path, mode, cid, parents, ino) {
     const full = this.full(); if (full) return full;
     if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const p = parentOf(path);
     if (parents) { const e = this.ensureParents(path); if (e) return err(400, e); }
     else if (p !== "/") { const r = this.q("SELECT kind FROM files WHERE path=?", p)[0]; if (!r) return err(404, "ENOENT"); if (r.kind !== "d") return err(400, "ENOTDIR"); }
     const now = this.now();
-    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,mtime,ctime) VALUES(?,?,?,'d',?,0,1,'[]',?,?)", this.newId("idnext"), path, p, mode ?? 0o755, now, now);
+    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,mtime,ctime) VALUES(?,?,?,'d',?,0,1,'[]',?,?)", this.entryId(ino), path, p, mode ?? 0o755, now, now);
     this.touch(p, now);
     this.emit({ type: "mkdir", path, c: cid });
     return { status: 200, ...this.row(path) };
   }
-  symlink(path, target, cid) {
+  symlink(path, target, cid, { ino, mtime, ctime } = {}) {
     const full = this.full(); if (full) return full;
     if (this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const e = this.ensureParents(path); if (e) return err(400, e);
     const data = new TextEncoder().encode(target);
     const now = Date.now();
-    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,inline,data,mtime,ctime) VALUES(?,?,?,'l',511,?,1,'[]',1,?,?,?)", this.newId("idnext"), path, parentOf(path), data.length, data, now, now);
+    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,inline,data,mtime,ctime) VALUES(?,?,?,'l',511,?,1,'[]',1,?,?,?)",
+      this.entryId(ino), path, parentOf(path), data.length, data, okTime(mtime) || now, okTime(ctime) || now);
     this.touch(parentOf(path), now);
     this.emit({ type: "symlink", path, c: cid });
     return { status: 200, ...this.row(path) };
@@ -1016,7 +1030,7 @@ export class RemotessdDrive extends DurableObject {
   }
   // Atomic rename of a file, symlink or whole directory. Replaces an existing target the way
   // rename(2) does: a file over a file, or a directory over an empty directory.
-  rename(from, to, cid, by) {
+  rename(from, to, cid, by, ctime) {
     if (from === to) return { status: 200, ok: true, moved: 0 };
     if (to.startsWith(from + "/")) return err(400, "EINVAL");
     const src = this.q("SELECT kind FROM files WHERE path=?", from)[0];
@@ -1039,7 +1053,7 @@ export class RemotessdDrive extends DurableObject {
     // A file's history moves with it.
     this.q("UPDATE versions SET path=? WHERE path=?", to, from);
     if (src.kind === "d") this.q("UPDATE versions SET path=?||substr(path,?) WHERE path>? AND path<?", to, from.length + 1, from + "/", from + "0");
-    this.q("UPDATE files SET path=?,parent=?,ctime=? WHERE path=?", to, p, now, from);
+    this.q("UPDATE files SET path=?,parent=?,ctime=? WHERE path=?", to, p, okTime(ctime) || now, from);
     this.touch(parentOf(from), now);
     if (p !== parentOf(from)) this.touch(p, now);
     let moved = 1;
@@ -1054,10 +1068,10 @@ export class RemotessdDrive extends DurableObject {
     this.emit({ type: "rename", path: from, to, dir: src.kind === "d", c: cid });
     return { status: 200, ok: true, moved, ...this.row(to) };
   }
-  attr(path, { mode, mtime, atime, cid }) {
+  attr(path, { mode, mtime, atime, ctime, cid }) {
     const cur = this.row(path);
     if (!cur || path === "/") return err(404, "ENOENT");
-    this.q("UPDATE files SET mode=?,mtime=?,atime=?,ctime=? WHERE path=?", mode ?? cur.mode, mtime ?? cur.mtime, atime ?? cur.atime, Date.now(), path);
+    this.q("UPDATE files SET mode=?,mtime=?,atime=?,ctime=? WHERE path=?", mode ?? cur.mode, mtime ?? cur.mtime, atime ?? cur.atime, okTime(ctime) || Date.now(), path);
     this.emit({ type: "attr", path, c: cid });
     return { status: 200, ...this.row(path) };
   }
@@ -1205,7 +1219,8 @@ export default {
     // (text, edits apart) or replaces it (last save wins). ifVersion=N instead refuses the save.
     const base = num(u.searchParams.get("base"));
     const a = { path, cid, drive, ifVersion: base ?? num(u.searchParams.get("ifVersion")), merge: base != null || undefined,
-      mode: num(u.searchParams.get("mode")), mtime: num(u.searchParams.get("mtime")), atime: num(u.searchParams.get("atime")) };
+      mode: num(u.searchParams.get("mode")), mtime: num(u.searchParams.get("mtime")), atime: num(u.searchParams.get("atime")),
+      ctime: num(u.searchParams.get("ctime")), ino: num(u.searchParams.get("ino")) };
     switch (op) {
       case "watch": {
         if (req.headers.get("upgrade") !== "websocket") return new Response("need websocket", { status: 426 });

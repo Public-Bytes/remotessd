@@ -120,6 +120,7 @@ type jrec struct {
 	Bar    bool    `json:"bar,omitempty"`  // starts only after the earlier records it depends on (deps)
 	Src    *Meta   `json:"src,omitempty"`  // mvd: the file being moved, as it was at the rename
 	Atime  int64   `json:"atime,omitempty"`
+	Ctime  int64   `json:"ctime,omitempty"` // w: the ctime shown for the save, kept on the drive
 	Target string  `json:"target,omitempty"` // sl: the symlink's target
 
 	srcM   *Meta // mvd: the source, possibly itself still in the journal (for reads)
@@ -508,6 +509,9 @@ func (j *Journal) replay() error {
 					if r.Atime != 0 {
 						w.Atime = r.Atime
 					}
+					if r.Ctime != 0 {
+						w.Ctime = r.Ctime
+					}
 				}
 			case "mv":
 				w := live[r.Ref]
@@ -544,7 +548,6 @@ func (j *Journal) replay() error {
 		if r.Op != "w" {
 			r.state = jQueued
 			r.done = make(chan struct{})
-			r.Ino = 0
 			r.replay = true
 			if r.Op == "mvd" {
 				r.srcM = r.Src
@@ -568,8 +571,7 @@ func (j *Journal) replay() error {
 		keep[strconv.FormatInt(r.Seq, 10)] = true
 		r.state = jQueued
 		r.done = make(chan struct{})
-		r.Ino = 0 // inode numbers of the last run mean nothing now
-		r.replay = true
+		r.replay = true // its inode number stays: the drive keeps it (newIno)
 		r.meta = j.metaOf(r)
 		j.insert(r)
 	}
@@ -799,7 +801,7 @@ func (j *Journal) metaOf(r *jrec) *Meta {
 			m.Mode = *r.Mode
 		}
 		if r.Ino == 0 {
-			r.Ino = tmpInoStart + j.f.tmpIno.Add(1)
+			r.Ino = newIno()
 		}
 		m.tmpIno = r.Ino
 		return m
@@ -811,26 +813,30 @@ func (j *Journal) metaOf(r *jrec) *Meta {
 			m = *r.Src
 		}
 		m.Path, m.pr, m.Data = r.Path, r, nil
+		m.Ctime = r.At
 		if m.ID == 0 && m.tmpIno == 0 {
-			m.tmpIno = tmpInoStart + j.f.tmpIno.Add(1)
+			m.tmpIno = newIno()
 		}
 		return &m
 	case "sl":
 		if r.Ino == 0 {
-			r.Ino = tmpInoStart + j.f.tmpIno.Add(1)
+			r.Ino = newIno()
 		}
 		return &Meta{Path: r.Path, Kind: "l", Mode: 0o777, Size: int64(len(r.Target)), Data: []byte(r.Target), Mtime: r.At, Ctime: r.At, Version: 1, tmpIno: r.Ino, pr: r}
 	case "rm", "at", "rd":
 		return nil
 	}
-	m := &Meta{ID: r.ID, Path: r.Path, Kind: "f", Mode: 0o644, Size: r.Size, Mtime: r.Mtime, Ctime: r.At, pr: r}
+	m := &Meta{ID: r.ID, Path: r.Path, Kind: "f", Mode: 0o644, Size: r.Size, Mtime: r.Mtime, Ctime: r.Ctime, pr: r}
+	if m.Ctime == 0 {
+		m.Ctime = r.At
+	}
 	if r.Mode != nil {
 		m.Mode = *r.Mode
 	}
 	if r.ID == 0 {
 		m.tmpIno = r.Ino
 		if m.tmpIno == 0 {
-			m.tmpIno = tmpInoStart + j.f.tmpIno.Add(1)
+			m.tmpIno = newIno()
 			r.Ino = m.tmpIno
 		}
 	}
@@ -1129,7 +1135,10 @@ func (j *Journal) overlay(dir string, ents map[string]*Meta, since int64) {
 var dirInos sync.Map
 
 func (j *Journal) dirIno(p string) uint64 {
-	v, _ := dirInos.LoadOrStore(p, tmpInoStart+j.f.tmpIno.Add(1))
+	if v, ok := dirInos.Load(p); ok {
+		return v.(uint64)
+	}
+	v, _ := dirInos.LoadOrStore(p, newIno())
 	return v.(uint64)
 }
 
@@ -1225,6 +1234,9 @@ func (j *Journal) write(n *node, p string) syscall.Errno {
 		r.Mode = &md
 	}
 	r.Mtime = st.ModTime().UnixMilli()
+	// The ctime localMeta showed while the file was open: it stays the same once uploaded, or git
+	// would take every file it just wrote for changed.
+	r.Ctime = max(r.Mtime, n.pendCtime)
 	if n.pendMtime != nil {
 		r.Mtime = *n.pendMtime
 	}
@@ -1450,7 +1462,7 @@ func (j *Journal) rename(from, to string, src *Meta, bar bool, pid uint32) (*Met
 	if r.meta.ID == 0 {
 		r.meta.tmpIno = src.tmpIno // the kernel keeps the same inode
 		if r.meta.tmpIno == 0 {
-			r.meta.tmpIno = tmpInoStart + j.f.tmpIno.Add(1)
+			r.meta.tmpIno = newIno()
 		}
 	}
 	j.insert(r)
@@ -1518,7 +1530,8 @@ func (j *Journal) attr(p string, cur *Meta, mode *uint32, mtime, atime int64) *M
 	defer j.mu.Unlock()
 	j.seq++
 	if r := j.pend[p]; r != nil && (r.Op == "w" || r.Op == "md") && r.state == jQueued {
-		a := &jrec{Seq: j.seq, Op: "a", Ref: r.Seq, Mode: mode, Mtime: mtime, Atime: atime}
+		a := &jrec{Seq: j.seq, Op: "a", Ref: r.Seq, Mode: mode, Mtime: mtime, Atime: atime, Ctime: time.Now().UnixMilli()}
+		r.Ctime = a.Ctime
 		if mode != nil {
 			r.Mode = mode
 		}
@@ -1538,7 +1551,7 @@ func (j *Journal) attr(p string, cur *Meta, mode *uint32, mtime, atime int64) *M
 		if atime != 0 {
 			m.Atime = atime
 		}
-		m.Ctime = time.Now().UnixMilli()
+		m.Ctime = a.Ctime
 		r.meta = &m
 		go j.append(a, false)
 		return &m
@@ -1556,7 +1569,7 @@ func (j *Journal) attr(p string, cur *Meta, mode *uint32, mtime, atime int64) *M
 	if atime != 0 {
 		m.Atime = atime
 	}
-	m.Ctime = time.Now().UnixMilli()
+	m.Ctime = r.At // sent with the record, so the drive keeps the ctime shown here
 	if pr := j.pend[p]; pr != nil {
 		c := *pr.meta
 		c.Mode, c.Mtime, c.Atime, c.Ctime = m.Mode, m.Mtime, m.Atime, m.Ctime
@@ -1753,21 +1766,28 @@ func (j *Journal) sendOp(r *jrec) {
 	switch r.Op {
 	case "md":
 		hdr := map[string]any{"op": "mkdir", "path": r.Path}
+		if r.Ino >= tmpInoStart {
+			hdr["ino"] = r.Ino
+		}
 		if r.Mode != nil {
 			hdr["mode"] = *r.Mode
 		}
 		j.addItem(r, &bItem{hdr: hdr, after: func(m *Meta, err error) { go j.result(r, m, err, nil) }})
 		return
 	case "mvd":
-		m, err = j.f.api.meta("POST", "mv", url.Values{"path": {r.From}, "to": {r.Path}}, nil)
+		m, err = j.f.api.meta("POST", "mv", url.Values{"path": {r.From}, "to": {r.Path}, "ctime": {strconv.FormatInt(r.At, 10)}}, nil)
 	case "rm":
 		_, err = j.f.api.meta("POST", "rm", url.Values{"path": {r.Path}}, nil)
 	case "rd":
 		_, err = j.f.api.meta("POST", "rmdir", url.Values{"path": {r.Path}}, nil)
 	case "sl":
-		m, err = j.f.api.meta("POST", "symlink", url.Values{"path": {r.Path}, "target": {r.Target}}, nil)
+		q := url.Values{"path": {r.Path}, "target": {r.Target}, "mtime": {strconv.FormatInt(r.At, 10)}, "ctime": {strconv.FormatInt(r.At, 10)}}
+		if r.Ino >= tmpInoStart {
+			q.Set("ino", strconv.FormatUint(r.Ino, 10))
+		}
+		m, err = j.f.api.meta("POST", "symlink", q, nil)
 	case "at":
-		q := url.Values{"path": {r.Path}}
+		q := url.Values{"path": {r.Path}, "ctime": {strconv.FormatInt(r.At, 10)}}
 		if r.Mode != nil {
 			q.Set("mode", strconv.Itoa(int(*r.Mode)))
 		}
@@ -1876,6 +1896,12 @@ func (j *Journal) send(r *jrec) {
 	j.mu.Lock()
 	p := r.Path
 	hdr := map[string]any{"op": "commit", "path": p, "mtime": r.Mtime}
+	if r.Ctime != 0 {
+		hdr["ctime"] = r.Ctime
+	}
+	if r.ID == 0 && r.Ino >= tmpInoStart {
+		hdr["ino"] = r.Ino
+	}
 	if r.Atime != 0 {
 		hdr["atime"] = r.Atime
 	}

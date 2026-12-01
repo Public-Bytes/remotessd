@@ -7,6 +7,8 @@
 #   requests   network requests the mount made (mount only)
 #   up, down   request and response body bytes the mount sent and received, after compression (mount only)
 #   load       1-minute load average before / at finish / after upload
+# The mount's full counters for each step, with the time spent per FUSE request (fuseMs), are kept in
+# WORK/bench-<tag>-<step>-stats.json.
 #   usage: bench.sh mount|local [tag]
 #   BENCH_REPO   repository (default: https://github.com/microsoft/TypeScript.git, about 75k files with node_modules)
 #   LOCAL_DIR    local folder for "local" (default: WORK/bench-local)
@@ -27,7 +29,8 @@ step() {
   f=$(since "$s"); l1=$(cut -d' ' -f1 /proc/loadavg)
   if [ "$WHERE" = mount ]; then
     drain "$CACHE_A" 3000s > /dev/null; up=$(since "$s")
-    read -r req by < <(st 0 | python3 -c 'import json,sys; s=json.load(sys.stdin); m=s["misc"]; print(s["netTotal"], m.get("bytesUp", 0), m.get("bytesDown", 0))')
+    st 0 > "$WORK/bench-$TAG-$name-stats.json"
+    read -r req by < <(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); m=s["misc"]; print(s["netTotal"], m.get("bytesUp", 0), m.get("bytesDown", 0))' "$WORK/bench-$TAG-$name-stats.json")
   fi
   l2=$(cut -d' ' -f1 /proc/loadavg)
   echo "$WHERE $TAG $name rc=$rc finish=${f}s uploaded=${up}s requests=$req up=${by% *} down=${by#* } load=$l0/$l1/$l2" | tee -a "$RESULTS"

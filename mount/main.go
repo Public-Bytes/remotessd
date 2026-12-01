@@ -21,6 +21,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -53,7 +54,7 @@ import (
 const (
 	inlineMax   = 64 << 10
 	readAhead   = 16 // chunks (about 1 MB each)
-	tmpInoStart = 1 << 48
+	tmpInoStart = 1 << 48 // inode numbers from here up are chosen by clients (see newIno)
 	nameMax     = 255
 	// A file's chunk list is one SQLite row on the drive, which caps a file at about 100 GB.
 	maxFileSize = 64 << 30
@@ -696,7 +697,6 @@ type FS struct {
 	lastKnown map[string]map[string]*Meta
 	offline   atomic.Bool
 
-	tmpIno   atomic.Uint64
 	inflight sync.Map // content name -> chan struct{}
 	alias    sync.Map // drive id -> inode number a file created here got before its first upload
 
@@ -1824,6 +1824,16 @@ func typeBits(kind string) uint32 {
 	return syscall.S_IFREG
 }
 
+// newIno picks the inode number of a file or folder created here. It is random rather than counted
+// so that it can stay the file's number on the drive (the drive gives the entry the id ino-1, and
+// ino(m) is id+1) without clashing with numbers other clients picked, and below 2^53 so it survives
+// JSON numbers in the drive's JavaScript.
+func newIno() uint64 {
+	var b [8]byte
+	rand.Read(b[:])
+	return 1<<52 | binary.LittleEndian.Uint64(b[:])&(1<<52-1)
+}
+
 func (f *FS) ino(m *Meta) uint64 {
 	if m.ID == 0 && m.tmpIno != 0 {
 		return m.tmpIno
@@ -2103,10 +2113,10 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 		} else if e != syscall.ENOENT {
 			return nil, e
 		}
-		m = &Meta{Path: p, Kind: "d", Mode: md, Mtime: time.Now().UnixMilli(), Version: 1, tmpIno: tmpInoStart + n.f.tmpIno.Add(1)}
+		m = &Meta{Path: p, Kind: "d", Mode: md, Mtime: time.Now().UnixMilli(), Version: 1, tmpIno: newIno()}
 		tmp := m
 		n.f.setEntry(p, m)
-		n.f.batch.add(&bItem{hdr: map[string]any{"op": "mkdir", "path": p, "mode": md}, after: func(r *Meta, err error) {
+		n.f.batch.add(&bItem{hdr: map[string]any{"op": "mkdir", "path": p, "mode": md, "ino": tmp.tmpIno}, after: func(r *Meta, err error) {
 			if err != nil {
 				log.Printf("mkdir %s: %v", p, err)
 				n.f.mu.Lock()
@@ -2557,7 +2567,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 			return nil, nil, 0, toErrno(err)
 		}
 	} else {
-		m = &Meta{Kind: "f", Mode: mode & 0o7777, Mtime: time.Now().UnixMilli(), tmpIno: tmpInoStart + n.f.tmpIno.Add(1)}
+		m = &Meta{Kind: "f", Mode: mode & 0o7777, Mtime: time.Now().UnixMilli(), tmpIno: newIno()}
 		created = true
 	}
 	n.f.setEntry(p, m)
@@ -2709,6 +2719,10 @@ func (n *node) upload() syscall.Errno {
 	if n.excl {
 		hdr["ifVersion"] = 0
 	}
+	if ino := n.StableAttr().Ino; n.created && ino >= tmpInoStart {
+		hdr["ino"] = ino
+	}
+	hdr["ctime"] = max(st.ModTime().UnixMilli(), n.pendCtime)
 	wasCreated := n.created
 	var m *Meta
 	if size <= inlineMax {
