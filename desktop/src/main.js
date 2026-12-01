@@ -191,6 +191,18 @@ async function doUnmount() {
 
 // Dialogs sit on the window when it is open, and stand alone when only the tray is showing.
 const parentWin = () => (win && win.isVisible() ? [win] : []);
+// Tests answer a dialog through __rssd.answerDialog where they can't press a key (macOS without
+// accessibility access); the question is logged either way.
+let answerDialog = null;
+function showDialog(opts) {
+  log(`dialog: ${opts.message}`);
+  if (!TEST) return dialog.showMessageBox(...parentWin(), opts);
+  const ac = new AbortController();
+  return new Promise((resolve) => {
+    answerDialog = (n) => { ac.abort(); resolve({ response: n }); };
+    dialog.showMessageBox(...parentWin(), { ...opts, signal: ac.signal }).then((r) => { answerDialog = null; resolve(r); });
+  });
+}
 
 // ---------- tray ----------
 const icons = {};
@@ -297,7 +309,7 @@ app.on("before-quit", async (e) => {
   const pending = st?.pending || 0;
   let force = false;
   if (pending > 0) {
-    const { response } = await dialog.showMessageBox(...parentWin(), { type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
+    const { response } = await showDialog({ type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
       message: `${pending} change${pending > 1 ? "s haven't" : " hasn't"} reached the drive yet`,
       detail: "They are saved on this computer. If you quit now, they upload the next time remoteSSD runs, and other computers won't see them until then." });
     if (response === 0) return;
@@ -348,7 +360,8 @@ app.whenReady().then(() => {
     globalThis.__rssd = { state: () => state, status: () => lastStatus, account: () => account && { id: account.id, drive: account.drive, name: account.name },
       menu: () => buildMenu().items.map((i) => ({ label: i.label, enabled: i.enabled, type: i.type })),
       popupMenu: () => { win.show(); win.focus(); (globalThis.__rssdMenu = buildMenu()).popup({ window: win, x: 40, y: 40 }); },
-      closeMenu: () => globalThis.__rssdMenu?.closePopup(win), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut };
+      closeMenu: () => globalThis.__rssdMenu?.closePopup(win), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut,
+      answerDialog: (n) => answerDialog?.(n), loginItem: (on) => { if (on !== undefined) autostart.set(on); return autostart.enabled(); } };
   }
 });
 app.on("window-all-closed", () => {}); // stay in the tray

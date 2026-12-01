@@ -25,8 +25,10 @@ async function compareStyles(win, sessionKey, what) {
   check(`${what} is styled as in a browser`, mine.stylesheetRules > 0 && same, same ? `${mine.stylesheetRules} CSS rules, font ${mine.body?.fontFamily.split(",")[0]}` : `desktop ${JSON.stringify(mine)} browser ${JSON.stringify(theirs)}`);
 }
 
-// End-to-end test of the desktop app against a dev deployment of the drive Worker, on Linux with FUSE.
-// Run under a virtual display:  xvfb-run -a -s "-screen 0 1280x800x24" node desktop/test/e2e.mjs
+// End-to-end test of the desktop app against a dev deployment of the drive Worker, on Linux with FUSE or
+// on macOS. Linux, under a virtual display:  xvfb-run -a -s "-screen 0 1280x800x24" node desktop/test/e2e.mjs
+// macOS, in a logged-in session:              node desktop/test/e2e.mjs
+//   APP_PATH     macOS: test a packaged app (path of remoteSSD.app) instead of the source tree
 //
 // Environment:
 //   APP          origin of a dev deployment (with the TEST_KEY secret set)
@@ -61,16 +63,23 @@ const RUN = `e2e-${Date.now()}`; // a fresh folder on the drive for each run
 const results = [];
 const check = (name, ok, extra = "") => { results.push({ name, ok: !!ok, extra }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? ": " + extra : ""}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAC = process.platform === "darwin";
+const isMounted = (dir) => MAC ? execFileSync("/sbin/mount", { encoding: "utf8" }).includes(` on ${dir} (`)
+  : readFileSync("/proc/self/mountinfo", "utf8").includes(` ${dir} `);
 const grab = (file) => {
-  // The whole virtual screen, so native menus and dialogs are in the picture.
+  // The whole screen, so native menus and dialogs are in the picture. On macOS this needs the Screen
+  // Recording permission for the program running the test.
+  if (MAC) { try { execFileSync("screencapture", ["-x", file]); } catch (e) { console.log("screen grab failed:", e.message); } return; }
   try { execFileSync("python3", ["-c", `from PIL import ImageGrab; ImageGrab.grab(xdisplay=${JSON.stringify(process.env.DISPLAY)}).save(${JSON.stringify(file)})`]); }
   catch (e) { console.log("screen grab failed:", e.message); }
 };
 
 const args = [join(here, "..")];
 if (process.getuid?.() === 0) args.push("--no-sandbox"); // Chromium's OS sandbox refuses to run as root
+const appPath = process.env.APP_PATH;
 const appProc = await electron.launch({
-  args, timeout: 60000, executablePath: require(join(here, "../node_modules/electron")),
+  args: appPath ? [] : args, timeout: 60000,
+  executablePath: appPath ? join(appPath, "Contents", "MacOS", "remoteSSD") : require(join(here, "../node_modules/electron")),
   env: { ...process.env, REMOTESSD_APP_ORIGIN: APP, REMOTESSD_DESKTOP_TEST: "1", REMOTESSD_MOUNT_DIR: MOUNT, HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), REMOTESSD_NO_UPDATES: "1" },
 });
@@ -126,7 +135,7 @@ try {
   check("signing in makes a key and mounts the drive", s1.id === "mounted", s1.label);
   const acct = await rssd(() => globalThis.__rssd.account());
   check(`key is named "Desktop: ${hostname()}"`, acct?.name === `Desktop: ${hostname()}`, JSON.stringify(acct));
-  const keyFile = join(home, ".config", "remoteSSD", "drive-key.json");
+  const keyFile = join(await rssd(({ app }) => app.getPath("userData")), "drive-key.json");
   const stored = existsSync(keyFile) ? JSON.parse(readFileSync(keyFile, "utf8")) : {};
   check("key is stored encrypted, not in plain text", ["safeStorage", "aes-256-gcm"].includes(stored.enc) && !readFileSync(keyFile, "utf8").includes("rssd_"), stored.enc + (stored.backend ? ` (${stored.backend})` : ""));
   const session = await win.evaluate(() => localStorage.getItem("remotessd_session"));
@@ -162,6 +171,11 @@ try {
   writeFileSync(join(OUT, "tray-menu.json"), JSON.stringify(menu, null, 2));
   check("tray menu has the expected items", ["Open remoteSSD", "Open folder", "Unmount drive", "Sign out", "Quit remoteSSD"].every((l) => menu.some((i) => i.label === l)), menu.map((i) => i.label).join(" | "));
   await rssd(() => globalThis.__rssd.closeMenu()); await sleep(500);
+  if (MAC) {
+    // Start at login is a Login Item; turn it on and off again.
+    const on = await rssd(() => globalThis.__rssd.loginItem(true)), off = await rssd(() => globalThis.__rssd.loginItem(false));
+    check("Start at login adds and removes a Login Item", on === true && off === false, `on=${on} off=${off}`);
+  }
 
   // Quit with an upload pending: the app warns; "Finish uploads, then quit" drains the journal.
   writeFileSync(join(MOUNT, RUN, "last.bin"), randomBytes(12 << 20));
@@ -170,9 +184,10 @@ try {
   rssd(({ app }) => { setTimeout(() => app.quit(), 10); }).catch(() => {});
   await sleep(2000);
   grab(join(OUT, "5-quit-warning.png"));
-  execFileSync("xdotool", ["key", "Return"]); // default button: Finish uploads, then quit
+  // Default button: Finish uploads, then quit.
+  if (MAC) await rssd(() => globalThis.__rssd.answerDialog(1)); else execFileSync("xdotool", ["key", "Return"]);
   await Promise.race([closed, sleep(150000)]);
-  const mounted = readFileSync("/proc/self/mountinfo", "utf8").includes(` ${MOUNT} `);
+  const mounted = isMounted(MOUNT);
   check("quit unmounted the folder", !mounted);
   const st = await (await fetch(`${APP}/d/-/stat?path=/${RUN}/last.bin`, { headers: { authorization: `Bearer ${session}` } })).json();
   check("the pending upload finished before quitting", st.size === 12 << 20, `size ${st.size}`);
@@ -181,7 +196,7 @@ try {
   check("test ran to the end", false, e.stack);
   try { await appProc.close(); } catch {}
 } finally {
-  try { execFileSync("fusermount3", ["-uz", MOUNT], { stdio: "ignore" }); } catch {}
+  try { execFileSync(MAC ? "/sbin/umount" : "fusermount3", MAC ? ["-f", MOUNT] : ["-uz", MOUNT], { stdio: "ignore" }); } catch {}
 }
 await browser?.close();
 writeFileSync(join(OUT, "results.json"), JSON.stringify(results, null, 2));

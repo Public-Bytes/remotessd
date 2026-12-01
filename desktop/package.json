@@ -31,7 +31,6 @@
   "build": {
     "appId": "com.remotessd.desktop",
     "productName": "remoteSSD",
-    "executableName": "remotessd-desktop",
     "artifactName": "remoteSSD-${version}-${arch}.${ext}",
     "files": [
       "src/**",
@@ -61,7 +60,8 @@
           "from": "bin/linux-${arch}/remotessd-mount",
           "to": "bin/remotessd-mount"
         }
-      ]
+      ],
+      "executableName": "remotessd-desktop"
     },
     "deb": {
       "depends": [
