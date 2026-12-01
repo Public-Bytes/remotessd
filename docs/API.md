@@ -395,7 +395,7 @@ Run `remotessd help` for every command. Exit codes:
 
 ```python
 from remotessd import Drive, Conflict
-d = Drive(url="https://<drive service>", key="<key>")      # or REMOTESSD_URL / REMOTESSD_KEY
+d = Drive(key="<key>")                                      # or REMOTESSD_KEY; url and drive as for the CLI
 d.write("/notes.md", "hello\n")
 text, v = d.read_text("/notes.md", with_version=True)
 d.safe_write("/notes.md", text + "more\n", v)                # raises Conflict if someone saved first
@@ -411,6 +411,8 @@ for f in d.deleted("/docs"):                                 # deleted in the la
 ```
 
 `versions(path, limit=None, before=None)` returns one page of history; pass `before=h["next"]` for the next. `read_version` takes exactly one of `vid` and `version`, and raises `NotFound` for a version that isn't kept. `revert` and `undelete` return the file's new `Entry`.
+
+`pip install remotessd`. `Drive()` reads `REMOTESSD_KEY`, `REMOTESSD_URL` (default `https://app.remotessd.com`) and `REMOTESSD_DRIVE` (default `-`, the key's own drive), like the CLI.
 
 Errors are `NotFound`, `Conflict` (with `.current_version`), `AuthError`, `QuotaExceeded` and `ServerError`, all subclasses of `RemoteSSDError`. See `python/examples/agent_notes.py`.
 

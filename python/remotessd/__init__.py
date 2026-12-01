@@ -1,7 +1,7 @@
 """Python SDK for remoteSSD drives.
 
     from remotessd import Drive
-    d = Drive(url="https://...", key="...")          # or Drive() to read REMOTESSD_URL / REMOTESSD_KEY
+    d = Drive(key="rssd_...")      # or Drive() to read REMOTESSD_KEY (and REMOTESSD_URL / REMOTESSD_DRIVE)
     d.write("/notes.md", "hello\\n")
     text, version = d.read_text("/notes.md", with_version=True)
     d.update("/notes.md", lambda old: old + "one more line\\n")   # safe write with retries
@@ -17,6 +17,7 @@ import os
 import random
 import re
 import time
+from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,10 +27,11 @@ import httpx
 
 __all__ = [
     "Drive", "Entry", "SearchHit", "RemoteSSDError", "NotFound", "Conflict", "AuthError",
-    "QuotaExceeded", "ServerError", "CHUNK",
+    "QuotaExceeded", "ServerError", "CHUNK", "DEFAULT_URL",
 ]
 __version__ = "0.1.0"
 
+DEFAULT_URL = "https://app.remotessd.com"
 CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 SMALL = 8 * 1024 * 1024  # up to this size a file goes up or down in one request
 
@@ -106,22 +108,22 @@ def _norm(path: str) -> str:
 class Drive:
     """A connection to one remoteSSD drive.
 
-    url: the drive service, e.g. https://app.remotessd.com (env REMOTESSD_URL)
+    url: the drive service (env REMOTESSD_URL, default https://app.remotessd.com)
     key: an agent key (env REMOTESSD_KEY). Sent as `Authorization: Bearer <key>`.
-    drive: the drive name (env REMOTESSD_DRIVE, default "main"). An account key (rssd_<drive>_...)
-        names its own drive, which is then used instead.
+    drive: the drive name (env REMOTESSD_DRIVE, default "-", the key's own drive). An account key
+        (rssd_<drive>_...) names its own drive, which is then used instead.
     """
 
     def __init__(self, url: Optional[str] = None, key: Optional[str] = None, drive: Optional[str] = None,
                  timeout: float = 60.0, client: Optional[httpx.Client] = None):
-        self.url = (url or os.environ.get("REMOTESSD_URL", "")).rstrip("/")
+        self.url = (url or os.environ.get("REMOTESSD_URL") or DEFAULT_URL).rstrip("/")
         self.key = key or os.environ.get("REMOTESSD_KEY", "")
-        self.drive = drive or os.environ.get("REMOTESSD_DRIVE", "main")
+        self.drive = drive or os.environ.get("REMOTESSD_DRIVE") or "-"
         m = re.match(r"rssd_([0-9a-f]{20})_", self.key)
         if m:
             self.drive = m.group(1)
         if not self.url or not self.key:
-            raise ValueError("Drive needs url and key (or REMOTESSD_URL and REMOTESSD_KEY)")
+            raise ValueError("Drive needs a key (pass key= or set REMOTESSD_KEY)")
         self._http = client or httpx.Client(timeout=timeout, http2=False)
         self._http.headers.update({"authorization": f"Bearer {self.key}", "x-client": "python"})
 
@@ -136,7 +138,7 @@ class Drive:
 
     # ---------- low level ----------
     def _url(self, op: str) -> str:
-        return f"{self.url}/d/{self.drive}/{op}"
+        return f"{self.url}/d/{quote(self.drive, safe='')}/{op}"
 
     def _req(self, method: str, op: str, params: dict, what: str = "", **kw) -> httpx.Response:
         params = {k: v for k, v in params.items() if v is not None}

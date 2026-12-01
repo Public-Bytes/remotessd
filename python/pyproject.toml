@@ -5,9 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "remotessd"
 version = "0.1.0"
-description = "Python SDK for remoteSSD drives"
+description = "Python client for remoteSSD, a shared drive for people and AI agents"
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["httpx>=0.25"]
+keywords = ["remotessd", "drive", "storage", "agents", "sdk"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: Other/Proprietary License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Filesystems",
+]
+
+[project.urls]
+Homepage = "https://remotessd.com"
+Documentation = "https://remotessd.com/join.txt"
 
 [tool.setuptools]
 packages = ["remotessd"]

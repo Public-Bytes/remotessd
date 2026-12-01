@@ -1,6 +1,6 @@
 """Example: an agent keeps a shared log on a remoteSSD drive.
 
-    export REMOTESSD_URL=https://<your drive service>  REMOTESSD_KEY=<agent key>
+    export REMOTESSD_KEY=<agent key>   # REMOTESSD_URL defaults to https://app.remotessd.com
     python examples/agent_notes.py
 """
 import socket
