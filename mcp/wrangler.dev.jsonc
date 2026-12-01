@@ -1,0 +1,16 @@
+// remoteSSD MCP server, dev/test deployment on workers.dev, in front of the dev drive Worker
+// (../do-proto/wrangler.dev.jsonc, Worker name remotessd-test-drive). PUBLIC_URL is left unset, so the server
+// uses the origin it is called on.
+//   npx wrangler kv namespace create remotessd-test-mcp-oauth   # put the printed id below
+//   npx wrangler deploy -c wrangler.dev.jsonc
+{
+  "name": "remotessd-test-mcp",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": { "DEFAULT_DRIVE": "-" },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
+  "services": [{ "binding": "DRIVE", "service": "remotessd-test-drive" }]
+}

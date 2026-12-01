@@ -1,0 +1,62 @@
+# The mounted folder: when your changes are safe, and when others see them
+
+`remotessd-mount` shows a drive as a folder. Changes you make in it go first to a journal on your
+own disk and then, in the background, to the drive. This page says exactly what each call
+guarantees.
+
+## What a call guarantees when it returns
+
+| Call | When it returns | Safe against |
+| --- | --- | --- |
+| `close()` of a file you wrote | The file is written to the local journal | The mount program crashing or being killed. A power cut can lose the last few milliseconds of saves, as with a local disk. |
+| `fsync()`, `fdatasync()` on a file or folder | The change, and every change made before it, is flushed to the local journal on disk | Crashes and power cuts. This is the same guarantee a local SSD gives. It does not wait for the upload. |
+| `mkdir`, `rename`, `unlink`, `rmdir`, `chmod`, `utimes`, `symlink` | The change is in the local journal | The mount program crashing. An `fsync` afterwards makes it safe against power cuts too. |
+| `fsync()` of the mount's root folder, or `sync <mountpoint>` | Everything in the journal is on the drive | Losing this computer. |
+| `remotessd-mount -sync -cache <dir>` | Everything in the journal is on the drive (or the timeout passed) | Losing this computer. |
+
+After a crash or power cut, the next start of the mount replays the journal and finishes the uploads.
+A damaged journal record is skipped, and a file whose saved copy is damaged is moved to
+`<cache>/.remotessd-conflicts` with a note. It is never uploaded as a damaged file.
+
+## Lock files
+
+Files whose names end in `.lock` (git's `index.lock`, `HEAD.lock` and ref locks, and similar) work
+across computers:
+
+- Creating a lock file with `O_EXCL` is checked on the drive at once, so two computers can't both
+  hold the same lock. git's "index.lock exists" message works between computers.
+- A lock file's content is on the drive before `close()` returns.
+- When a lock file is renamed into place (`index.lock` to `index`), the rename on your computer
+  returns at once. On the drive it waits until everything you changed before it is uploaded. Until
+  then the drive still holds the lock file, so other computers see the lock as held. They never see a
+  ref or index that names objects that aren't on the drive yet.
+- Taking the same lock again on your computer waits until the drive has the earlier rename.
+
+Other files created with `O_EXCL` are checked against the drive when they upload. If another
+computer created the same name in between, the last save wins and the other version stays in the
+drive's history. Start the mount with `-excl-async=false` to check every exclusive create on the
+drive at create time instead (slower: one round trip per file).
+
+## When other computers see a change
+
+A save is sent after a short wait: 20 ms, or 300 ms when the same file was saved in the last half
+second (so a file saved over and over is uploaded once). Other computers learn about it from the
+change feed as soon as the drive has it. Changes to different files upload in parallel, in any
+order. Changes to the same file or name reach the drive in the order you made them.
+
+A file saved the way editors save (write a temporary file, then rename it over the original) reaches
+other computers as a new file, as it would on a local disk: a program there that has the old file open
+keeps reading the old version, and the next open gets the new one. A read never mixes two versions.
+
+`remotessd-mount -status -cache <dir>` shows what is still waiting to upload, conflicts, refused
+uploads and the last error.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-writeback` | on | Journal changes and upload in the background. Off: every change waits for the drive. |
+| `-excl-async` | on | Exclusive creates of files other than `*.lock` are checked at upload. |
+| `-lock-barrier` | on | A lock file's rename reaches the drive only after everything before it. |
+| `-close-fsync` | off | `close()` also waits for the journal fsync (safe against power cuts at every close, slower). |
+| `-drain-timeout` | 2m | On unmount, how long to wait for pending uploads. They resume at the next mount either way. |

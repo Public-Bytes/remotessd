@@ -1,0 +1,187 @@
+// Agent sign-up ("join"), a device-style flow, so the agent never sees the person's email link:
+//   1. The agent: POST /api/join {email, agent}. The person gets an email with a link and a short code.
+//      The agent gets {join_id, poll_secret, code, expires_in, interval} and shows the person the code.
+//   2. The person opens the link (/join?token=...). The page signs them in with POST /api/join/open
+//      (creating the account and drive if new), shows the agent's name and the code, and lets them choose
+//      the whole drive or one folder, read-write or read-only. Approve or Deny: POST /api/join/decide.
+//   3. The agent: POST /api/join/poll {join_id, poll_secret} every `interval` seconds. It answers pending,
+//      denied, expired, or approved with an ordinary agent key, exactly once.
+// Everything expires 15 minutes after step 1. Only hashes of the link token, the poll secret and the IP are
+// stored. These are /api calls, which are never billed.
+import { sha } from "./account-drive.js";
+import { sendEmail, brandEmail, escapeHtml } from "./email.js";
+import { signIn } from "./signin.js";
+import JOIN_TXT from "./join.txt";
+
+const JOIN_TTL = 15 * 60 * 1000;
+const INTERVAL = 5; // seconds between polls
+const PER_EMAIL = 5, PER_IP = 20; // join requests per hour
+const EMAIL_RE = /^[^\s@<>()",;:]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$/;
+const CODE_ABC = "BCDFGHJKLMNPQRSTVWXZ"; // no vowels (no words), no look-alikes
+const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+const hexr = (n) => [...rand(n)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const b64url = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const J = (body, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
+
+function code() {
+  let s = "";
+  while (s.length < 8) for (const b of rand(16)) if (b < 240 && s.length < 8) s += CODE_ABC[b % 20];
+  return s.slice(0, 4) + "-" + s.slice(4);
+}
+// The public address of the app and API: one setting (PUBLIC_URL, e.g. https://app.remotessd.com),
+// or this Worker's own origin when it isn't set.
+export const publicUrl = (env, u) => String(env.PUBLIC_URL || u.origin).replace(/\/+$/, "");
+
+// join.txt, the instructions an agent follows, with this deployment's API address filled in.
+export function joinTxt(env, u) {
+  const txt = JOIN_TXT.replaceAll("{{API_URL}}", publicUrl(env, u)).replaceAll("{{MCP_URL}}", env.MCP_URL || "https://mcp.remotessd.com/mcp");
+  return new Response(txt, {
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300", "access-control-allow-origin": "*" },
+  });
+}
+
+// The agent's name is shown in an email and on the approval page, so keep it short and plain.
+function agentName(v) {
+  const s = String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, " ").replace(/\s+/g, " ").trim();
+  if (!s) return { error: "agent is required: a short name for this agent, like \"Claude Code on laptop\"" };
+  if (s.length > 60) return { error: "agent must be 60 characters or fewer" };
+  if (/https?:|www\.|[<>]|\.(com|net|org|io|ai|dev|app)\b/i.test(s)) return { error: "agent must be a plain name, not a web address" };
+  return { name: s };
+}
+
+function statusOf(row, now) {
+  if ((row.status === "pending" || row.status === "approved") && now >= row.expires) return "expired";
+  return row.status;
+}
+
+// Returns a Response for /api/join routes, or null. keyStub(token) resolves a session key (see app.js).
+export async function joinApi(req, env, u, path, keyStub) {
+  if (!path.startsWith("/api/join")) return null;
+  const db = env.DB, now = Date.now();
+  const body = async () => { try { return await req.json(); } catch { return {}; } };
+
+  if (path === "/api/join" && req.method === "POST") {
+    const b = await body();
+    const email = String(b.email || "").trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "email must be a valid email address" }, 400);
+    const ag = agentName(b.agent);
+    if (ag.error) return J({ errno: "EINVAL", error: ag.error }, 400);
+    const ip = req.headers.get("cf-connecting-ip") || "";
+    const ipHash = ip ? await sha("join-ip:" + ip) : null;
+    const hour = now - 3600_000;
+    const byEmail = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM joins WHERE email=? AND created>?").bind(email, hour).first();
+    if (byEmail.n >= PER_EMAIL) {
+      return J({ errno: "ERATE", error: "too many sign-up requests for this email; wait and try again", retry_after: Math.ceil((byEmail.first + 3600_000 - now) / 1000) }, 429);
+    }
+    if (ipHash) {
+      const byIp = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM joins WHERE ip_hash=? AND created>?").bind(ipHash, hour).first();
+      if (byIp.n >= PER_IP) {
+        return J({ errno: "ERATE", error: "too many sign-up requests from this network; wait and try again", retry_after: Math.ceil((byIp.first + 3600_000 - now) / 1000) }, 429);
+      }
+    }
+    const id = "j_" + hexr(12), token = b64url(rand(32)), secret = b64url(rand(32)), c = code();
+    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires) VALUES(?,?,?,?,?,?,?,'pending',?,?)")
+      .bind(id, email, ag.name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL).run();
+    await db.prepare("DELETE FROM joins WHERE expires<?").bind(now - 86400_000).run();
+    const link = `${publicUrl(env, u)}/join?token=${token}`;
+    const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
+    // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
+    if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ...res, testLink: link });
+    const A = escapeHtml(ag.name);
+    await sendEmail(env, {
+      to: email, subject: `Approve ${ag.name.slice(0, 40)} for remoteSSD (code ${c})`,
+      text: `"${ag.name}" asked for access to your remoteSSD drive for ${email}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
+        `Open this link to sign in and approve or deny it:\n${link}\n\nThe link works once and expires in 15 minutes. ` +
+        `If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.\n`,
+      html: brandEmail({
+        intro: `<b>${A}</b> asked for access to your remoteSSD drive for <b>${email}</b>. Open the link to sign in and choose what it may reach.`,
+        extra: `<div style="margin:0 0 24px;padding:14px 16px;border:1px solid #e3e4eb;border-radius:8px;background:#f6f6f8">
+<div style="font-size:12px;color:#5b6074;margin-bottom:4px">Code. Check that your agent shows the same one.</div>
+<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:600;letter-spacing:2px">${c}</div></div>`,
+        button: "Review and approve", link,
+        foot: "The link works once and expires in 15 minutes. If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.",
+      }),
+    });
+    return J(res);
+  }
+
+  // The approval page opens the emailed link with this POST (a GET never uses it up, so mail scanners
+  // can't). It signs the person in and returns the session and what the agent asked for.
+  if (path === "/api/join/open" && req.method === "POST") {
+    const b = await body();
+    const row = await db.prepare("UPDATE joins SET link_used=1 WHERE link_hash=? AND link_used=0 RETURNING *").bind(await sha(String(b.token || ""))).first();
+    if (!row) return J({ errno: "EAUTH", error: "this link was already used or isn't valid. Ask your agent to start again." }, 401);
+    const st = statusOf(row, now);
+    if (st !== "pending") return J({ errno: "EEXPIRED", error: st === "expired" ? "this request expired. Ask your agent to start again." : `this request was already ${st}.` }, 410);
+    const r = await signIn(env, row.email, req.cf && req.cf.continent ? req.cf : b.where);
+    if (r.status !== 200) return J(r, r.status);
+    const { status, ...s } = r;
+    return J({ ...s, join: { id: row.id, agent: row.agent, code: row.code, email: row.email, status: st, expires: row.expires } });
+  }
+
+  // The rest are the approval page's calls, with the person's session.
+  const tok = ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1];
+  const forPerson = async (id) => {
+    const k = await keyStub(tok);
+    if (!k) return { error: J({ errno: "EAUTH", error: "sign in first" }, 401) };
+    const who = await k.stub.op("whoami", {}, k.auth);
+    if (who.status !== 200) return { error: J(who, who.status) };
+    if (who.key.kind !== "session") return { error: J({ errno: "EACCES", error: "approving an agent needs a signed-in session, not an agent key" }, 403) };
+    const row = await db.prepare("SELECT * FROM joins WHERE id=?").bind(String(id || "")).first();
+    const acct = row && await db.prepare("SELECT drive FROM accounts WHERE email=?").bind(row.email).first();
+    if (!row || !acct || acct.drive !== k.drive) return { error: J({ errno: "ENOENT", error: "no such request for this account" }, 404) };
+    return { row, drive: k.drive };
+  };
+  const view = (row) => ({ id: row.id, agent: row.agent, code: row.code, email: row.email, status: statusOf(row, now), expires: row.expires,
+    folder: row.folder || "/", read_only: !!row.ro });
+
+  if (path === "/api/join/info" && req.method === "GET") {
+    const p = await forPerson(u.searchParams.get("id"));
+    return p.error || J(view(p.row));
+  }
+
+  if (path === "/api/join/decide" && req.method === "POST") {
+    const b = await body();
+    const p = await forPerson(b.join_id);
+    if (p.error) return p.error;
+    const st = statusOf(p.row, now);
+    if (st !== "pending") return J({ errno: "EEXPIRED", error: st === "expired" ? "this request expired. Ask your agent to start again." : `this request was already ${st}.`, ...view(p.row) }, 410);
+    if (!b.approve) {
+      await db.prepare("UPDATE joins SET status='denied' WHERE id=? AND status='pending'").bind(p.row.id).run();
+      return J({ ...view(p.row), status: "denied" });
+    }
+    const folder = norm(b.folder || "/");
+    if (folder.length > 1000) return J({ errno: "EINVAL", error: "folder path is too long" }, 400);
+    const r = await db.prepare("UPDATE joins SET status='approved', drive=?, folder=?, ro=? WHERE id=? AND status='pending' AND expires>? RETURNING *")
+      .bind(p.drive, folder, b.read_only ? 1 : 0, p.row.id, now).first();
+    if (!r) return J({ errno: "EEXPIRED", error: "this request is no longer pending" }, 410);
+    return J(view(r));
+  }
+
+  if (path === "/api/join/poll" && req.method === "POST") {
+    const b = await body();
+    const row = await db.prepare("SELECT * FROM joins WHERE id=?").bind(String(b.join_id || "")).first();
+    if (!row || row.poll_hash !== await sha(String(b.poll_secret || ""))) return J({ errno: "ENOENT", error: "unknown join_id or wrong poll_secret" }, 404);
+    const st = statusOf(row, now);
+    if (st === "pending") return J({ status: "pending", interval: INTERVAL, expires_in: Math.max(0, Math.ceil((row.expires - now) / 1000)) });
+    if (st === "denied") return J({ status: "denied", error: "the person denied this request" });
+    if (st === "expired") return J({ status: "expired", error: "the request expired before it was approved; start again with POST /api/join" });
+    if (st === "delivered") return J({ status: "used", error: "the key was already handed out for this request; start again if you lost it" }, 410);
+    // approved: hand out the key once. The status change is the single-use guard.
+    const claimed = await db.prepare("UPDATE joins SET status='delivered' WHERE id=? AND status='approved' RETURNING *").bind(row.id).first();
+    if (!claimed) return J({ status: "used", error: "the key was already handed out for this request" }, 410);
+    const stub = env.DRIVE.get(env.DRIVE.idFromName(claimed.drive));
+    let k;
+    try { k = await stub.op("join_key", { name: claimed.agent, folder: claimed.folder, readOnly: !!claimed.ro }, { internal: true }); } catch (e) { k = { status: 500 }; }
+    if (k.status !== 200) { // let the agent poll again
+      await db.prepare("UPDATE joins SET status='approved' WHERE id=?").bind(row.id).run();
+      return J({ errno: "EIO", error: "couldn't create the key; poll again" }, 500);
+    }
+    await db.prepare("UPDATE joins SET key_id=? WHERE id=?").bind(k.id, row.id).run();
+    const base = publicUrl(env, u);
+    return J({ status: "approved", key: k.key, key_id: k.id, key_name: k.name, drive: k.drive, folder: k.folder, read_only: k.readOnly,
+      api_url: base, mcp_url: env.MCP_URL || null, keys_url: `${base}/keys` });
+  }
+  return null;
+}

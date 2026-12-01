@@ -1,0 +1,393 @@
+# remoteSSD HTTP API
+
+This is the API that the mount, the MCP server, the `remotessd` CLI and the Python SDK all use. You can call it directly from any language that can make HTTPS requests.
+
+The API is versioned: `GET /api/version` reports `apiVersion` (currently 1).
+
+## Basics
+
+**Base URL.** Every drive operation is a request to
+
+```
+https://<drive service>/d/<drive>/<operation>?path=/some/file
+```
+
+- `<drive service>` is the Worker that serves your drives: `https://app.remotessd.com`, or your own deployment.
+- `<drive>` is the drive's name, for example `main`.
+- `path` is always absolute and starts with `/`. Repeated and trailing slashes are ignored, so `//a/b/` means `/a/b`. `/` is the top of the drive.
+
+**Auth.** Send your key in every request:
+
+```
+Authorization: Bearer <key>
+```
+
+A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a missing or wrong key or token with `401 invalid_token` instead, as the OAuth spec requires.) The key is a session key (from signing in) or an agent key (`POST /api/keys`), which can be limited to one folder, made read-only and set to expire. The change feed (a WebSocket) also takes the key as `?key=<key>`, because browsers can't set headers on a WebSocket. A dev-mode deployment (`DEV=1`) also accepts its shared `KEY` secret as `x-key: <key>`.
+
+**Methods.** The drive reads the operation from the URL. The method isn't checked today, but please use the ones listed here (GET to read, POST to change, PUT to upload a chunk), because a later version may enforce them.
+
+**Versions.** Every file has a `version` number. It starts at 1 and goes up by one on every save. Safe writes and safe deletes compare against it. Version `0` means "doesn't exist".
+
+**Entries.** `stat`, `list` and the write operations return entries like this one:
+
+```json
+{"id": 7, "path": "/docs/a.txt", "kind": "f", "mode": 420, "size": 28, "version": 3,
+ "chunks": [], "hash": "8af2…", "inline": true, "mtime": 1796072610067}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable inode number. It stays the same across renames. |
+| `kind` | `f` is a file, `d` a folder, `l` a symlink. |
+| `mode` | Unix permission bits (420 = 0644, 493 = 0755). |
+| `size` | Size in bytes. |
+| `version` | Save counter, as described above. |
+| `inline`, `hash`, `chunks` | Storage details. Files up to 64 KB are stored inline with a sha256 `hash`. Bigger files are a list of 4 MB `chunks`. |
+| `mtime` | Last change time, in milliseconds since 1970. |
+
+**Errors.** A failed request returns JSON `{"errno": "...", ...}` with one of these statuses:
+
+| HTTP | errno | Meaning |
+| --- | --- | --- |
+| 400 | `EINVAL`, `EISDIR`, `ENOTDIR` | Bad request, a file operation on a folder, or a folder operation on a file. |
+| 401 | `EACCES` | Missing or wrong key. |
+| 404 | `ENOENT` | The path, or a folder it needs, doesn't exist. |
+| 409 | `ECONFLICT` | Safe write or safe delete refused: the file is at another version. The body has `"version": <current>`. |
+| 409 | `EEXIST` | It already exists. This covers a safe write with `ifVersion=0` and mkdir. The body has `"version"` for files. |
+| 409 | `ENOTEMPTY` | rmdir or move onto a folder that isn't empty. |
+| 416 | `ERANGE` | The range starts past the end of the file. |
+| 429 | `EQUOTA` | The drive's request limit is reached. |
+| 500 | `EIO` | Server error. Reads are safe to retry. For a write that failed with 5xx, `stat` the file before you retry. |
+
+**Billing.** Each request counts as one operation. A ranged or whole-file read is one operation however many 4 MB chunks it spans. A chunk upload (`PUT chunk`) is one operation per chunk. Change feed messages are free.
+
+## Operations
+
+### list: a folder's entries
+
+`GET /d/<drive>/list?path=/docs`
+
+```json
+{"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...]}
+```
+
+- Entries are the folder's direct children, in no set order.
+- Files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request. Symlinks carry their target in `data`.
+- Listing a file returns `400 ENOTDIR`.
+
+### stat: one entry
+
+`GET /d/<drive>/stat?path=/docs/a.txt` returns the entry, or `404`.
+
+### read: a file's bytes, whole or a range
+
+`GET /d/<drive>/read?path=/docs/a.txt`
+
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+
+Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
+
+### write: create or replace a whole file
+
+`POST /d/<drive>/write?path=/docs/a.txt` with the raw bytes as the body.
+
+- Returns the new entry.
+- Missing parent folders are created.
+- Optional `mode=<decimal>` and `mtime=<ms>`.
+- Without `ifVersion`, the last save wins. The replaced version stays in the drive's history.
+- One request can carry up to about 100 MB, Cloudflare's request body limit. For anything over a few MB, use chunked upload (below), which can be retried part by part.
+
+### Safe write: only if unchanged
+
+Add `ifVersion=<version you read>` to `write` (or `commit`):
+
+```
+POST /d/<drive>/write?path=/shared/todo.md&ifVersion=7
+```
+
+- If the file is still at version 7, it's saved as version 8 and you get `200` with the new entry.
+- If anyone saved it in the meantime, nothing is written and you get `409 {"errno":"ECONFLICT","version":9}`.
+- `ifVersion=0` means "create only if it doesn't exist". If it does exist, you get `409 {"errno":"EEXIST","version":N}`.
+
+The retry loop that lets many agents update one file without losing anyone's change:
+
+```
+loop:
+    bytes, v = read(path)            # v from the x-meta header (or 0 if 404)
+    new = change(bytes)              # e.g. append a line
+    write(path, new, ifVersion=v)
+    on 409: go back to loop          # someone else saved; redo the change on their version
+```
+
+Never retry a refused safe write with the same content, because that would erase the other writer's change. In testing, two clients each appended 50 lines this way, through the CLI and through the Python SDK, and the file ended with all 100 lines.
+
+### Chunked upload for big files
+
+1. `PUT /d/<drive>/chunk` with up to 4 MB of the file as the body. It returns `{"key": "<drive>/c/<sha256>", "size": N}`. Every chunk except the last must be exactly 4,194,304 bytes. Chunks can go up in parallel, and identical chunks are stored once.
+2. `POST /d/<drive>/commit?path=/big.iso[&ifVersion=V]` with the body `{"size": <total bytes>, "chunks": ["<key1>", "<key2>", ...]}`, in file order. It returns the new entry, and the file appears all at once.
+
+The commit doesn't yet check that the listed chunks exist. Only commit keys that a chunk upload returned.
+
+### mkdir: create a folder
+
+`POST /d/<drive>/mkdir?path=/docs/new[&mode=493]`
+
+- If it already exists, you get `409 EEXIST`.
+- If the parent is missing, you get `404`. It creates one level only, so a client wanting `mkdir -p` makes one call per level. `write` creates parents by itself.
+
+### mv: move or rename
+
+`POST /d/<drive>/mv?path=/old&to=/new`
+
+- Moves a file, a symlink or a whole folder tree in one atomic step.
+- It returns `{"ok":true,"moved":<entries moved>, <entry at /new>}`.
+- Like `rename(2)`, it replaces a file at `to`, or an empty folder when the source is a folder. A folder that isn't empty gives `409 ENOTEMPTY`.
+- The parent of `to` must exist.
+- Moving a folder into itself gives `400 EINVAL`.
+
+### rm and rmdir: delete
+
+- `POST /d/<drive>/rm?path=/a.txt[&ifVersion=V]` deletes a file or symlink. With `ifVersion` it's a safe delete, refused with `409 ECONFLICT` if the file changed. Calling `rm` on a folder gives `400 EISDIR`.
+- `POST /d/<drive>/rmdir?path=/folder` deletes an empty folder. If it isn't empty, you get `409 ENOTEMPTY`.
+
+There is no recursive delete on the server. Clients walk the tree. The CLI's `rm -r` and the SDK's `delete(recursive=True)` do this. Deleted files are kept in the drive's history for 30 days.
+
+### search: by name and by content
+
+`GET /d/<drive>/search?q=<text>[&path=/folder][&in=name|content][&limit=50]`
+
+```json
+{"q": "fox", "path": "/", "mode": "both", "truncated": false, "results": [
+  {"path": "/notes/fox.txt", "kind": "f", "size": 12, "version": 1, "mtime": 1796…, "match": "name"},
+  {"path": "/readme.md", "kind": "f", "size": 900, "version": 4, "mtime": 1796…, "match": "content",
+   "lines": [{"line": 2, "text": "The quick brown fox"}]}]}
+```
+
+- **Name search** matches the last part of each path (the file or folder name) under `path`.
+- **Content search** matches text inside files under `path` and returns up to 3 matching lines per file, each cut to 200 characters.
+- Without `in`, both run. Name matches come first.
+- `limit` is 1 to 200 and defaults to 50. `truncated: true` means more matches exist.
+
+Limits of this first version:
+
+- **Plain substring only.** No regex, no word or fuzzy matching, no ranking.
+- **Case-insensitive for A–Z only.** `É` doesn't match `é`.
+- **Small files only.** Content search only looks inside files stored inline (64 KB or less). Bigger files are found by name only.
+- **Text only.** Files with a zero byte in their first 8,000 bytes are treated as binary and skipped.
+- **No index.** Each content search scans the inline files under `path` until it has enough matches. On a large drive, a rare word scans every small file. That still counts as one operation, but it is slow and adds SQLite row reads. Narrow `path` when you can.
+
+### watch: the change feed
+
+`GET /d/<drive>/watch?key=<key>` with a WebSocket upgrade (`wss://`). Each change to the drive arrives as one JSON text message:
+
+```json
+{"type": "commit", "path": "/docs/a.txt", "version": 4, "c": "cli", "t": 1796072610067}
+{"type": "rename", "path": "/old", "to": "/new", "dir": true, "c": "mcp", "t": …}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `type` | One of `commit` (a file saved), `mkdir`, `symlink`, `delete` (file or folder), `rename` and `attr` (mode or time changed). |
+| `c` | The writer's `x-client` header, so a client can skip its own changes. |
+| `t` | Server time in milliseconds. |
+
+- Send the text `ping` to get `pong` (keep-alive).
+- Events are only sent while you're connected, and nothing is replayed. After a reconnect, treat anything you cached as stale.
+- Every connected key sees every change on the drive.
+
+Opening the feed counts as one operation. The messages are free. From a shell, run `remotessd watch`.
+
+### Other operations
+
+These serve the mount and drive administration. Each is one operation.
+
+| Request | What it does |
+| --- | --- |
+| `POST symlink?path=&target=` | Create a symlink. |
+| `POST attr?path=&mode=&mtime=` | Set the mode or time. |
+| `POST readmany` with `{"paths": [...]}` | Get the bytes of many small files in one call, up to 4 MB. |
+| `POST restore?t=<ms>` | Restore the whole drive to a time. |
+| `GET stats` | Request counters. |
+
+## Connecting agents
+
+The same drive is reachable four ways.
+
+### MCP (Claude, Cursor and other MCP clients)
+
+The remote MCP server uses Streamable HTTP, is stateless and runs on Cloudflare Workers. Its address is:
+
+```
+https://mcp.remotessd.com/mcp
+https://<mcp service>/mcp              # your own deployment (see "Running your own MCP server")
+```
+
+There are two ways to sign in, and both reach the same drive with the same tools:
+
+- **OAuth sign-in**, for claude.ai connectors and any MCP client that supports MCP authorization. You add the URL, the client opens a remoteSSD page in your browser, you sign in with the email link, and you choose what the app may reach.
+- **An agent key** in the `Authorization: Bearer rssd_...` header, for Claude Code, Cursor, scripts and anything that can't open a browser. Make the key with `POST /api/keys`.
+
+#### Add remoteSSD to claude.ai (custom connector)
+
+1. In claude.ai, open Settings, then Connectors, and choose "Add custom connector". On a Team or Enterprise plan an owner adds it under the organization's connector settings first.
+2. Name it `remoteSSD` and paste the URL, `https://mcp.remotessd.com/mcp`. Leave the OAuth client ID and secret empty: claude.ai registers itself.
+3. Click Connect. A remoteSSD page opens. Enter your email and open the link we send you, in the same browser.
+4. On the consent page choose the access:
+   - the whole drive, or only one folder (type its path, for example `/projects/site`);
+   - read and change files, or only read them.
+5. Click Allow. You're sent back to claude.ai and the remoteSSD tools are available in chats.
+
+#### Add remoteSSD to Claude Code
+
+With OAuth sign-in (a browser opens once):
+
+```
+claude mcp add --transport http remotessd https://mcp.remotessd.com/mcp
+```
+
+Then run `/mcp` in Claude Code, pick `remotessd` and choose Authenticate.
+
+With an agent key instead (no browser, good for servers and CI):
+
+```
+claude mcp add --transport http remotessd https://mcp.remotessd.com/mcp --header "Authorization: Bearer rssd_..."
+```
+
+#### Add remoteSSD to Cursor
+
+In `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
+
+```json
+{ "mcpServers": { "remotessd": { "url": "https://mcp.remotessd.com/mcp" } } }
+```
+
+Cursor shows a "Needs login" button next to the server, which starts the same OAuth sign-in. To use an agent key instead, add `"headers": { "Authorization": "Bearer rssd_..." }` next to `"url"`. Don't commit a project `mcp.json` that holds a key.
+
+#### What OAuth sign-in creates, and how to cut it off
+
+Allowing an app creates an ordinary agent key, named `MCP: <the app's name>`, with the folder and read-only setting you chose. It shows up in `GET /api/keys` like any other key.
+
+- Turning the key off (`POST /api/keys/<id>/revoke`) cuts the app off at once. Its next request gets `401 invalid_token`, and its refresh token is refused too, so it can't get a new access token. To use it again, connect it again.
+- An access token lasts 1 hour. The app renews it with its refresh token, which works only while the key is on. A connection unused for 30 days has to sign in again.
+- Connecting the same app again (same registration) replaces its earlier connection, and the earlier key is turned off.
+- The key itself never leaves the server. It is stored encrypted inside the OAuth grant, and the app only ever holds OAuth tokens.
+- Denying on the consent page creates no key. The short sign-in session behind the consent page (15 minutes) is ended as soon as you allow or deny.
+- The emailed link only works in the browser that started connecting, so a link sent to you by someone else's connection attempt can't connect their app to your drive.
+
+#### Endpoints and standards (for client authors)
+
+The server follows the MCP authorization spec, revision 2026-07-28, using Cloudflare's `@cloudflare/workers-oauth-provider` (1.4.0):
+
+| What | Where |
+| --- | --- |
+| Protected resource metadata (RFC 9728) | `GET /.well-known/oauth-protected-resource/mcp` |
+| Authorization server metadata (RFC 8414) | `GET /.well-known/oauth-authorization-server` |
+| Dynamic client registration (RFC 7591) | `POST /oauth/register` |
+| Client ID Metadata Documents | accepted: an `https://` client_id with a path |
+| Authorization (OAuth 2.1 code flow, PKCE S256 required for public clients) | `GET /authorize` |
+| Token, refresh and revocation (RFC 7009) | `POST /oauth/token` |
+
+- A request to `/mcp` without a valid token gets `401` with `WWW-Authenticate: Bearer resource_metadata="…"`, which is where a client starts discovery.
+- Tokens are bound to the resource `https://<host>/mcp` (RFC 8707). The authorization response includes `iss` (RFC 9207).
+- Scopes are `drive:read` and `drive:write`. The consent page decides them: a read-only grant gets `drive:read` only. The drive enforces the key's folder and read-only setting on every call, whatever the scopes.
+- Agent keys sent as `Authorization: Bearer rssd_...` are remoteSSD's own credentials, checked by the same drive that issued them. Only OAuth tokens and these keys are accepted.
+
+#### Running your own MCP server
+
+The MCP server needs a stable hostname of its own, because the OAuth issuer and the token audience are its URL. In `mcp/wrangler.jsonc`:
+
+1. Set the custom domain: `"routes": [{ "pattern": "mcp.example.com", "custom_domain": true }]`. Wrangler then creates the DNS record and certificate.
+2. Set the Worker variable `PUBLIC_URL` to `https://mcp.example.com`, and its service binding `DRIVE` to your drive Worker.
+3. On the drive Worker, set `SIGNIN_ORIGINS` to `https://mcp.example.com`. The drive only emails sign-in links that open pages on the origins listed there.
+4. Create the KV namespace for `OAUTH_KV` (tokens, grants and client registrations; secrets are stored only as hashes).
+
+Changing the hostname later signs every connected app out, because their tokens are bound to the old URL.
+
+#### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_files` | Lists a folder. |
+| `read_file` | Returns the text with its version. Binary comes back as base64. Takes `offset`/`length` and returns up to 256 KB per call. |
+| `write_file` | Saves; the last save wins. |
+| `safe_write_file` | Saves only if the file is still at `expected_version`. |
+| `move` | Moves or renames a file or folder. |
+| `delete` | Deletes a file or an empty folder. |
+| `make_folder` | Creates a folder with its parents. |
+| `search` | Searches by name and by content. |
+
+The tool descriptions tell the model the safe-write retry loop. A conflict answer says exactly what to do next. Writes through MCP are limited to 10 MB. Each tool call is one drive request, except `make_folder`, which makes one per path level, and `delete` on a folder, which makes two.
+
+### CLI: `remotessd`
+
+```
+node cli/remotessd.mjs login --url https://<drive service> --drive main   # paste the key; saved to ~/.config/remotessd/config.json (0600)
+remotessd ls -l /docs
+remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files go in 4 MB parts, 4 at a time
+remotessd cp :/media/video.mp4 ./copy.mp4
+remotessd cat -v /shared/todo.md > todo.md 2> ver   # "version N" on stderr
+remotessd put /shared/todo.md todo.md --if-unchanged "$(cut -d' ' -f2 ver)"   # exit 4: changed since; read again
+```
+
+Run `remotessd help` for every command. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | OK |
+| 1 | Other error |
+| 2 | Bad usage or not logged in |
+| 3 | Not found (also `search` with no results) |
+| 4 | Conflict: safe write refused, already exists, or folder not empty |
+| 5 | Key refused |
+| 6 | Network or server error |
+| 7 | Request limit reached |
+
+`REMOTESSD_URL`, `REMOTESSD_DRIVE` and `REMOTESSD_KEY` override the saved login. Without them or a login, the URL is `https://app.remotessd.com` and the drive is `-` (the key's own drive). The CLI is published on npm as `remotessd`; it needs Node 20 or later (`watch` needs 22) and has no dependencies. Node was chosen because it has no dependencies to install, shares its language and request code with the Worker and the MCP server, and installs anywhere with `npx remotessd`. A single-binary Go build is the alternative if machines without Node matter.
+
+### Python SDK: `remotessd`
+
+```python
+from remotessd import Drive, Conflict
+d = Drive(url="https://<drive service>", key="<key>")      # or REMOTESSD_URL / REMOTESSD_KEY
+d.write("/notes.md", "hello\n")
+text, v = d.read_text("/notes.md", with_version=True)
+d.safe_write("/notes.md", text + "more\n", v)                # raises Conflict if someone saved first
+d.append("/log.md", "one line\n")                            # safe-write loop with retries built in
+d.upload("big.iso", "/isos/big.iso"); d.download("/isos/big.iso", "copy.iso")
+d.search("TODO", path="/src"); d.move("/a", "/b"); d.mkdir("/x/y", parents=True); d.delete("/x", recursive=True)
+```
+
+Errors are `NotFound`, `Conflict` (with `.current_version`), `AuthError`, `QuotaExceeded` and `ServerError`, all subclasses of `RemoteSSDError`. See `python/examples/agent_notes.py`.
+
+## Web app and native shells
+
+The web app (React, in `web/`) is served as static assets by the same Worker as `/api` and `/d`, so one deploy updates the browser app, the Electron desktop shell and the Capacitor phone shells. It keeps the session key in `localStorage` and sends it as `Authorization: Bearer`; no cookies are used.
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/mobile/compatibility` | Public, no cookies, CORS open (`*`). Returns `{"product":"remoteSSD","apiVersion":1,"ready":true,"build":"<id>"}`. A shell's connect screen calls it before pointing its web view at the origin. |
+| `GET /api/version` | `{"build":"<id>","apiVersion":1}`. The build id comes from the deployed app's `build.json`. Open apps check it every 2 minutes and on focus, and reload when it changes (never during an upload). |
+| `GET /api/config` | `{"apiUrl","mcpUrl","billing"}` for the Connect screen; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. |
+| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a read-only key limited to that file that expires in 5 minutes, and answers with `Content-Disposition: attachment`. These keys don't appear in `GET /api/keys`. |
+| `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
+
+**Shell contract.** A shell adds `remoteSSD-Desktop/<version>` (Electron) or `remoteSSD-Mobile/<version>` (Capacitor) to its user agent; Capacitor is also detected by `window.Capacitor.isNativePlatform()`. Downloads, Stripe checkout and the billing portal are opened outside the web view: through `window.remoteSSDShell.openExternal(url)` if the shell exposes it (Electron preload), else Capacitor's Browser plugin, else `window.open`. Links to `/d/-/read?…&dl=1` are download links and belong in the system browser. The layout respects safe-area insets (`viewport-fit=cover`).
+
+**Email.** `EMAIL_MODE=cloudflare` sends through Cloudflare Email Sending with the `send_email` binding `EMAIL` from `EMAIL_FROM` (`remoteSSD <signin@remotessd.com>`). Automated tests set the `TEST_KEY` secret and send it as `x-test-key` on `POST /api/auth/request`; the answer then carries `testLink` and no email is sent. `EMAIL_MODE=log` (dev) writes the link to the Worker log instead.
+
+## Agent sign-up (`/join.txt` and `/api/join`)
+
+Most people sign up through their agent: they paste `Read https://remotessd.com/join.txt and follow it.` into it. `join.txt` (source: `do-proto/src/join.txt`) tells the agent to ask only for the person's email and then run a device-style flow, so the agent never sees the emailed link. The app serves its own copy at `/join.txt` with `PUBLIC_URL` (or its own origin) as the API address; the website's copy is rendered with `sh do-proto/render-join-txt.sh` (production addresses).
+
+| Request | Who | What it does |
+| --- | --- | --- |
+| `POST /api/join {"email","agent"}` | agent | Emails the person a link and a code. Returns `{"join_id","poll_secret","code","expires_in":900,"interval":5}`. `agent` is a plain name of up to 60 characters, no web addresses. 429 `ERATE` with `retry_after` after 5 requests an hour per email or 20 per IP. |
+| `POST /api/join/poll {"join_id","poll_secret"}` | agent | `{"status":"pending","interval","expires_in"}`, `{"status":"denied"}`, `{"status":"expired"}`, or once only `{"status":"approved","key","key_id","key_name","drive","folder","read_only","api_url","mcp_url","keys_url"}`. Afterwards `410 {"status":"used"}`. A wrong secret is `404 ENOENT`. |
+| `GET /join?token=` | person | The approval page (web app). It signs in with `POST /api/join/open {"token"}` (creating the account and drive if new; the link works once), shows the agent's name and code, and offers the whole drive or one folder, read-write or read-only. |
+| `GET /api/join/info?id=` and `POST /api/join/decide {"join_id","approve","folder","read_only"}` | person's session | Used by the approval page. Only a session of the account that owns the email can decide. |
+
+- A request expires 15 minutes after `POST /api/join`, approved or not.
+- Only SHA-256 hashes of the link token, the poll secret and the caller's IP are stored (D1 table `joins`, migration 0003).
+- The key is made when the agent collects it, as an ordinary agent key named after the agent, so it shows in `GET /api/keys` and is turned off with `POST /api/keys/<id>/revoke`.
+- These are `/api` calls, which are never billed.
+- Tests: with the `TEST_KEY` secret in `x-test-key`, `POST /api/join` also returns `testLink` and sends no email. `web/test/join-e2e.mjs` plays both sides against a deployment.

@@ -1,0 +1,49 @@
+// remoteSSD drive Worker, production template: the web app (../web/dist, served as static assets), the account
+// API (/api) and the drive (/d) on one Worker, with one Durable Object per drive, file chunks in R2 and accounts in D1.
+//
+// One-time setup in your Cloudflare account:
+//   npx wrangler r2 bucket create remotessd-chunks
+//   npx wrangler d1 create remotessd-db                 # put the printed database_id below
+//   npx wrangler d1 migrations apply remotessd-db --remote
+//   npx wrangler email sending enable <your domain>     # for EMAIL_MODE "cloudflare"
+// Secrets (never in this file):
+//   npx wrangler secret put ADMIN_KEY                   # admin endpoints and /__stats
+//   npx wrangler secret put STRIPE_SECRET_KEY           # optional: paid plans, see docs/BILLING.md
+//   npx wrangler secret put STRIPE_WEBHOOK_SECRET       # optional: paid plans
+// Deploy: (cd ../web && npm ci && npm run build) && npx wrangler deploy
+// For a throwaway test deployment use wrangler.dev.jsonc instead.
+{
+  "name": "remotessd-drive",
+  "main": "src/app.js",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  // Replace with your own hostname. The routes and the URL vars below must agree.
+  "routes": [{ "pattern": "app.remotessd.com", "custom_domain": true }],
+  "limits": { "cpu_ms": 300000 },
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt"]
+  },
+  "vars": {
+    "EMAIL_MODE": "cloudflare",
+    "EMAIL_FROM": "remoteSSD <signin@remotessd.com>",
+    "PUBLIC_URL": "https://app.remotessd.com",
+    "LINK_BASE": "https://app.remotessd.com/signin",
+    "MCP_URL": "https://mcp.remotessd.com/mcp",
+    // Origins of MCP servers whose OAuth sign-in page an emailed link may open (comma-separated).
+    "SIGNIN_ORIGINS": "https://mcp.remotessd.com",
+    "BILLING_RETURN_URL": "https://app.remotessd.com/billing",
+    // How many accounts may be created (0 = no limit). No DRIVE_CAP here: plan limits apply.
+    "MAX_ACCOUNTS": "0",
+    "DRIVES": ""
+  },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["signin@remotessd.com"] }],
+  "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],
+  "r2_buckets": [{ "binding": "CHUNKS", "bucket_name": "remotessd-chunks" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "remotessd-db", "database_id": "<your D1 database id>", "migrations_dir": "migrations-accounts" }]
+}

@@ -1,0 +1,364 @@
+"""Python SDK for remoteSSD drives.
+
+    from remotessd import Drive
+    d = Drive(url="https://...", key="...")          # or Drive() to read REMOTESSD_URL / REMOTESSD_KEY
+    d.write("/notes.md", "hello\\n")
+    text, version = d.read_text("/notes.md", with_version=True)
+    d.update("/notes.md", lambda old: old + "one more line\\n")   # safe write with retries
+
+Every method makes one or a few HTTPS requests to the drive. Errors are raised as
+subclasses of RemoteSSDError (NotFound, Conflict, AuthError, QuotaExceeded, ...).
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import BinaryIO, Callable, Iterator, Optional, Union
+
+import httpx
+
+__all__ = [
+    "Drive", "Entry", "SearchHit", "RemoteSSDError", "NotFound", "Conflict", "AuthError",
+    "QuotaExceeded", "ServerError", "CHUNK",
+]
+__version__ = "0.1.0"
+
+CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
+SMALL = 8 * 1024 * 1024  # up to this size a file goes up or down in one request
+
+
+class RemoteSSDError(Exception):
+    def __init__(self, message: str, status: int = 0, errno: str = "", body: Optional[dict] = None):
+        super().__init__(message)
+        self.status, self.errno, self.body = status, errno, body or {}
+
+
+class NotFound(RemoteSSDError):
+    pass
+
+
+class Conflict(RemoteSSDError):
+    """A safe write was refused (the file changed, or already exists), or a folder isn't empty.
+
+    `current_version` is the file's version now, when the drive reported it."""
+
+    @property
+    def current_version(self) -> Optional[int]:
+        return self.body.get("version")
+
+
+class AuthError(RemoteSSDError):
+    pass
+
+
+class QuotaExceeded(RemoteSSDError):
+    pass
+
+
+class ServerError(RemoteSSDError):
+    pass
+
+
+@dataclass
+class Entry:
+    path: str
+    kind: str  # "file", "dir" or "link"
+    size: int
+    version: int
+    mode: int
+    mtime: float  # seconds since the epoch
+    raw: dict = field(repr=False, default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        return self.path.rsplit("/", 1)[-1] or "/"
+
+    @property
+    def is_dir(self) -> bool:
+        return self.kind == "dir"
+
+    @classmethod
+    def _from(cls, d: dict) -> "Entry":
+        return cls(path=d["path"], kind={"f": "file", "d": "dir", "l": "link"}.get(d["kind"], d["kind"]),
+                   size=d["size"], version=d["version"], mode=d.get("mode", 0), mtime=d.get("mtime", 0) / 1000, raw=d)
+
+
+@dataclass
+class SearchHit:
+    path: str
+    match: str  # "name" or "content"
+    version: int
+    size: int
+    lines: list  # [(line_number, text)] for content matches
+
+
+def _norm(path: str) -> str:
+    return "/" + "/".join(p for p in str(path).split("/") if p)
+
+
+class Drive:
+    """A connection to one remoteSSD drive.
+
+    url: the drive service, e.g. https://app.remotessd.com (env REMOTESSD_URL)
+    key: an agent key (env REMOTESSD_KEY). Sent as `Authorization: Bearer <key>`.
+    drive: the drive name (env REMOTESSD_DRIVE, default "main"). An account key (rssd_<drive>_...)
+        names its own drive, which is then used instead.
+    """
+
+    def __init__(self, url: Optional[str] = None, key: Optional[str] = None, drive: Optional[str] = None,
+                 timeout: float = 60.0, client: Optional[httpx.Client] = None):
+        self.url = (url or os.environ.get("REMOTESSD_URL", "")).rstrip("/")
+        self.key = key or os.environ.get("REMOTESSD_KEY", "")
+        self.drive = drive or os.environ.get("REMOTESSD_DRIVE", "main")
+        m = re.match(r"rssd_([0-9a-f]{20})_", self.key)
+        if m:
+            self.drive = m.group(1)
+        if not self.url or not self.key:
+            raise ValueError("Drive needs url and key (or REMOTESSD_URL and REMOTESSD_KEY)")
+        self._http = client or httpx.Client(timeout=timeout, http2=False)
+        self._http.headers.update({"authorization": f"Bearer {self.key}", "x-client": "python"})
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> "Drive":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ---------- low level ----------
+    def _url(self, op: str) -> str:
+        return f"{self.url}/d/{self.drive}/{op}"
+
+    def _req(self, method: str, op: str, params: dict, what: str = "", **kw) -> httpx.Response:
+        params = {k: v for k, v in params.items() if v is not None}
+        for attempt in range(3):
+            try:
+                r = self._http.request(method, self._url(op), params=params, **kw)
+            except httpx.TransportError as e:
+                if method == "GET" and attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                raise ServerError(f"network error: {e}") from e
+            if r.status_code >= 500 and method == "GET" and attempt < 2:
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            break
+        if r.is_success:
+            return r
+        try:
+            body = r.json()
+        except ValueError:
+            body = {"error": r.text[:200]}
+        errno = body.get("errno", "")
+        what = what or params.get("path", op)
+        msg = f"{what}: {errno or r.status_code} {body.get('error', '')}".strip()
+        if r.status_code in (401, 403):
+            raise AuthError("key refused", r.status_code, errno, body)
+        if r.status_code == 404:
+            raise NotFound(f"{what}: not found", 404, errno, body)
+        if r.status_code == 409:
+            raise Conflict(msg + (f" (current version {body['version']})" if "version" in body else ""), 409, errno, body)
+        if r.status_code == 429:
+            raise QuotaExceeded("request limit reached", 429, errno, body)
+        if r.status_code >= 500:
+            raise ServerError(msg, r.status_code, errno, body)
+        raise RemoteSSDError(msg, r.status_code, errno, body)
+
+    # ---------- reading ----------
+    def stat(self, path: str) -> Entry:
+        return Entry._from(self._req("GET", "stat", {"path": _norm(path)}).json())
+
+    def exists(self, path: str) -> bool:
+        try:
+            self.stat(path)
+            return True
+        except NotFound:
+            return False
+
+    def list(self, path: str = "/") -> list[Entry]:
+        b = self._req("GET", "list", {"path": _norm(path)}).json()
+        return sorted((Entry._from(e) for e in b["entries"]), key=lambda e: e.path)
+
+    def read(self, path: str, offset: int = 0, length: Optional[int] = None, with_version: bool = False):
+        """Bytes of a file, or of the range [offset, offset+length). Big files are fetched in 4 MB parts."""
+        path = _norm(path)
+        if offset == 0 and length is None:
+            r = self._req("GET", "read", {"path": path}, headers={"range": f"bytes=0-{SMALL - 1}"})
+            md = json.loads(r.headers.get("x-meta", "{}"))
+            if md.get("size", 0) <= SMALL:
+                return (r.content, md["version"]) if with_version else r.content
+            length = md["size"]
+        if length is not None and length <= 0:
+            return (b"", self.stat(path).version) if with_version else b""
+        if length is not None and length <= SMALL:
+            r = self._range(path, offset, offset + length - 1)
+            data, ver = (r.content, json.loads(r.headers["x-meta"])["version"]) if r is not None else (b"", None)
+            return (data, ver) if with_version else data
+        st = self.stat(path)
+        end = st.size if length is None else min(st.size, offset + length)
+        parts = list(range(offset, end, CHUNK))
+
+        def get(a: int) -> bytes:
+            r = self._range(path, a, min(end, a + CHUNK) - 1)
+            if r is None:
+                return b""
+            if json.loads(r.headers["x-meta"])["version"] != st.version:
+                raise Conflict(f"{path}: changed while reading; try again", 409, "ECONFLICT", {})
+            return r.content
+
+        with ThreadPoolExecutor(4) as ex:
+            data = b"".join(ex.map(get, parts))
+        return (data, st.version) if with_version else data
+
+    def _range(self, path: str, a: int, b: int) -> Optional[httpx.Response]:
+        try:
+            return self._req("GET", "read", {"path": path}, headers={"range": f"bytes={a}-{b}"})
+        except RemoteSSDError as e:
+            if e.status == 416:
+                return None
+            raise
+
+    def read_text(self, path: str, encoding: str = "utf-8", with_version: bool = False):
+        data, v = self.read(path, with_version=True)
+        return (data.decode(encoding), v) if with_version else data.decode(encoding)
+
+    def download(self, path: str, dest: Union[str, Path]) -> Entry:
+        """Copy a drive file to a local file, in 4 MB parts for big files, without holding it all in memory."""
+        path, dest = _norm(path), Path(dest)
+        st = self.stat(path)
+        tmp = dest.with_name(f".{dest.name}.remotessd-{os.getpid()}")
+        try:
+            with open(tmp, "wb") as f:
+                f.truncate(st.size)
+
+                def get(a: int) -> None:
+                    r = self._range(path, a, min(st.size, a + CHUNK) - 1)
+                    if r is None:
+                        return
+                    if json.loads(r.headers["x-meta"])["version"] != st.version:
+                        raise Conflict(f"{path}: changed while copying; try again", 409, "ECONFLICT", {})
+                    with open(tmp, "r+b") as g:
+                        g.seek(a)
+                        g.write(r.content)
+
+                with ThreadPoolExecutor(4) as ex:
+                    list(ex.map(get, range(0, st.size, CHUNK)))
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return st
+
+    def search(self, query: str, path: str = "/", where: str = "both", limit: int = 50) -> list[SearchHit]:
+        """Find files by name and by text inside files up to 64 KB. `where`: both, name or content."""
+        b = self._req("GET", "search", {"q": query, "path": _norm(path), "in": None if where == "both" else where,
+                                        "limit": limit}, what="search").json()
+        return [SearchHit(path=x["path"], match=x["match"], version=x["version"], size=x["size"],
+                          lines=[(l["line"], l["text"]) for l in x.get("lines", [])]) for x in b["results"]]
+
+    # ---------- writing ----------
+    def write(self, path: str, data: Union[bytes, str, BinaryIO], if_version: Optional[int] = None) -> Entry:
+        """Create or replace a whole file. Last save wins unless if_version is given.
+
+        if_version=N saves only if the file is still at version N (a safe write); if_version=0 saves
+        only if the file does not exist. Raises Conflict otherwise, and nothing is written."""
+        path = _norm(path)
+        if isinstance(data, str):
+            data = data.encode()
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            data = data.read()
+        data = bytes(data)
+        if len(data) <= SMALL:
+            return Entry._from(self._req("POST", "write", {"path": path, "ifVersion": if_version}, content=data).json())
+        parts = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
+        return self._commit_chunks(path, len(data), parts, if_version)
+
+    def _commit_chunks(self, path: str, size: int, parts, if_version: Optional[int]) -> Entry:
+        def put(part: bytes) -> list:
+            return [self._req("PUT", "chunk", {"path": path}, content=part).json()["key"], len(part)]
+
+        with ThreadPoolExecutor(4) as ex:
+            keys = list(ex.map(put, parts))
+        return Entry._from(self._req("POST", "commit", {"path": path, "ifVersion": if_version},
+                                     json={"size": size, "chunks": keys}).json())
+
+    def upload(self, src: Union[str, Path], path: str, if_version: Optional[int] = None) -> Entry:
+        """Copy a local file to the drive, in 4 MB parts for big files."""
+        src = Path(src)
+        size = src.stat().st_size
+        if size <= SMALL:
+            return self.write(path, src.read_bytes(), if_version)
+
+        def parts() -> Iterator[bytes]:
+            with open(src, "rb") as f:
+                while True:
+                    b = f.read(CHUNK)
+                    if not b:
+                        return
+                    yield b
+
+        return self._commit_chunks(_norm(path), size, parts(), if_version)
+
+    def safe_write(self, path: str, data: Union[bytes, str], expected_version: int) -> Entry:
+        """Save only if the file is still at expected_version (0 = must not exist). Raises Conflict if not."""
+        return self.write(path, data, if_version=expected_version)
+
+    def update(self, path: str, change: Callable[[str], str], retries: int = 50, create: bool = True,
+               encoding: str = "utf-8") -> Entry:
+        """Read-modify-write with safe writes: read the file, apply `change` to its text, save only if
+        nobody saved in between, and on a conflict read again and retry. `change` must be safe to call
+        more than once. A missing file starts as "" when create is True."""
+        path = _norm(path)
+        for attempt in range(retries):
+            try:
+                text, version = self.read_text(path, encoding, with_version=True)
+            except NotFound:
+                if not create:
+                    raise
+                text, version = "", 0
+            try:
+                return self.write(path, change(text).encode(encoding), if_version=version)
+            except Conflict:
+                time.sleep(min(0.05 * (attempt + 1), 0.5) * (0.5 + random.random()))
+        raise Conflict(f"{path}: still changing after {retries} tries", 409, "ECONFLICT", {})
+
+    def append(self, path: str, text: str, **kw) -> Entry:
+        """Append text to a file with safe writes (no other writer's change is lost)."""
+        return self.update(path, lambda old: old + text, **kw)
+
+    def mkdir(self, path: str, parents: bool = False) -> None:
+        parts = [p for p in _norm(path).split("/") if p]
+        start = 1 if parents else len(parts)
+        for i in range(start, len(parts) + 1):
+            p = "/" + "/".join(parts[:i])
+            try:
+                self._req("POST", "mkdir", {"path": p})
+            except Conflict:
+                if not parents or self.stat(p).kind != "dir":
+                    raise
+
+    def move(self, src: str, dst: str) -> Entry:
+        """Move or rename a file or folder in one atomic step. Replaces an existing file at dst."""
+        return Entry._from(self._req("POST", "mv", {"path": _norm(src), "to": _norm(dst)}).json())
+
+    def delete(self, path: str, recursive: bool = False, if_version: Optional[int] = None) -> None:
+        """Delete a file or link, or an empty folder (or a whole tree with recursive=True)."""
+        path = _norm(path)
+        try:
+            self._req("POST", "rm", {"path": path, "ifVersion": if_version})
+            return
+        except RemoteSSDError as e:
+            if e.errno != "EISDIR":
+                raise
+        if recursive:
+            for e in self.list(path):
+                self.delete(e.path, recursive=True)
+        self._req("POST", "rmdir", {"path": path})

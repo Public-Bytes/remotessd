@@ -1,0 +1,152 @@
+// Talks to the remoteSSD Worker that serves this app: /api/... for the account, /d/-/<op> for the drive.
+// The session is a bearer key kept in localStorage (no cookies), so the same code works in a browser tab,
+// the Electron shell and the Capacitor shells.
+
+const SESSION = "remotessd_session";
+const EMAIL = "remotessd_email";
+export const CLIENT_ID = "web-" + Math.random().toString(36).slice(2, 10);
+export const CHUNK = 4 * 1024 * 1024;
+
+const store = {
+  get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k: string, v: string | null) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* private mode */ } },
+};
+export const session = {
+  get token() { return store.get(SESSION); },
+  get email() { return store.get(EMAIL); },
+  get drive() { const m = /^rssd_([0-9a-f]{20})_/.exec(store.get(SESSION) || ""); return m ? m[1] : null; },
+  save(token: string, email: string) { store.set(SESSION, token); store.set(EMAIL, email); },
+  clear() { store.set(SESSION, null); store.set(EMAIL, null); },
+};
+
+export class ApiError extends Error {
+  status: number; errno: string; body: any;
+  constructor(status: number, body: any) {
+    super(body?.error || body?.errno || `request failed (${status})`);
+    this.status = status; this.errno = body?.errno || ""; this.body = body;
+  }
+}
+let onSignedOut: () => void = () => {};
+export const setSignedOutHandler = (f: () => void) => { onSignedOut = f; };
+
+async function req(url: string, init: RequestInit = {}, auth = true): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (auth && session.token) headers.set("authorization", "Bearer " + session.token);
+  headers.set("x-client", CLIENT_ID);
+  const r = await fetch(url, { ...init, headers, credentials: "omit" });
+  if (!r.ok) {
+    let body: any = null;
+    try { body = await r.json(); } catch { body = { error: `${r.status} ${r.statusText}` }; }
+    if (r.status === 401 && auth && url.startsWith("/api/") && session.token) { session.clear(); onSignedOut(); }
+    throw new ApiError(r.status, body);
+  }
+  return r;
+}
+const json = async <T,>(url: string, init: RequestInit = {}, auth = true): Promise<T> => (await req(url, init, auth)).json();
+const post = <T,>(url: string, body?: unknown, auth = true) =>
+  json<T>(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) }, auth);
+
+// ---- account
+export type Key = { id: string; kind: string; name: string; folder: string; readOnly: boolean; expires: number | null; revoked: number | null; created: number; active: boolean };
+export type Usage = { drive: string; plan: string; planName: string; seats: number; month: string; ops: number; opsLimit: number; storageBytes: number; storageLimit: number; resets: string };
+export type Billing = { plan: string; planName?: string; seats: number; status: string; renews: string | null; endsAt?: string | null;
+  paymentFailed?: string | null; limits?: { ops: number; storage: number }; canManage?: boolean };
+export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
+export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean };
+
+export const api = {
+  requestLink: (email: string) => post<{ ok: boolean; expiresIn: number; testLink?: string }>("/api/auth/request", { email }, false),
+  verify: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token }, false),
+  logout: () => post("/api/auth/logout"),
+  me: () => json<{ drive: string; key: Key }>("/api/me"),
+  usage: () => json<Usage>("/api/usage"),
+  keys: () => json<{ keys: Key[] }>("/api/keys"),
+  createKey: (k: { name: string; folder: string; readOnly: boolean; ttl: number | null }) => post<Key & { key: string }>("/api/keys", k),
+  revokeKey: (id: string) => post<Key>(`/api/keys/${id}/revoke`),
+  link: (path: string) => post<{ url: string; expires: number }>("/api/links", { path }),
+  joinOpen: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string }; join: JoinReq }>("/api/join/open", { token }, false),
+  joinInfo: (id: string) => json<JoinReq>(`/api/join/info?id=${encodeURIComponent(id)}`),
+  joinDecide: (join_id: string, approve: boolean, folder: string, read_only: boolean) => post<JoinReq>("/api/join/decide", { join_id, approve, folder, read_only }),
+  config: () => json<Config>("/api/config", {}, false),
+  version: () => json<{ build: string | null }>("/api/version", { cache: "no-store" }, false),
+  // A 404 means this deployment has no billing routes.
+  billing: () => json<Billing>("/api/billing"),
+  checkout: (plan: string, seats: number) => post<{ url: string }>("/api/billing/checkout", { plan, seats }),
+  portal: () => post<{ url: string }>("/api/billing/portal"),
+};
+
+// ---- drive
+export type Entry = { id: number; path: string; kind: "f" | "d" | "l"; mode: number; size: number; version: number; mtime: number; data?: string };
+export type SearchHit = { path: string; kind: "f" | "d" | "l"; size: number; version: number; mtime: number; match: "name" | "content"; lines?: { line: number; text: string }[] };
+const q = (o: Record<string, string | number | undefined>) =>
+  Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join("&");
+const d = (op: string, o: Record<string, string | number | undefined> = {}) => `/d/-/${op}?${q(o)}`;
+
+export const drive = {
+  list: (path: string) => json<{ dir: Entry; entries: Entry[] }>(d("list", { path })),
+  stat: (path: string) => json<Entry>(d("stat", { path })),
+  mkdir: (path: string) => json<Entry>(d("mkdir", { path }), { method: "POST" }),
+  mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
+  rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
+  rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
+  search: (qs: string, path = "/") => json<{ results: SearchHit[]; truncated: boolean }>(d("search", { q: qs, path, limit: 100 })),
+  read: (path: string) => req(d("read", { path })),
+  async removeTree(path: string, onStep?: (p: string) => void): Promise<void> {
+    const { entries } = await drive.list(path);
+    for (const e of entries) {
+      if (e.kind === "d") await drive.removeTree(e.path, onStep);
+      else { onStep?.(e.path); await drive.rm(e.path); }
+    }
+    await drive.rmdir(path);
+  },
+  // Small files in one request; bigger ones in 4 MB parts, 4 at a time, then one commit, so the file
+  // appears all at once. onProgress gets bytes sent so far.
+  async upload(path: string, file: Blob, onProgress?: (sent: number) => void, signal?: AbortSignal): Promise<Entry> {
+    if (file.size <= CHUNK) {
+      const r = await json<Entry>(d("write", { path }), { method: "POST", body: file, signal });
+      onProgress?.(file.size);
+      return r;
+    }
+    const n = Math.ceil(file.size / CHUNK);
+    const keys: [string, number][] = new Array(n); // the drive's chunk list: [key, size]
+    let next = 0, sent = 0;
+    const worker = async () => {
+      while (next < n) {
+        const i = next++;
+        const part = file.slice(i * CHUNK, Math.min((i + 1) * CHUNK, file.size));
+        let tries = 0;
+        for (;;) {
+          try {
+            const r = await json<{ key: string }>(d("chunk"), { method: "PUT", body: part, signal });
+            keys[i] = [r.key, part.size]; break;
+          } catch (e) {
+            if (signal?.aborted || (e instanceof ApiError && e.status < 500) || ++tries >= 3) throw e;
+            await new Promise((res) => setTimeout(res, 500 * tries));
+          }
+        }
+        sent += part.size; onProgress?.(sent);
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    return json<Entry>(d("commit", { path }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size: file.size, chunks: keys }), signal });
+  },
+};
+
+// ---- change feed
+export type FeedEvent = { type: string; path: string; to?: string; dir?: boolean; c?: string; t: number };
+export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) => void): () => void {
+  let ws: WebSocket | null = null, stopped = false, timer: number | undefined, ping: number | undefined, delay = 1000;
+  const open = () => {
+    if (stopped || !session.token) return;
+    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?key=${encodeURIComponent(session.token)}`;
+    ws = new WebSocket(url);
+    ws.onopen = () => { delay = 1000; onState(true); ping = window.setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30000); };
+    ws.onmessage = (m) => { if (m.data === "pong") return; try { onEvent(JSON.parse(m.data)); } catch { /* ignore */ } };
+    ws.onclose = () => {
+      onState(false); clearInterval(ping);
+      if (!stopped) { timer = window.setTimeout(open, delay); delay = Math.min(delay * 2, 30000); }
+    };
+  };
+  open();
+  return () => { stopped = true; clearTimeout(timer); clearInterval(ping); ws?.close(); };
+}

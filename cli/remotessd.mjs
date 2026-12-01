@@ -1,0 +1,363 @@
+#!/usr/bin/env node
+// remotessd: command-line client for a remoteSSD drive. Node 20+ (watch needs 22+), no dependencies.
+// Run `remotessd help` for usage. Exit codes are listed in HELP below.
+import { readFileSync, writeFileSync, mkdirSync, existsSync, createReadStream, statSync, renameSync, unlinkSync, chmodSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, dirname, basename } from "node:path";
+
+const VERSION = "0.1.0";
+const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
+const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
+const PAR = 4; // chunk requests in flight
+const DEFAULT_URL = "https://app.remotessd.com";
+
+const EXIT = { OK: 0, ERROR: 1, USAGE: 2, NOTFOUND: 3, CONFLICT: 4, AUTH: 5, NETWORK: 6, QUOTA: 7 };
+const HELP = `remotessd ${VERSION}: use a remoteSSD drive from scripts.
+
+Usage: remotessd <command> [options]
+
+  login [--key KEY] [--url URL] [--drive NAME]   check a key and save it (key is read from stdin if not given)
+  ls [-l] [--json] [PATH]                       list a folder (default /)
+  stat [--json] PATH                            show size, version, kind, mode and time
+  cat [-v] [--range A-B] PATH                   print a file; -v prints "version N" to stderr
+  cp SRC DST                                    copy; mark the drive side with a leading colon:
+                                                  remotessd cp ./big.iso :/isos/big.iso
+                                                  remotessd cp :/isos/big.iso ./big.iso
+                                                  use - for stdin or stdout. Big files move in 4 MB parts.
+  put PATH [FILE|-] [--if-unchanged V | --if-absent]
+                                                write FILE (or stdin) to PATH. --if-unchanged V saves only
+                                                if PATH is still at version V; --if-absent only if it doesn't exist
+  mv SRC DST                                    move or rename a file or folder (atomic)
+  rm [-r] PATH                                  delete a file, or an empty folder; -r deletes a folder tree
+  mkdir [-p] PATH                               create a folder; -p creates parents and accepts an existing folder
+  search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
+  watch [--json]                                print changes made to the drive as they happen
+
+Settings come from ~/.config/remotessd/config.json (written by login), overridden by
+REMOTESSD_URL, REMOTESSD_DRIVE and REMOTESSD_KEY. The URL defaults to ${DEFAULT_URL} and the
+drive to "-" (the drive the key belongs to). Agents: see https://remotessd.com/join.txt
+
+Exit codes: 0 ok, 1 other error, 2 bad usage, 3 not found, 4 conflict (safe write refused,
+already exists, folder not empty), 5 key refused, 6 network or server error, 7 request limit reached.`;
+
+class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+
+// ---------- settings ----------
+const cfgDir = process.env.REMOTESSD_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "remotessd");
+const cfgFile = join(cfgDir, "config.json");
+function loadCfg() {
+  let c = {};
+  try { c = JSON.parse(readFileSync(cfgFile, "utf8")); } catch {}
+  return {
+    url: (process.env.REMOTESSD_URL || c.url || DEFAULT_URL).replace(/\/+$/, ""),
+    drive: process.env.REMOTESSD_DRIVE || c.drive || "-",
+    key: process.env.REMOTESSD_KEY || c.key || "",
+  };
+}
+
+// An account key (rssd_<drive>_<secret>) names its own drive; --drive only matters for dev keys.
+const driveOf = (cfg) => (/^rssd_([0-9a-f]{20})_/.exec(cfg.key) || [])[1] || cfg.drive;
+
+// ---------- HTTP ----------
+function client(cfg) {
+  if (!cfg.url || !cfg.key) throw new Fail(EXIT.USAGE, "not logged in: run `remotessd login` or set REMOTESSD_KEY");
+  const call = async (op, q = {}, init = {}) => {
+    const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)]));
+    let r;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        r = await fetch(`${cfg.url}/d/${encodeURIComponent(driveOf(cfg))}/${op}?${qs}`, { ...init, headers: { authorization: `Bearer ${cfg.key}`, "x-client": "cli", ...(init.headers || {}) } });
+      } catch (e) {
+        if (attempt < 2 && init.method !== "POST") { await new Promise((s) => setTimeout(s, 300 * (attempt + 1))); continue; }
+        throw new Fail(EXIT.NETWORK, `network error: ${e.cause?.code || e.message}`);
+      }
+      // Retry server errors on reads only; a write may have been applied.
+      if (r.status >= 500 && attempt < 2 && (init.method || "GET") === "GET") { await new Promise((s) => setTimeout(s, 300 * (attempt + 1))); continue; }
+      return r;
+    }
+  };
+  const check = async (r, what) => {
+    if (r.ok) return r;
+    let b = {};
+    const t = await r.text();
+    try { b = JSON.parse(t); } catch { b = { error: t.slice(0, 200) }; }
+    const e = b.errno || "";
+    if (r.status === 401 || r.status === 403) throw new Fail(EXIT.AUTH, "key refused");
+    if (r.status === 429) throw new Fail(EXIT.QUOTA, "request limit reached");
+    if (r.status === 404) throw new Fail(EXIT.NOTFOUND, `${what}: not found`);
+    if (r.status === 409) {
+      const err = new Fail(EXIT.CONFLICT, e === "ECONFLICT" ? `${what}: changed since version given (now version ${b.version})`
+        : e === "EEXIST" ? `${what}: already exists${b.version != null ? ` (version ${b.version})` : ""}` : `${what}: ${e || "conflict"}`);
+      err.version = b.version; err.errno = e; throw err;
+    }
+    if (r.status >= 500) throw new Fail(EXIT.NETWORK, `${what}: server error ${r.status} ${b.error || ""}`.trim());
+    throw new Fail(EXIT.ERROR, `${what}: ${e || r.status} ${b.error || ""}`.trim());
+  };
+  const json = async (op, q, init, what = q?.path) => (await check(await call(op, q, init), what)).json();
+  return { call, check, json };
+}
+
+async function pool(n, total, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, total) }, async () => { while (i < total) await fn(i++); }));
+}
+
+// ---------- helpers ----------
+const rpath = (p) => "/" + String(p || "/").replace(/^:/, "").split("/").filter(Boolean).join("/");
+const kindName = { f: "file", d: "dir", l: "link" };
+function parseArgs(argv, spec) {
+  // spec: { flag: "bool" | "value" }, aliases as "-l": "long"
+  const opts = {}, pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
+    if (a.startsWith("-") && a !== "-") {
+      let [name, val] = a.replace(/^--?/, "").split(/=(.*)/s);
+      name = spec.alias?.[name] || name;
+      if (!(name in spec)) throw new Fail(EXIT.USAGE, `unknown option ${a}`);
+      if (spec[name] === "bool") opts[name] = true;
+      else { if (val === undefined) { val = argv[++i]; if (val === undefined) throw new Fail(EXIT.USAGE, `${a} needs a value`); } opts[name] = val; }
+    } else pos.push(a);
+  }
+  return { opts, pos };
+}
+const need = (pos, n, usage) => { if (pos.length < n) throw new Fail(EXIT.USAGE, `usage: remotessd ${usage}`); };
+const fmtTime = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+const out = (s) => process.stdout.write(s);
+
+async function readStdin() { const parts = []; for await (const c of process.stdin) parts.push(c); return Buffer.concat(parts); }
+
+// Uploads a local file (or a buffer) to PATH. Small data goes in one write request; bigger files go as
+// pieces of up to 4 MB (PAR at a time) followed by one commit that lists them as [key, size].
+// ifVersion makes it a safe write.
+async function upload(c, path, src, ifVersion) {
+  const q = { path, ifVersion };
+  if (Buffer.isBuffer(src) && src.length <= SMALL) return c.json("write", q, { method: "POST", body: src });
+  const size = Buffer.isBuffer(src) ? src.length : statSync(src).size;
+  if (size <= SMALL) return c.json("write", q, { method: "POST", body: readFileSync(src) });
+  const n = Math.ceil(size / CHUNK), keys = new Array(n);
+  const fh = Buffer.isBuffer(src) ? null : await open(src, "r");
+  try {
+    await pool(PAR, n, async (i) => {
+      const len = Math.min(CHUNK, size - i * CHUNK);
+      let part;
+      if (fh) { part = Buffer.alloc(len); await fh.read(part, 0, len, i * CHUNK); } else part = src.subarray(i * CHUNK, i * CHUNK + len);
+      keys[i] = [(await c.json("chunk", { path }, { method: "PUT", body: part })).key, len];
+    });
+  } finally { await fh?.close(); }
+  return c.json("commit", q, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size, chunks: keys }) });
+}
+
+// Downloads PATH to a local file (or stdout with "-"). Big files come down as 4 MB ranges, PAR at a
+// time, written in place into a temporary file that is renamed when complete.
+async function download(c, path, dest) {
+  const st = await c.json("stat", { path });
+  if (st.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
+  if (dest === "-" && st.size <= SMALL) {
+    const r = await c.check(await c.call("read", { path }), path);
+    out(Buffer.from(await r.arrayBuffer())); return st;
+  }
+  const tmp = dest === "-" ? null : join(dirname(dest), `.${basename(dest)}.remotessd-${process.pid}`);
+  const fh = tmp ? await open(tmp, "w") : null;
+  const n = Math.max(1, Math.ceil(st.size / CHUNK));
+  const done = new Map(); let next = 0; // for stdout: write parts in order
+  try {
+    await pool(PAR, n, async (i) => {
+      const a = i * CHUNK, b = Math.min(st.size, a + CHUNK) - 1;
+      const r = await c.check(await c.call("read", { path }, st.size ? { headers: { range: `bytes=${a}-${b}` } } : {}), path);
+      const md = JSON.parse(r.headers.get("x-meta") || "{}");
+      if (md.version !== st.version) throw new Fail(EXIT.CONFLICT, `${path}: changed while copying (version ${st.version} -> ${md.version}); try again`);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (fh) await fh.write(buf, 0, buf.length, a);
+      else { done.set(i, buf); while (done.has(next)) { out(done.get(next)); done.delete(next++); } }
+    });
+    if (fh) { await fh.close(); renameSync(tmp, dest); }
+  } catch (e) { if (fh) { await fh.close().catch(() => {}); try { unlinkSync(tmp); } catch {} } throw e; }
+  return st;
+}
+
+// ---------- commands ----------
+const cmds = {
+  async login(argv) {
+    const { opts } = parseArgs(argv, { url: "value", drive: "value", key: "value" });
+    const cur = loadCfg();
+    const cfg = { url: (opts.url || cur.url).replace(/\/+$/, ""), drive: opts.drive || cur.drive, key: opts.key || "" };
+    if (!cfg.key) {
+      if (process.stdin.isTTY) process.stderr.write("Paste the drive key and press Enter: ");
+      cfg.key = (await readStdin()).toString().trim().split("\n")[0].trim();
+    }
+    if (!cfg.key) throw new Fail(EXIT.USAGE, "no key given");
+    await client(cfg).json("stat", { path: "/" }, {}, "/");
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(cfgFile, 0o600);
+    process.stderr.write(`Key works. Saved to ${cfgFile}\n`);
+  },
+  async ls(argv, c) {
+    const { opts, pos } = parseArgs(argv, { l: "bool", json: "bool", alias: { long: "l" } });
+    const path = rpath(pos[0]);
+    let b;
+    try { b = await c.json("list", { path }); }
+    catch (e) { if (e.code !== EXIT.ERROR) throw e; const s = await c.json("stat", { path }); b = { entries: [s] }; } // ls of a file
+    const es = b.entries.map(({ data, chunks, ...e }) => e).sort((x, y) => x.path.localeCompare(y.path));
+    if (opts.json) return out(JSON.stringify(es, null, 2) + "\n");
+    for (const e of es) {
+      const name = e.path === path ? basename(e.path) : e.path.slice(path === "/" ? 1 : path.length + 1);
+      out(opts.l ? `${kindName[e.kind].padEnd(4)} ${String(e.size).padStart(12)} v${String(e.version).padEnd(5)} ${fmtTime(e.mtime)} ${name}${e.kind === "d" ? "/" : ""}\n`
+        : `${name}${e.kind === "d" ? "/" : ""}\n`);
+    }
+  },
+  async stat(argv, c) {
+    const { opts, pos } = parseArgs(argv, { json: "bool" });
+    need(pos, 1, "stat PATH");
+    const { chunks, inline, hash, ...s } = await c.json("stat", { path: rpath(pos[0]) });
+    if (opts.json) return out(JSON.stringify(s, null, 2) + "\n");
+    out(`path: ${s.path}\nkind: ${kindName[s.kind]}\nsize: ${s.size}\nversion: ${s.version}\nmode: ${(s.mode & 0o7777).toString(8)}\nmodified: ${new Date(s.mtime).toISOString()}\n`);
+  },
+  async cat(argv, c) {
+    const { opts, pos } = parseArgs(argv, { v: "bool", range: "value", alias: { "with-version": "v" } });
+    need(pos, 1, "cat [-v] [--range A-B] PATH");
+    const path = rpath(pos[0]);
+    if (opts.range) {
+      if (!/^\d*-\d*$/.test(opts.range)) throw new Fail(EXIT.USAGE, "--range is A-B, A- or -N (bytes, B included)");
+      const r = await c.call("read", { path }, { headers: { range: `bytes=${opts.range}` } });
+      if (r.status === 416) return;
+      await c.check(r, path);
+      if (opts.v) process.stderr.write(`version ${JSON.parse(r.headers.get("x-meta")).version}\n`);
+      return out(Buffer.from(await r.arrayBuffer()));
+    }
+    // One request (one consistent version) unless the file is big.
+    const r = await c.check(await c.call("read", { path }, { headers: { range: `bytes=0-${SMALL - 1}` } }), path);
+    const md = JSON.parse(r.headers.get("x-meta"));
+    if (md.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
+    if (md.size <= SMALL) {
+      if (opts.v) process.stderr.write(`version ${md.version}\n`);
+      return out(Buffer.from(await r.arrayBuffer()));
+    }
+    await r.body?.cancel();
+    const st = await download(c, path, "-");
+    if (opts.v) process.stderr.write(`version ${st.version}\n`);
+  },
+  async cp(argv, c) {
+    const { pos } = parseArgs(argv, {});
+    need(pos, 2, "cp SRC DST (prefix the drive path with a colon)");
+    const [src, dst] = pos;
+    const rs = src.startsWith(":"), rd = dst.startsWith(":");
+    if (rs === rd) throw new Fail(EXIT.USAGE, "cp: exactly one side must be a drive path starting with a colon, e.g. :/docs/a.txt");
+    if (rd) {
+      let path = rpath(dst);
+      if (dst.endsWith("/")) path = rpath(`${path}/${basename(src)}`);
+      if (src !== "-" && !existsSync(src)) throw new Fail(EXIT.NOTFOUND, `${src}: no such local file`);
+      const m = await upload(c, path, src === "-" ? await readStdin() : src);
+      process.stderr.write(`${path}: ${m.size} bytes, version ${m.version}\n`);
+    } else {
+      let dest = dst;
+      if (dst !== "-" && existsSync(dst) && statSync(dst).isDirectory()) dest = join(dst, basename(rpath(src)));
+      await download(c, rpath(src), dest);
+    }
+  },
+  async put(argv, c) {
+    const { opts, pos } = parseArgs(argv, { "if-unchanged": "value", "if-absent": "bool", "if-version": "value" });
+    need(pos, 1, "put PATH [FILE|-] [--if-unchanged VERSION | --if-absent]");
+    const iv = opts["if-unchanged"] ?? opts["if-version"];
+    if (iv != null && !/^\d+$/.test(iv)) throw new Fail(EXIT.USAGE, "--if-unchanged takes a version number");
+    const ifVersion = opts["if-absent"] ? 0 : iv != null ? Number(iv) : undefined;
+    const src = pos[1] && pos[1] !== "-" ? pos[1] : await readStdin();
+    if (!Buffer.isBuffer(src) && !existsSync(src)) throw new Fail(EXIT.NOTFOUND, `${src}: no such local file`);
+    const m = await upload(c, rpath(pos[0]), src, ifVersion);
+    out(`version ${m.version}\n`);
+  },
+  async mv(argv, c) {
+    const { pos } = parseArgs(argv, {});
+    need(pos, 2, "mv SRC DST");
+    await c.json("mv", { path: rpath(pos[0]), to: rpath(pos[1]) });
+  },
+  async rm(argv, c) {
+    const { opts, pos } = parseArgs(argv, { r: "bool", f: "bool", alias: { recursive: "r", force: "f", rf: "r" } });
+    need(pos, 1, "rm [-r] PATH");
+    for (const p of pos) {
+      const path = rpath(p);
+      try {
+        const r = await c.call("rm", { path });
+        if (r.ok) continue;
+        const b = await r.clone().json().catch(() => ({}));
+        if (b.errno !== "EISDIR") await c.check(r, path);
+        if (opts.r) await rmTree(c, path);
+        else await c.json("rmdir", { path }, {}, path);
+      } catch (e) { if (!(opts.f && e.code === EXIT.NOTFOUND)) throw e; }
+    }
+  },
+  async mkdir(argv, c) {
+    const { opts, pos } = parseArgs(argv, { p: "bool", alias: { parents: "p" } });
+    need(pos, 1, "mkdir [-p] PATH");
+    for (const p of pos) {
+      const parts = rpath(p).split("/").filter(Boolean);
+      for (let i = opts.p ? 1 : parts.length; i <= parts.length; i++) {
+        const path = "/" + parts.slice(0, i).join("/");
+        try { await c.json("mkdir", { path }); }
+        catch (e) {
+          if (!(opts.p && e.code === EXIT.CONFLICT)) throw e;
+          if ((await c.json("stat", { path })).kind !== "d") throw new Fail(EXIT.CONFLICT, `${path}: exists and is not a folder`);
+        }
+      }
+    }
+  },
+  async search(argv, c) {
+    const { opts, pos } = parseArgs(argv, { path: "value", in: "value", limit: "value", json: "bool" });
+    need(pos, 1, "search [--path DIR] [--in name|content] [--limit N] QUERY");
+    if (opts.in && !["name", "content", "both"].includes(opts.in)) throw new Fail(EXIT.USAGE, "--in is name, content or both");
+    const b = await c.json("search", { q: pos.join(" "), path: rpath(opts.path), in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
+    if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
+    for (const x of b.results) {
+      if (x.match === "name") out(`${x.path}${x.kind === "d" ? "/" : ""}\n`);
+      else for (const l of x.lines) out(`${x.path}:${l.line}:${l.text}\n`);
+    }
+    if (b.truncated) process.stderr.write(`(more results exist; use --limit or --path)\n`);
+    if (!b.results.length) process.exitCode = EXIT.NOTFOUND;
+  },
+  async watch(argv, c, cfg) {
+    const { opts } = parseArgs(argv, { json: "bool" });
+    if (typeof WebSocket !== "function") throw new Fail(EXIT.ERROR, `watch needs Node 22 or later (this is ${process.version})`);
+    const u = `${cfg.url.replace(/^http/, "ws")}/d/${encodeURIComponent(driveOf(cfg))}/watch?key=${encodeURIComponent(cfg.key)}`;
+    await new Promise((res, rej) => {
+      const ws = new WebSocket(u);
+      const ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 30000);
+      ws.onopen = () => process.stderr.write("watching; Ctrl-C to stop\n");
+      ws.onmessage = (m) => {
+        if (m.data === "pong") return;
+        const ev = JSON.parse(m.data);
+        out(opts.json ? m.data + "\n" : `${new Date(ev.t).toISOString()} ${ev.type} ${ev.path}${ev.to ? " -> " + ev.to : ""}${ev.version ? " v" + ev.version : ""}\n`);
+      };
+      ws.onerror = () => { clearInterval(ping); rej(new Fail(EXIT.NETWORK, "change feed connection failed")); };
+      ws.onclose = () => { clearInterval(ping); res(); };
+    });
+  },
+};
+
+async function rmTree(c, dir) {
+  const { entries } = await c.json("list", { path: dir });
+  await pool(8, entries.length, async (i) => {
+    const e = entries[i];
+    if (e.kind === "d") await rmTree(c, e.path);
+    else await c.json("rm", { path: e.path });
+  });
+  await c.json("rmdir", { path: dir });
+}
+
+async function main() {
+  const [cmd, ...argv] = process.argv.slice(2);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { out(HELP + "\n"); return; }
+  if (cmd === "--version" || cmd === "version") { out(VERSION + "\n"); return; }
+  const fn = cmds[cmd];
+  if (cmd === "mount") throw new Fail(EXIT.USAGE, "this CLI does not mount; the mount needs the native client: curl -fsSL https://remotessd.com/install.sh | sh");
+  if (!fn) throw new Fail(EXIT.USAGE, `unknown command "${cmd}"; run remotessd help`);
+  if (cmd === "login") return fn(argv);
+  const cfg = loadCfg();
+  await fn(argv, client(cfg), cfg);
+}
+
+main().catch((e) => {
+  process.stderr.write(`remotessd: ${e.message}\n`);
+  process.exitCode = e instanceof Fail ? e.code : EXIT.ERROR;
+});

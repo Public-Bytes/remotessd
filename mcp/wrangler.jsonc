@@ -1,0 +1,22 @@
+// remoteSSD MCP server, production template. It reaches the drive Worker (../do-proto, wrangler.jsonc) through
+// the service binding DRIVE, so the two must be deployed in the same Cloudflare account.
+//
+// One-time setup:
+//   npx wrangler kv namespace create remotessd-mcp-oauth   # put the printed id below
+// On the drive Worker, SIGNIN_ORIGINS must list this server's origin (PUBLIC_URL).
+// Changing PUBLIC_URL later signs every connected app out: OAuth tokens are bound to that URL.
+// Deploy: npx wrangler deploy
+{
+  "name": "remotessd-mcp",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  // global_fetch_strictly_public: needed for Client ID Metadata Documents (SSRF protection)
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  // Replace with your own hostname; PUBLIC_URL must match it.
+  "routes": [{ "pattern": "mcp.remotessd.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  "vars": { "DEFAULT_DRIVE": "-", "PUBLIC_URL": "https://mcp.remotessd.com" },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
+  "services": [{ "binding": "DRIVE", "service": "remotessd-drive" }]
+}

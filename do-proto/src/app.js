@@ -1,0 +1,251 @@
+// remoteSSD Worker with accounts. It wraps the drive Worker in drive.js:
+// - /api/billing/...   paid plans with Stripe (src/billing.js)
+// - /api/...           sign-in by email link, keys, usage (accounts in D1, keys and usage in each drive's Durable Object)
+// - /d/<drive>/<op>    drive operations. Needs `Authorization: Bearer <key>`. The key names its drive, so
+//                      <drive> may also be "-". In dev mode (DEV=1) the old `x-key: <KEY>` still works.
+// The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
+// its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
+import driveWorker from "./drive.js";
+import { AccountDrive, sha } from "./account-drive.js";
+import { sendEmail, brandEmail } from "./email.js";
+import { planFor } from "./plans.js";
+import { billingApi, setPlan } from "./billing.js";
+import { signIn, hintFor } from "./signin.js";
+import { joinApi, joinTxt } from "./join.js";
+
+export { hintFor };
+
+export { AccountDrive as RemotessdDrive };
+
+const LINK_TTL = 15 * 60 * 1000;
+const TOKEN_RE = /^rssd_([0-9a-f]{20})_([A-Za-z0-9_-]{43})$/;
+const EMAIL_RE = /^[^\s@<>()",;:]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$/;
+const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+const b64url = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const J = (body, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+const API_VERSION = 1;
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS", "access-control-allow-headers": "content-type", "access-control-max-age": "86400" };
+// The web app's build id, written by its build into dist/build.json and served from the static assets.
+async function buildId(env, u) {
+  if (!env.ASSETS) return null;
+  try { return (await (await env.ASSETS.fetch(new Request(u.origin + "/build.json"))).json()).build || null; } catch { return null; }
+}
+const out = (r) => { const { status, ...rest } = r; return J(rest, status || 200); };
+const bearer = (req) => ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1] || null;
+let INNER = null; // per-isolate secret that tells drive.js a request was already authorised here
+
+const stubFor = (env, drive, opts) => env.DRIVE.get(env.DRIVE.idFromName(drive), opts);
+const keyStub = async (env, token) => {
+  const m = TOKEN_RE.exec(token || "");
+  return m ? { drive: m[1], stub: stubFor(env, m[1]), auth: { h: await sha(token) } } : null;
+};
+
+async function api(req, env, u) {
+  const path = u.pathname.replace(/\/+$/, "");
+  const body = async () => { try { return await req.json(); } catch { return {}; } };
+  const db = env.DB;
+
+  // Public endpoints for the web app and the native shells. No cookies are used anywhere; CORS is open.
+  if (path === "/api/mobile/compatibility") {
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    return Response.json({ product: "remoteSSD", apiVersion: API_VERSION, ready: true, build: await buildId(env, u) },
+      { headers: { ...CORS, "cache-control": "no-store" } });
+  }
+  if (path === "/api/version" && req.method === "GET") return J({ build: await buildId(env, u), apiVersion: API_VERSION });
+  if (path === "/api/config" && req.method === "GET") return J({ apiVersion: API_VERSION, apiUrl: u.origin, mcpUrl: env.MCP_URL || null, billing: !!env.STRIPE_SECRET_KEY });
+
+  if (path === "/api/auth/request" && req.method === "POST") {
+    const b = await body();
+    const email = String(b.email || "").trim().toLowerCase();
+    // `next`: a sign-in page of another remoteSSD service (the MCP server's OAuth sign-in) that the link
+    // should open instead of /api/auth/verify. Only origins listed in SIGNIN_ORIGINS are allowed, so the
+    // emailed token can't be sent anywhere else.
+    let next = null;
+    if (b.next) {
+      try { next = new URL(String(b.next)); } catch {}
+      const allowed = String(env.SIGNIN_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!next || !allowed.includes(next.origin)) return J({ errno: "EINVAL", error: "next is not an allowed sign-in page" }, 400);
+    }
+    if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
+    const now = Date.now();
+    const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
+    if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
+    const token = b64url(rand(32));
+    await db.prepare("INSERT INTO links(hash,email,expires,used,created) VALUES(?,?,?,0,?)").bind(await sha(token), email, now + LINK_TTL, now).run();
+    await db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000).run();
+    if (next) next.searchParams.set("token", token);
+    const link = next ? next.toString() : `${env.LINK_BASE || u.origin + "/signin"}?token=${token}`;
+    const what = next ? "Sign in to remoteSSD to finish connecting an app to your drive" : "Sign in to remoteSSD";
+    // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back in the answer and no email is sent.
+    if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
+    await sendEmail(env, {
+      to: email, subject: "Your remoteSSD sign-in link",
+      text: `${what}:\n\n${link}\n\nThis link works once and expires in 15 minutes. If you didn't ask for it, ignore this email.\n`,
+      html: brandEmail({ intro: `${what}. You are signing in as <b>${email}</b>.`, button: "Sign in", link,
+        foot: "This link works once and expires in 15 minutes. If you didn't ask for it, you can ignore this email." }),
+    });
+    return J({ ok: true, expiresIn: LINK_TTL / 1000 });
+  }
+
+  // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
+  // scanners that open links can't spend it.
+  if (path === "/api/auth/verify" && req.method === "GET") {
+    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in</title>
+<body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p id="m">Signing in…</p><script>
+const t=new URLSearchParams(location.search).get("token");
+fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({token:t})}).then(r=>r.json()).then(j=>{
+ if(!j.session){document.getElementById("m").textContent=j.error||"Sign-in failed.";return}
+ try{localStorage.setItem("remotessd_session",j.session)}catch{}
+ document.getElementById("m").textContent="Signed in as "+j.account.email+(j.created?". Your drive is ready.":".");
+});</script>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+
+  if (path === "/api/auth/verify" && req.method === "POST") {
+    const b = await body();
+    const token = String(b.token || "");
+    // ttl: a shorter session, for a sign-in that only creates one key (the MCP server's OAuth sign-in).
+    const ttl = b.ttl == null ? null : Math.min(Math.max(Number(b.ttl) || 0, 300), 30 * 86400);
+    const now = Date.now();
+    const link = await db.prepare("UPDATE links SET used=1 WHERE hash=? AND used=0 AND expires>? RETURNING email").bind(await sha(token), now).first();
+    if (!link) return J({ errno: "EAUTH", error: "this sign-in link has expired or was already used; ask for a new one" }, 401);
+    return out(await signIn(env, link.email, req.cf && req.cf.continent ? req.cf : b.where, ttl));
+  }
+
+  // Billing hook (and dev test helper): set an account's plan and seats. Needs ADMIN_KEY.
+  if (path === "/api/admin/plan" && req.method === "POST") {
+    if (!env.ADMIN_KEY || req.headers.get("x-admin-key") !== env.ADMIN_KEY) return J({ errno: "EAUTH", error: "admin only" }, 401);
+    const b = await body();
+    if (!planFor(env, b.plan)) return J({ errno: "EINVAL", error: "unknown plan" }, 400);
+    return out(await setPlan(env, { email: b.email }, b.plan, Math.max(1, Number(b.seats) || 1), !!b.keepReads));
+  }
+
+  // Paid plans (src/billing.js). The webhook is signed by Stripe; the rest need the person's session key.
+  if (path === "/api/billing" || path.startsWith("/api/billing/")) {
+    // Without Stripe secrets (test deployments), checkout and the portal answer 503 instead of failing inside Stripe.
+    if (!env.STRIPE_SECRET_KEY && (path === "/api/billing/checkout" || path === "/api/billing/portal")) {
+      return J({ errno: "EUNAVAIL", error: "billing isn't set up on this deployment" }, 503);
+    }
+    return billingApi(req, env, u, path, async (r) => {
+      const k = await keyStub(env, bearer(r));
+      if (!k) return { error: J({ errno: "EAUTH", error: "missing or malformed key (Authorization: Bearer rssd_...)" }, 401) };
+      const who = await k.stub.op("whoami", {}, k.auth);
+      if (who.status !== 200) return { error: out(who) };
+      if (who.key.kind !== "session") return { error: J({ errno: "EACCES", error: "billing needs a signed-in session, not an agent key" }, 403) };
+      const acct = await db.prepare("SELECT * FROM accounts WHERE drive=?").bind(k.drive).first();
+      return acct ? { acct } : { error: J({ errno: "ENOENT", error: "no account for this drive" }, 404) };
+    });
+  }
+
+  // Agent sign-up (src/join.js).
+  const jr = await joinApi(req, env, u, path, (t) => keyStub(env, t));
+  if (jr) return jr;
+
+  // Everything below is called with a key: Authorization: Bearer <session or agent key>.
+  const k = await keyStub(env, bearer(req));
+  if (!k) return J({ errno: "EAUTH", error: "missing or malformed key (Authorization: Bearer rssd_...)" }, 401);
+  const call = async (op, a = {}) => out(await k.stub.op(op, a, k.auth));
+  if (path === "/api/me" && req.method === "GET") return call("whoami");
+  if (path === "/api/usage" && req.method === "GET") return call("usage");
+  if (path === "/api/keys" && req.method === "GET") return call("keys_list");
+  if (path === "/api/keys" && req.method === "POST") {
+    const b = await body();
+    return call("keys_create", { name: b.name, folder: b.folder, readOnly: !!b.readOnly, ttl: b.ttl });
+  }
+  const rm = path.match(/^\/api\/keys\/([0-9a-f]{12})(\/revoke)?$/);
+  if (rm && (req.method === "DELETE" || (req.method === "POST" && rm[2]))) return call("keys_revoke", { id: rm[1] });
+  if (path === "/api/auth/logout" && req.method === "POST") return call("logout");
+  // A download link: a read-only key for one file that expires in 5 minutes. The native shells open it in
+  // the system browser; the browser app uses it too, so big files stream straight to disk.
+  if (path === "/api/links" && req.method === "POST") {
+    const p = String((await body()).path || "");
+    if (!p.startsWith("/")) return J({ errno: "EINVAL", error: "path must start with /" }, 400);
+    const r = await k.stub.op("link_create", { path: p }, k.auth);
+    if (r.status !== 200) return out(r);
+    const url = `${u.origin}/d/-/read?path=${encodeURIComponent(r.path)}&dl=1&key=${r.key}`;
+    return J({ url, expires: r.expires });
+  }
+  return J({ errno: "ENOENT", error: "no such API" }, 404);
+}
+
+// Request totals over every drive, and the test cap (null when DRIVE_CAP is unset), for monitoring ("requests" against "cap").
+async function stats(env) {
+  const drives = String(env.DRIVES || "").split(",").filter(Boolean);
+  if (env.DB) for (const r of (await env.DB.prepare("SELECT drive FROM accounts").all()).results) drives.push(r.drive);
+  const per = {};
+  for (const d of drives) { const { status, ...s } = await stubFor(env, d).op("meter", {}, { internal: true }); per[d] = s; }
+  const requests = Object.values(per).reduce((t, s) => t + s.requests, 0);
+  const cap = Number(env.DRIVE_CAP) ? Number(env.DRIVE_CAP) * Math.max(drives.length, Number(env.MAX_ACCOUNTS || 0)) : null;
+  return J({ requests, cap, drives: per });
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const u = new URL(req.url);
+    try {
+      if (u.pathname.startsWith("/api/")) return await api(req, env, u);
+      if (u.pathname === "/join.txt") return joinTxt(env, u);
+    } catch (e) {
+      console.log(JSON.stringify({ apiError: String(e && e.stack || e).slice(0, 500) }));
+      return J({ errno: "EIO", error: "internal error" }, 500);
+    }
+    const devKey = env.DEV === "1" && env.KEY && req.headers.get("x-key") === env.KEY;
+    if (u.pathname === "/__stats" || u.pathname === "/_purge") {
+      const admin = env.ADMIN_KEY && (req.headers.get("x-admin-key") === env.ADMIN_KEY || req.headers.get("x-key") === env.ADMIN_KEY);
+      if (!admin && !devKey) return J({ errno: "EAUTH", error: "admin only" }, 401);
+      if (u.pathname === "/__stats") return stats(env);
+    }
+    const m = u.pathname.match(/^\/d\/([\w-]+)\/(\w+)$/);
+    if (!m && u.pathname !== "/_purge") return J({ errno: "ENOENT", error: "not found" }, 404);
+    let drive = m && m[1], auth;
+    // Browsers and Node's WebSocket can't set headers, so the change feed also takes ?key=.
+    const tok = bearer(req) || (m && (m[2] === "watch" || m[2] === "read") && TOKEN_RE.test(u.searchParams.get("key") || "") ? u.searchParams.get("key") : null);
+    if (tok) {
+      const k = await keyStub(env, tok);
+      if (!k) return J({ errno: "EAUTH", error: "malformed key" }, 401);
+      if (drive !== "-" && drive !== k.drive) return J({ errno: "EACCES", error: "this key is for another drive" }, 403);
+      drive = k.drive; auth = k.auth;
+    } else if (devKey || u.pathname === "/_purge") {
+      auth = { dev: true };
+    } else {
+      return J({ errno: "EAUTH", error: "missing key: send Authorization: Bearer <key>" }, 401);
+    }
+    if (m) { auth.op = m[2]; auth.method = req.method; }
+
+    // Hand the request to drive.js as an already-authorised request, with a DRIVE namespace whose stubs
+    // carry this request's auth into every Durable Object call.
+    INNER = INNER || b64url(rand(24));
+    const url = new URL(req.url);
+    if (m) url.pathname = `/d/${drive}/${m[2]}`;
+    url.searchParams.delete("key");
+    const headers = new Headers(req.headers);
+    headers.delete("authorization"); headers.delete("x-rssd-auth"); headers.set("x-key", INNER);
+    const inner = new Request(url, { method: req.method, headers, body: req.body, duplex: "half" });
+    const wrap = (s) => ({
+      op: async (name, a) => {
+        const r = await s.op(name, a, auth);
+        if (name === "restore" && r && r.carry) { // write keys and usage back after the restore (see AccountDrive.restore)
+          const { carry, ...rest } = r;
+          let ok = false;
+          for (let i = 0; i < 5 && !ok; i++) {
+            await new Promise((res) => setTimeout(res, 300 * (i + 1)));
+            try { ok = (await stubFor(env, drive).op("reapply", carry, { internal: true })).status === 200; } catch {}
+          }
+          return ok ? rest : { status: 500, errno: "EIO", error: "restored, but writing keys back failed; retry" };
+        }
+        return r;
+      },
+      fetch: (r) => { const h = new Headers(r.headers); h.set("x-rssd-auth", JSON.stringify(auth)); return s.fetch(new Request(r, { headers: h })); },
+    });
+    const DRIVE = { idFromName: (n) => env.DRIVE.idFromName(n), get: (id) => wrap(env.DRIVE.get(id)) };
+    const res = await driveWorker.fetch(inner, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+    if (m && m[2] === "read" && u.searchParams.get("dl") === "1" && res.ok) { // download link: save as a file
+      const name = (u.searchParams.get("path") || "file").split("/").filter(Boolean).pop() || "file";
+      const h = new Headers(res.headers);
+      h.set("content-disposition", `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+      h.set("content-type", "application/octet-stream"); h.set("cache-control", "no-store"); h.set("referrer-policy", "no-referrer");
+      return new Response(res.body, { status: res.status, headers: h });
+    }
+    return res;
+  },
+};

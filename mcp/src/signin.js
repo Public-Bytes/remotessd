@@ -1,0 +1,195 @@
+// OAuth sign-in and consent pages of the MCP server (the authorization endpoint the OAuth library leaves
+// to the app). The flow:
+//   GET  /authorize           the library checks the client's request; we keep it in KV for 30 minutes,
+//                             bind it to this browser with a cookie, and ask for an email address
+//   POST /authorize/email     the drive Worker emails a one-time sign-in link that opens /authorize/verify
+//   GET  /authorize/verify    the link's page; it posts the token (a GET never uses up the link)
+//   POST /authorize/verify    signs in (a 15-minute session) and shows the consent page: whole drive or one
+//                             folder, read-only or read-write
+//   POST /authorize/consent   creates an agent key "MCP: <client>" with that scope, ends the session, and
+//                             sends the browser back to the client with an authorization code. The key is
+//                             kept (encrypted) in the grant's props; access tokens carry it to the drive.
+import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
+
+const PENDING_TTL = 30 * 60; // seconds
+const SESSION_TTL = 15 * 60;
+const COOKIE = "__Host-rssd-signin";
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const rid = () => [...crypto.getRandomValues(new Uint8Array(18))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const SAFE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'" };
+
+function page(title, body, { status = 200, headers } = {}) {
+  const h = new Headers(headers);
+  for (const [k, v] of Object.entries(SAFE_HEADERS)) if (!h.has(k)) h.set(k, v);
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:3em auto;padding:0 16px;color:#222;background:#fff}
+input[type=email],input[type=text]{font:inherit;padding:.4em;width:100%;box-sizing:border-box}button{font:inherit;padding:.45em 1.1em;margin:.6em .4em 0 0}
+fieldset{border:1px solid #ccc;border-radius:6px;margin:1em 0}.warn{background:#fff4d6;padding:.6em;border-radius:6px}.muted{color:#666;font-size:.9em}
+@media (prefers-color-scheme:dark){body{background:#161616;color:#eee}.warn{background:#4a3c10}.muted{color:#aaa}fieldset{border-color:#555}}</style>
+<h1>remoteSSD</h1>${body}`, { status, headers: h });
+}
+const errorPage = (msg, status = 400) => page("remoteSSD sign-in", `<p>${esc(msg)}</p>`, { status });
+
+const cookieOf = (req) => ((req.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([0-9a-f]{36})`)) || [])[1] || null;
+const pkey = (id) => `rssd-signin:${id}`;
+async function loadPending(req, env, id) {
+  if (!id || cookieOf(req) !== id) return null; // the flow must finish in the browser that started it
+  return env.OAUTH_KV.get(pkey(id), "json");
+}
+const savePending = (env, id, p) => env.OAUTH_KV.put(pkey(id), JSON.stringify(p), { expirationTtl: PENDING_TTL });
+
+// Calls the drive Worker (accounts API) through the service binding.
+export function driveApi(env) {
+  const base = env.DRIVE_URL || "https://drive";
+  return async (method, path, { key, body } = {}) => {
+    const headers = { "content-type": "application/json" };
+    if (key) headers.authorization = `Bearer ${key}`;
+    const req = new Request(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    const r = await (env.DRIVE ? env.DRIVE.fetch(req) : fetch(req));
+    let j = {};
+    try { j = await r.json(); } catch {}
+    return { status: r.status, ok: r.ok, ...j };
+  };
+}
+
+function signinForm(p, details, id, note = "") {
+  return page("Connect to remoteSSD", `<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
+${note}<form method="post" action="/authorize/email"><input type="hidden" name="p" value="${id}">
+<p><label>Your email<br><input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}"></label></p>
+<button>Email me a sign-in link</button></form>
+<p class="muted">You'll choose what it may access after you sign in. New to remoteSSD? Signing in creates your account and drive.</p>`);
+}
+
+function consentPage(details, handle, id, p, folders) {
+  const origin = details.clientDomain
+    ? `Published by <strong>${esc(details.clientDomain)}</strong>.`
+    : "This app registered itself, so its name is not verified.";
+  const list = folders.map((f) => `<option value="${esc(f)}">`).join("");
+  return page("Allow access?", `<p>Signed in as <strong>${esc(p.email)}</strong>.</p>
+<h2>Allow ${esc(details.clientName)} to use your drive?</h2>
+<p>${origin} Access will be sent to <strong>${esc(details.redirectHost)}</strong>.</p>
+${details.redirectIsLoopback ? `<p class="warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started connecting from it.</p>` : ""}
+<form method="post" action="/authorize/consent"><input type="hidden" name="handle" value="${esc(handle)}"><input type="hidden" name="p" value="${id}">
+<fieldset><legend>Which files</legend>
+<label><input type="radio" name="where" value="all" checked> The whole drive</label><br>
+<label><input type="radio" name="where" value="folder"> Only this folder:</label>
+<input type="text" name="folder" list="folders" placeholder="/projects/site" autocomplete="off"><datalist id="folders">${list}</datalist></fieldset>
+<fieldset><legend>What it may do</legend>
+<label><input type="radio" name="mode" value="rw" checked> Read and change files</label><br>
+<label><input type="radio" name="mode" value="ro"> Only read files</label></fieldset>
+<p class="muted">This creates an agent key named "MCP: ${esc(details.clientName.slice(0, 80))}". Turn it off any time in your keys, and the app loses access at once.</p>
+<button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button></form>`, {});
+}
+
+async function showConsent(env, oauth, p, id) {
+  const details = await oauth.describeConsent(p.req);
+  const consent = await oauth.beginConsent(p.req);
+  let folders = [];
+  try { // top-level folders as suggestions; one billed drive operation
+    const r = await driveApi(env)("GET", "/d/-/list?path=%2F", { key: p.session });
+    if (r.ok) folders = (r.entries || []).filter((e) => e.kind === "d").map((e) => e.path).sort().slice(0, 200);
+  } catch {}
+  const res = consentPage(details, consent.handle, id, p, folders);
+  for (const [k, v] of consent.headers) res.headers.append(k, v);
+  return res;
+}
+
+export async function signin(req, env) {
+  const u = new URL(req.url);
+  const oauth = env.OAUTH_PROVIDER;
+  const api = driveApi(env);
+  try {
+    if (u.pathname === "/authorize" && req.method === "GET") {
+      const authReq = await oauth.parseAuthRequest(req);
+      const details = await oauth.describeConsent(authReq);
+      const id = rid();
+      await savePending(env, id, { req: authReq, created: Date.now() });
+      const res = signinForm({}, details, id);
+      res.headers.append("set-cookie", `${COOKIE}=${id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL}`);
+      return res;
+    }
+    const form = req.method === "POST" ? await req.formData() : null;
+    const id = form ? String(form.get("p") || "") : u.searchParams.get("p");
+    const gone = "This sign-in has expired or was opened in a different browser. Start connecting again from the app, and open the emailed link in the same browser.";
+
+    if (u.pathname === "/authorize/email" && req.method === "POST") {
+      const p = await loadPending(req, env, id);
+      if (!p) return errorPage(gone);
+      const email = String(form.get("email") || "").trim();
+      const r = await api("POST", "/api/auth/request", { body: { email, next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
+      if (!r.ok) return signinForm({ email }, await oauth.describeConsent(p.req), id, `<p class="warn">${esc(r.error || "Could not send the link.")}</p>`);
+      p.email = email.toLowerCase();
+      await savePending(env, id, p);
+      return page("Check your email", `<p>We sent a sign-in link to <strong>${esc(email)}</strong>. Open it in this browser to continue. It works once and expires in 15 minutes.</p>`);
+    }
+
+    if (u.pathname === "/authorize/verify" && req.method === "GET") {
+      const token = u.searchParams.get("token") || "";
+      if (!cookieOf(req) || cookieOf(req) !== id) return errorPage(gone);
+      // Posting needs a click or script, so a mail scanner that opens the link doesn't use it up.
+      return page("Signing in", `<form method="post" action="/authorize/verify"><input type="hidden" name="p" value="${esc(id)}">
+<input type="hidden" name="token" value="${esc(token)}"><p>Signing in…</p><noscript><button>Continue</button></noscript></form>
+<script>document.forms[0].submit()</script>`);
+    }
+
+    if (u.pathname === "/authorize/verify" && req.method === "POST") {
+      const p = await loadPending(req, env, id);
+      if (!p) return errorPage(gone);
+      if (!p.session) {
+        const cf = req.cf || {};
+        const r = await api("POST", "/api/auth/verify", { body: { token: String(form.get("token") || ""), ttl: SESSION_TTL,
+          where: { continent: cf.continent, longitude: cf.longitude, country: cf.country } } });
+        if (!r.ok || !r.session) return errorPage(r.error || "Sign-in failed.", 401);
+        Object.assign(p, { session: r.session, drive: r.drive, email: r.account && r.account.email });
+        await savePending(env, id, p);
+      }
+      return showConsent(env, oauth, p, id);
+    }
+
+    if (u.pathname === "/authorize/consent" && req.method === "POST") {
+      const p = await loadPending(req, env, id);
+      if (!p || !p.session) return errorPage(gone);
+      const handle = String(form.get("handle") || "");
+      const done = async () => { await env.OAUTH_KV.delete(pkey(id)); await api("POST", "/api/auth/logout", { key: p.session }); };
+      if (form.get("decision") !== "approve") {
+        const denied = await oauth.denyConsent(req, handle);
+        await done();
+        return new Response(null, { status: 302, headers: denied.headers });
+      }
+      const ro = form.get("mode") === "ro";
+      const folder = form.get("where") === "folder" ? String(form.get("folder") || "").trim() : "/";
+      if (!folder.startsWith("/")) return errorPage("Folder paths start with /, for example /projects/site. Go back and fix the folder.");
+      const scope = ro ? ["drive:read"] : ["drive:read", "drive:write"];
+      const approved = await oauth.approveConsent(req, handle, { scope });
+      const details = await oauth.describeConsent(approved.request);
+      const name = `MCP: ${details.clientName}`.replace(/[\u0000-\u001f]/g, " ").slice(0, 100);
+      const k = await api("POST", "/api/keys", { key: p.session, body: { name, folder, readOnly: ro } });
+      if (!k.ok || !k.key) { await done(); return errorPage(k.error || "Could not create a key for this app.", 500); }
+      const clientId = approved.request.clientId;
+      // Reconnecting a registered (DCR) client replaces its earlier grant (the library revokes it), so the
+      // earlier grant's key is turned off too. A KV get by name, not a KV list, which can lag a minute.
+      // CIMD clients keep earlier grants (other installations share the client ID), and their keys.
+      const ck = `rssd-client-key:${p.drive}:${clientId}`;
+      if (!/^https:\/\//.test(clientId)) {
+        const old = await env.OAUTH_KV.get(ck);
+        if (old) await api("POST", `/api/keys/${old}/revoke`, { key: p.session });
+      }
+      const { redirectTo } = await oauth.completeAuthorization({
+        request: approved.request, userId: p.drive, scope,
+        metadata: { keyId: k.id, keyName: name, folder: k.folder, readOnly: ro },
+        props: { key: k.key, keyId: k.id, drive: p.drive },
+      });
+      if (!/^https:\/\//.test(clientId)) await env.OAUTH_KV.put(ck, k.id, { expirationTtl: 400 * 86400 });
+      await done();
+      approved.headers.set("location", redirectTo);
+      return new Response(null, { status: 302, headers: approved.headers });
+    }
+  } catch (e) {
+    if (e instanceof AuthorizationError && e.redirectTo) return Response.redirect(e.redirectTo, 302);
+    if (e instanceof AuthorizationError) return errorPage(e.description || "This authorization request is not valid.");
+    if (e instanceof CimdFetchError) return errorPage("This app could not be verified: its client metadata could not be fetched.");
+    throw e;
+  }
+  return null;
+}

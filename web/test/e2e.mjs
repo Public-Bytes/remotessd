@@ -1,0 +1,275 @@
+// Headless browser test of the deployed web app's main flows, at desktop and phone widths, light and dark.
+//   APP=https://... TEST_KEY=... SHOTS=/path/to/screens node test/e2e.mjs
+// TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
+// emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts.
+import { chromium } from "playwright";
+import { deflateSync } from "node:zlib";
+import { mkdirSync, readFileSync } from "node:fs";
+
+const APP = process.env.APP, TEST_KEY = process.env.TEST_KEY, SHOTS = process.env.SHOTS || "screens";
+const ONLY = process.env.ONLY;
+if (!APP || !TEST_KEY) { console.error("set APP and TEST_KEY"); process.exit(2); }
+mkdirSync(SHOTS, { recursive: true });
+
+// A small PNG (gradient with the brand amber) so the image preview has something to show.
+function png(w, h) {
+  const crcT = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
+  const crc = (b) => { let c = -1; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
+  const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = y * (w * 3 + 1) + 1 + x * 3; raw[o] = 242 - (y * 200) / h; raw[o + 1] = 177 - (x * 120) / w; raw[o + 2] = 59 + (x * 150) / w; }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+const PNG = png(320, 200);
+const BIG = Buffer.alloc(9 * 1024 * 1024 + 12345); for (let i = 0; i < BIG.length; i++) BIG[i] = (i * 31 + (i >> 12)) & 255;
+const HELLO = "The quick brown fox jumps over the lazy dog.\nremoteSSD web test\n";
+
+const results = [];
+const check = (name, ok, extra = "") => { results.push({ name, ok: !!ok, extra }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? " — " + extra : ""}`); };
+
+async function run(combo) {
+  const { name, width, height, scheme, mobileShell } = combo;
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({
+    viewport: { width, height }, colorScheme: scheme, acceptDownloads: true, deviceScaleFactor: width < 500 ? 2 : 1,
+    hasTouch: width < 500, isMobile: width < 500,
+    userAgent: mobileShell ? "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36 remoteSSD-Mobile/0.1" : undefined,
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => m.type() === "error" && !/status of 404|status of 401/.test(m.text()) && errors.push(m.text()));
+  const shot = (s) => page.screenshot({ path: `${SHOTS}/${name}-${s}.png`, fullPage: false });
+  const phone = width < 760;
+  const nav = async (label) => {
+    if (phone) await page.getByRole("button", { name: "Menu" }).click();
+    await page.locator(".nav a", { hasText: label }).click();
+    await page.getByRole("heading", { level: 1, name: label === "My drive" ? "Files" : label }).waitFor();
+    if (phone) await page.waitForTimeout(350); // let the menu slide away before screenshots
+  };
+  const row = (n) => page.locator(`tr[data-path="${n}"]`);
+  const act = async (path, item) => {
+    await row(path).getByRole("button", { name: /^Actions for/ }).click();
+    await page.getByRole("menuitem", { name: item }).click();
+  };
+  const t = (s) => `[${name}] ${s}`;
+  const email = `webapp-${name}-${Date.now().toString(36)}@example.com`;
+
+  // ---- sign in: email -> check inbox -> link lands signed in
+  let testLink = null;
+  await page.route("**/api/auth/request", async (route) => {
+    const r = await route.fetch({ headers: { ...route.request().headers(), "x-test-key": TEST_KEY } });
+    const body = await r.json(); testLink = body.testLink;
+    await route.fulfill({ response: r, json: { ok: body.ok, expiresIn: body.expiresIn } });
+  });
+  await page.goto(APP + "/");
+  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  const dark = await page.evaluate(() => document.documentElement.dataset.theme);
+  check(t("theme follows system"), dark === (scheme === "dark" ? "dark" : "light"), dark);
+  await shot("01-signin");
+  await page.getByLabel("Email").fill(email);
+  await page.getByRole("button", { name: /Email me/ }).click();
+  await page.getByTestId("check-inbox").waitFor();
+  check(t("check-your-inbox screen"), true);
+  await shot("02-check-inbox");
+  check(t("dev-mode sign-in link returned"), !!testLink && testLink.startsWith(APP + "/signin?token="));
+  await page.goto(testLink);
+  await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
+  check(t("link lands signed in on Files"), new URL(page.url()).pathname === "/files");
+  await page.getByText("This folder is empty").waitFor();
+  await page.locator(".pill", { hasText: "Live" }).waitFor({ timeout: 15000 });
+  check(t("change feed connected"), true);
+  await shot("03-files-empty");
+  const token = await page.evaluate(() => localStorage.getItem("remotessd_session"));
+  const H = { authorization: "Bearer " + token, "x-client": "e2e-other" };
+
+  // ---- upload: small text, an image, and a 9 MB file that goes up in 4 MB parts
+  await page.getByTestId("file-input").setInputFiles([
+    { name: "hello.txt", mimeType: "text/plain", buffer: Buffer.from(HELLO) },
+    { name: "picture.png", mimeType: "image/png", buffer: PNG },
+    { name: "big.bin", mimeType: "application/octet-stream", buffer: BIG },
+  ]);
+  await row("/big.bin").waitFor({ timeout: 90000 });
+  await row("/hello.txt").waitFor(); await row("/picture.png").waitFor();
+  const st = await (await ctx.request.get(`${APP}/d/-/stat?path=/big.bin`, { headers: H })).json();
+  check(t("upload in parts (9 MB, 3 chunks)"), st.size === BIG.length && st.chunks?.length === 3, `size ${st.size}, chunks ${st.chunks?.length}`);
+  await page.waitForTimeout(400);
+  await shot("04-files-uploaded");
+
+  // ---- new folder and browse
+  await page.getByRole("button", { name: /New folder/ }).first().click();
+  await page.getByLabel("Folder name").fill("docs");
+  await page.getByRole("button", { name: "Create" }).click();
+  await row("/docs").waitFor();
+  await row("/docs").locator(".name").click();
+  await page.waitForURL("**/files/docs");
+  await page.getByText("This folder is empty").waitFor();
+  await page.getByTestId("file-input").setInputFiles([{ name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("# Notes\n\nplan for the launch\n") }]);
+  await row("/docs/notes.md").waitFor();
+  check(t("new folder, open it, upload inside"), true);
+  await page.locator(".crumbs button", { hasText: "My drive" }).click();
+  await row("/docs").waitFor();
+
+  // ---- preview text and image
+  await row("/hello.txt").locator(".name").click();
+  const txt = await page.getByTestId("preview-text").textContent();
+  check(t("preview text"), txt === HELLO);
+  await page.getByRole("button", { name: "Close" }).click();
+  await row("/picture.png").locator(".name").click();
+  await page.locator("img.preview-img").waitFor();
+  const nat = await page.locator("img.preview-img").evaluate((i) => i.naturalWidth);
+  check(t("preview image"), nat === 320, `naturalWidth ${nat}`);
+  await shot("05-preview-image");
+
+  // ---- download (browser: a file download; inside a shell: the link opens outside the app)
+  if (mobileShell) {
+    // The shell's system-browser hook is stubbed here to record what the app asks it to open.
+    await page.evaluate(() => { window.__opened = []; window.remoteSSDShell = { openExternal: (u) => window.__opened.push(u) }; });
+    await page.getByRole("button", { name: "Download" }).click();
+    for (let i = 0; i < 50 && !(await page.evaluate(() => window.__opened.length)); i++) await page.waitForTimeout(100);
+    const u = await page.evaluate(() => window.__opened[0]);
+    check(t("shell download opens short-lived link outside the app"), u.includes("/d/-/read?") && u.includes("dl=1"), u.replace(/key=[^&]+/, "key=…"));
+    const r = await ctx.request.get(u);
+    check(t("download link bytes"), Buffer.compare(await r.body(), PNG) === 0 && /attachment/.test(r.headers()["content-disposition"] || ""));
+  } else {
+    const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download" }).click()]);
+    const bytes = readFileSync(await dl.path());
+    check(t("download"), dl.suggestedFilename() === "picture.png" && Buffer.compare(bytes, PNG) === 0, dl.suggestedFilename());
+  }
+  await page.getByRole("button", { name: "Close" }).click();
+
+  // ---- rename, move
+  await act("/hello.txt", "Rename");
+  await page.getByLabel("New name").fill("greeting.txt");
+  await page.getByRole("button", { name: "Rename" }).click();
+  await row("/greeting.txt").waitFor();
+  check(t("rename"), (await row("/hello.txt").count()) === 0);
+  await act("/greeting.txt", "Move");
+  await page.locator(".modal .keyrow", { hasText: "docs" }).click();
+  await page.getByRole("button", { name: "Move here" }).click();
+  await row("/greeting.txt").waitFor({ state: "detached" });
+  const mv = await ctx.request.get(`${APP}/d/-/stat?path=/docs/greeting.txt`, { headers: H });
+  check(t("move into folder"), mv.ok());
+
+  // ---- live: a change made elsewhere (another client) shows up without a refresh
+  const t0 = Date.now();
+  await ctx.request.post(`${APP}/d/-/write?path=/from-agent.md`, { headers: H, data: "written by an agent\n" });
+  await row("/from-agent.md").waitFor({ timeout: 10000 });
+  check(t("live update from another client"), true, `${Date.now() - t0} ms`);
+
+  // ---- search: by name and by content
+  await page.getByRole("searchbox", { name: "Search" }).fill("greeting");
+  await page.getByText(/results? for “greeting”/).waitFor();
+  check(t("search by name"), await page.locator(".keyrow", { hasText: "/docs/greeting.txt" }).count() > 0);
+  await page.getByRole("searchbox", { name: "Search" }).fill("brown fox");
+  await page.getByText(/results? for “brown fox”/).waitFor();
+  const contentHit = page.locator(".keyrow", { hasText: "/docs/greeting.txt" });
+  check(t("search by content"), (await contentHit.count()) > 0 && /quick brown fox/.test(await contentHit.first().textContent()));
+  await shot("06-search");
+  await page.getByRole("button", { name: "Clear" }).click();
+
+  // ---- delete a file, then a folder with contents
+  await act("/big.bin", "Delete");
+  await page.locator(".modal").getByRole("button", { name: "Delete" }).click();
+  await row("/big.bin").waitFor({ state: "detached" });
+  await act("/docs", "Delete");
+  await page.locator(".modal").getByRole("button", { name: "Delete" }).click();
+  await row("/docs").waitFor({ state: "detached", timeout: 20000 });
+  const gone = await ctx.request.get(`${APP}/d/-/stat?path=/docs`, { headers: H });
+  check(t("delete file and folder"), gone.status() === 404);
+  await shot("07-files-after");
+
+  // ---- no sideways scrolling at this width
+  const sw = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  check(t("no horizontal scroll"), sw <= 0, `overflow ${sw}px`);
+
+  // ---- agent keys: create (folder, read-only, expiry), shown once with copy, then turn off
+  await nav("Agent keys");
+  await page.getByRole("button", { name: "New key" }).click();
+  await page.getByLabel("Name").fill("report bot");
+  await page.getByLabel("Folder").fill("/reports");
+  await page.getByLabel(/Read-only/).check();
+  await page.getByLabel("Expires").selectOption("300");
+  await page.getByRole("button", { name: "Create key" }).click();
+  const key = (await page.getByTestId("new-key").textContent()).trim();
+  check(t("key created and shown"), /^rssd_[0-9a-f]{20}_/.test(key));
+  await shot("08-key-created");
+  await page.getByRole("button", { name: "Done" }).click();
+  await page.locator('[data-key-name="report bot"]').waitFor();
+  const KH = { authorization: "Bearer " + key };
+  await ctx.request.post(`${APP}/d/-/write?path=/reports/q3.md`, { headers: H, data: "q3\n" });
+  const r1 = await ctx.request.get(`${APP}/d/-/read?path=/reports/q3.md`, { headers: KH });
+  const w1 = await ctx.request.post(`${APP}/d/-/write?path=/reports/x.md`, { headers: KH, data: "no" });
+  const o1 = await ctx.request.get(`${APP}/d/-/read?path=/from-agent.md`, { headers: KH });
+  check(t("key limits: read in folder ok, write and outside refused"), r1.status() === 200 && w1.status() === 403 && o1.status() === 403, `${r1.status()} ${w1.status()} ${o1.status()}`);
+  await shot("09-keys");
+  await page.locator('[data-key-name="report bot"]').getByRole("button", { name: "Turn off" }).click();
+  await page.locator(".modal").getByRole("button", { name: "Turn off" }).click();
+  await page.getByText(/Turned off and expired/).waitFor();
+  const r2 = await ctx.request.get(`${APP}/d/-/read?path=/reports/q3.md`, { headers: KH });
+  check(t("turned-off key refused"), r2.status() === 401, String(r2.status()));
+
+  // ---- usage
+  await nav("Usage");
+  await page.getByRole("progressbar").first().waitFor();
+  const usageText = await page.locator(".page").textContent();
+  check(t("usage shows operations and storage against the plan"), /Operations in/.test(usageText) && /of 1,000,000/.test(usageText) && /Storage/.test(usageText));
+  await shot("10-usage");
+
+  // ---- billing: real routes without Stripe secrets -> plan shown, buying "not available"; checkout answers 503
+  await nav("Billing");
+  await page.getByTestId("billing-unavailable").waitFor();
+  await page.getByText("Current plan").waitFor();
+  const billText = await page.locator(".page").textContent();
+  const co = await ctx.request.post(`${APP}/api/billing/checkout`, { headers: { authorization: "Bearer " + token }, data: { plan: "personal", seats: 1 } });
+  check(t("billing shows plan from GET /api/billing; checkout unavailable (503) without Stripe"), /Current plan/.test(billText) && /Free/.test(billText) && co.status() === 503, `checkout ${co.status()}`);
+  await shot("11-billing");
+  // ---- billing routes missing (404) -> the same clear "not available" state
+  await page.route("**/api/billing", (r) => r.fulfill({ status: 404, json: { errno: "ENOENT", error: "no such API" } }));
+  await nav("Usage"); await nav("Billing");
+  await page.getByTestId("billing-unavailable").waitFor();
+  check(t("billing 404 shows 'not available'"), (await page.getByRole("button", { name: /Upgrade to/ }).first().isDisabled()));
+  await shot("11b-billing-404");
+  await page.unroute("**/api/billing");
+
+  // ---- connect
+  await nav("Connect");
+  const drv = token.split("_")[1];
+  check(t("connect snippets include the drive"), (await page.locator("pre").first().textContent()).includes(drv));
+  await shot("12-connect");
+  await page.getByRole("tab", { name: "MCP" }).click();
+  await shot("13-connect-mcp");
+
+  // ---- auto-reload when the API reports a new build
+  await page.route("**/api/version", (r) => r.fulfill({ json: { build: "newer-build", apiVersion: 1 } }));
+  const reloaded = page.waitForEvent("load", { timeout: 10000 }).then(() => true, () => false);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  check(t("auto-reload on new build"), await reloaded);
+  await page.unroute("**/api/version");
+
+  // ---- account: sign out
+  await nav("Account");
+  await shot("14-account");
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  const after = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + token } });
+  check(t("sign out ends the session"), after.status() === 401);
+
+  check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+  await browser.close();
+}
+
+const COMBOS = [
+  { name: "desktop-light", width: 1366, height: 860, scheme: "light" },
+  { name: "desktop-dark", width: 1366, height: 860, scheme: "dark" },
+  { name: "phone-light", width: 390, height: 844, scheme: "light" },
+  { name: "phone-dark", width: 390, height: 844, scheme: "dark", mobileShell: true },
+];
+for (const c of COMBOS) {
+  if (ONLY && c.name !== ONLY) continue;
+  try { await run(c); } catch (e) { check(`[${c.name}] flow finished`, false, String(e.message || e).split("\n")[0]); }
+}
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} passed`);
+process.exit(failed.length ? 1 : 0);

@@ -1,0 +1,46 @@
+// remoteSSD drive Worker, dev/test deployment: same code as wrangler.jsonc, on workers.dev, in dev mode.
+// Dev mode (DEV=1): sign-in links are written to the Worker log (EMAIL_MODE "log"), the shared KEY secret is
+// accepted as `x-key` on the drives listed in DRIVES, and a tiny test plan exists so tests can hit limits cheaply.
+// Never set DEV on a production deployment.
+//
+// Setup:
+//   npx wrangler r2 bucket create remotessd-test-chunks
+//   npx wrangler d1 create remotessd-test-db            # put the printed database_id below
+//   npx wrangler d1 migrations apply remotessd-test-db --remote -c wrangler.dev.jsonc
+// Secrets:
+//   npx wrangler secret put KEY -c wrangler.dev.jsonc         # shared dev key (x-key) for the DRIVES below
+//   npx wrangler secret put ADMIN_KEY -c wrangler.dev.jsonc   # admin endpoints
+//   npx wrangler secret put TEST_KEY -c wrangler.dev.jsonc    # x-test-key: sign-in answers carry the link, no email
+//   Optional, Stripe sandbox: STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET
+// Deploy: (cd ../web && npm ci && npm run build) && npx wrangler deploy -c wrangler.dev.jsonc
+// To test MCP OAuth sign-in, deploy ../mcp/wrangler.dev.jsonc too and add its origin, e.g.
+//   npx wrangler deploy -c wrangler.dev.jsonc --var SIGNIN_ORIGINS:https://remotessd-test-mcp.<your-subdomain>.workers.dev
+{
+  "name": "remotessd-test-drive",
+  "main": "src/app.js",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "limits": { "cpu_ms": 300000 },
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt"]
+  },
+  "vars": {
+    "DEV": "1",
+    "EMAIL_MODE": "log",
+    // Drives reachable with the shared dev KEY, for the mount and CLI tests (comma-separated).
+    "DRIVES": "main,second",
+    // Test safety valve: each drive serves at most DRIVE_CAP requests in its lifetime (HTTP 429 after),
+    // and at most MAX_ACCOUNTS accounts can be created. Leave DRIVE_CAP out of production.
+    "DRIVE_CAP": "250000",
+    "MAX_ACCOUNTS": "20"
+  },
+  "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }],
+  "r2_buckets": [{ "binding": "CHUNKS", "bucket_name": "remotessd-test-chunks" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "remotessd-test-db", "database_id": "<your D1 database id>", "migrations_dir": "migrations-accounts" }]
+}

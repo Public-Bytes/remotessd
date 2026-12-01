@@ -1,0 +1,73 @@
+import { useEffect, useRef, useState } from "react";
+import { api, session, ApiError } from "../api";
+import { Logo } from "../ui";
+
+// Sign in by email link: enter email -> "check your inbox" -> the emailed link opens /signin?token=...,
+// which signs in with a POST (so mail scanners that open links can't use it up) and lands in the app.
+export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
+  const token = new URLSearchParams(location.search).get("token");
+  const [step, setStep] = useState<"email" | "sent" | "verifying" | "failed">(token ? "verifying" : "email");
+  const [email, setEmail] = useState(session.email || "");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (!token || started.current) return;
+    started.current = true;
+    history.replaceState(null, "", "/signin"); // the token is single-use; keep it out of history
+    api.verify(token).then(
+      (r) => { session.save(r.session, r.account.email); onSignedIn(); },
+      (e) => { setErr(e instanceof ApiError ? e.message : "Couldn't reach remoteSSD. Check your connection and try again."); setStep("failed"); },
+    );
+  }, []);
+
+  const send = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setBusy(true); setErr(null);
+    try { await api.requestLink(email.trim()); setStep("sent"); }
+    catch (x) { setErr(x instanceof ApiError ? x.message : "Couldn't reach remoteSSD. Check your connection and try again."); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="auth">
+      <div className="card">
+        <div className="logo"><Logo height={30} /></div>
+        {step === "email" && (
+          <form className="stack" onSubmit={send}>
+            <div className="stack" style={{ gap: 6 }}>
+              <h1 style={{ fontSize: 20 }}>Sign in or create an account</h1>
+              <p className="muted small">We'll email you a link. No password needed.</p>
+            </div>
+            <label className="field">Email
+              <input type="email" required autoFocus autoComplete="email" inputMode="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </label>
+            {err && <div className="notice err" role="alert">{err}</div>}
+            <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in link"}</button>
+          </form>
+        )}
+        {step === "sent" && (
+          <div className="stack" data-testid="check-inbox">
+            <h1 style={{ fontSize: 20 }}>Check your inbox</h1>
+            <p className="muted">We sent a sign-in link to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>
+            <p className="muted small">Open it on this device to land here signed in. Nothing there? Check spam, or send it again.</p>
+            {err && <div className="notice err" role="alert">{err}</div>}
+            <div className="row wrap">
+              <button onClick={() => send()} disabled={busy}>{busy ? "Sending…" : "Send again"}</button>
+              <button className="ghost" onClick={() => { setStep("email"); setErr(null); }}>Use another email</button>
+            </div>
+          </div>
+        )}
+        {step === "verifying" && <div className="stack"><h1 style={{ fontSize: 20 }}>Signing you in…</h1><p className="muted">One moment.</p></div>}
+        {step === "failed" && (
+          <div className="stack">
+            <h1 style={{ fontSize: 20 }}>That link didn't work</h1>
+            <div className="notice err" role="alert">{err}</div>
+            <button className="primary" onClick={() => { setStep("email"); setErr(null); }}>Get a new link</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

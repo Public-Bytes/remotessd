@@ -1,0 +1,58 @@
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.key
+.key
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.egg-info/
+mount/remotessd-mount
+mount/remotessd-mount-*
+
+# Cloudflare / tool caches
+.wrangler/
+.cache/
+.cache-*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.tsbuildinfo
+.vite/
+
+# Test output and local run state
+results/
+screens/
+*.log
+*.jsonl
+*-test-state.json
+coverage/
+
+# Scratch and agent state
+.scratch/
+.claude/
+.cursor/
+.aider*
+.codex/
+.agent/
+.agents/
+
+# IDE and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

@@ -1,0 +1,643 @@
+// The drive: a Durable Object per drive, and the Worker that routes /d/<drive>/<op> requests to it.
+// One Durable Object per drive holds the file tree in SQLite. Files up to INLINE bytes are stored in the
+// SQLite row itself; larger files are split by content-defined chunking (src/cdc.js, 256 KB to 4 MB,
+// about 1 MB on average) into pieces stored in R2 under <drive>/c/<sha256>. A file's chunk list is
+// [[key, size], ...]. Because cut points follow the content, an edit or an insert in the middle of a
+// big file changes only the chunks around it, and a client uploads only the chunks the drive lacks.
+// The drive records every chunk stored in R2 (table chunks), and a commit is refused (EMISSING, with
+// the list of missing keys) unless every chunk it lists is recorded with the right size.
+// Chunks never change and are never deleted, so a point-in-time restore of the
+// Durable Object brings files back. Clients can open a WebSocket (hibernation API) to get one message
+// for every change.
+//
+// For a mounted folder the drive also keeps explicit directories, symlinks, a mode per entry (for the
+// executable bit), a stable inode number per entry (the row id, kept across renames), rename that
+// replaces an existing entry, rmdir that refuses a non-empty directory, and a listing that carries the
+// bytes of small files so one request can fill a client's cache for a whole folder.
+// It also counts every request the drive serves and refuses all requests (HTTP 429) above CAP.
+import { DurableObject } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
+import { chunks as cdcChunks, CDC_MAX } from "./cdc.js";
+
+const INLINE = 64 * 1024;
+const CAP_DEFAULT = 1_500_000; // hard cap on requests served by all drives together, ever (split evenly between drives); env CAP_TOTAL or CAP overrides
+const LIST_FILE_MAX = 32 * 1024; // listing carries bytes of inline files up to this size
+const LIST_BYTES_MAX = 2 * 1024 * 1024; // and up to this many bytes in total per listing
+const READMANY_BYTES = 4 * 1024 * 1024; // most bytes returned by one readmany request
+const TREE_PAGE = 10000; // most entries returned by one tree request
+const BATCH_MAX = 1000; // most items in one batch request
+const BATCH_BYTES = 8 * 1024 * 1024; // most body bytes in one batch request
+
+const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
+const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime";
+const meta = (r) => r && { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
+const ROOT = { id: 0, path: "/", kind: "d", mode: 0o755, size: 0, version: 0, chunks: [], hash: null, inline: false, mtime: 0, ctime: 0, atime: 0 };
+const SPECIAL = ["p", "s", "c", "b"]; // fifo, socket, char device, block device (rdev kept in size)
+const err = (status, errno, extra) => ({ status, errno, ...extra });
+
+export class RemotessdDrive extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.nDrives = String(env.DRIVES || "main").split(",").length;
+    this.capTotal = Number(env.CAP_TOTAL) || Number(env.CAP) || CAP_DEFAULT;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
+      parent TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'f', mode INTEGER NOT NULL DEFAULT 420,
+      size INTEGER NOT NULL, version INTEGER NOT NULL, chunks TEXT NOT NULL, hash TEXT, inline INTEGER NOT NULL DEFAULT 0,
+      data BLOB, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL DEFAULT 0, atime INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS files_parent ON files(parent);
+      CREATE INDEX IF NOT EXISTS files_parent_path ON files(parent, path);
+      CREATE TABLE IF NOT EXISTS meter(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS chunks(key TEXT PRIMARY KEY, size INTEGER NOT NULL);`);
+    // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
+    // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
+    const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
+    for (const c of ["ctime", "atime"]) {
+      if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
+    }
+    const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
+    this.requests = m ? m.v : 0;
+    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, chunkDedup: 0, batchItems: 0 };
+    // Clients ping the change feed to detect a dead connection; answer without waking the object.
+    try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
+  }
+  q(s, ...a) {
+    const c = this.sql.exec(s, ...a);
+    const rows = c.toArray();
+    this.st.rowsRead += c.rowsRead;
+    this.st.rowsWritten += c.rowsWritten;
+    return rows;
+  }
+  // Request meter. Every request the Worker serves for this drive passes through here once.
+  // The total is written to SQLite every 20 requests, so an eviction can lose at most 19.
+  tick(op) {
+    if (this.requests >= this.cap()) return false;
+    this.requests++;
+    this.st.ops[op] = (this.st.ops[op] || 0) + 1;
+    if (this.requests % 20 === 0) this.flushMeter();
+    return true;
+  }
+  cap() { return Math.floor(this.capTotal / this.nDrives); }
+  flushMeter() { this.sql.exec("INSERT INTO meter(k,v) VALUES('requests',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.requests); }
+
+  // Change feed: every connected socket gets every event. Sockets survive hibernation.
+  async fetch(req) {
+    if (!this.tick("watch")) return new Response("request cap reached", { status: 429 });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  webSocketMessage(ws, msg) { if (msg === "ping") ws.send("pong"); }
+  webSocketClose(ws, code) { try { ws.close(code, "closed"); } catch {} }
+  emit(ev) {
+    const s = JSON.stringify({ ...ev, t: Date.now() });
+    for (const ws of this.ctx.getWebSockets()) { try { ws.send(s); this.st.sent++; } catch {} }
+  }
+
+  // One entry point for every request, so each one is counted exactly once.
+  op(name, a = {}) {
+    if (!this.tick(name)) return err(429, "EQUOTA");
+    this.st.calls++;
+    switch (name) {
+      case "tick": return { status: 200 };
+      case "chunkhave": return this.chunkHave(a.key, a.size);
+      case "chunkstored": this.chunkStored(a.key, a.size, true); return { status: 200 };
+      case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length };
+      case "stat": return this.stat(a.path);
+      case "list": return this.list(a.path);
+      case "read": return this.read(a.path);
+      case "readmany": return this.readMany(a.paths);
+      case "tree": return this.tree(a.path, a.after, a.limit);
+      case "batch": return this.batch(a.items);
+      case "commit": return this.commit(a.path, a.f, a);
+      case "mkdir": return this.mkdir(a.path, a.mode, a.cid);
+      case "symlink": return this.symlink(a.path, a.target, a.cid);
+      case "mknod": return this.mknod(a.path, a.kind, a.mode, a.rdev, a.cid);
+      case "rm": return this.remove(a.path, a.ifVersion, a.cid);
+      case "rmdir": return this.rmdir(a.path, a.cid);
+      case "mv": return this.rename(a.path, a.to, a.cid);
+      case "attr": return this.attr(a.path, a);
+      case "restore": return this.restore(a.t);
+      case "search": return this.search(a);
+      case "where": return this.where();
+    }
+    return err(400, "EINVAL");
+  }
+  // Chunk upload, step 1 (counted): is this chunk already stored? Then the Worker skips the R2 write.
+  chunkHave(key, size) {
+    const r = this.q("SELECT size FROM chunks WHERE key=?", key)[0];
+    if (r && r.size === size) { this.st.chunkDedup++; return { status: 200, have: true }; }
+    return { status: 200, have: false };
+  }
+  // Chunk upload, step 2 (part of the same request, not counted again): the chunk is now in R2.
+  chunkStored(key, size, wrote) {
+    this.q("INSERT INTO chunks(key,size) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET size=excluded.size", key, size);
+    if (wrote) { this.st.r2Puts++; this.st.r2PutBytes += size; }
+  }
+  // Keys in list that the drive has no record of (or with another size).
+  missingChunks(list) {
+    const miss = [];
+    for (const c of list) {
+      if (!Array.isArray(c) || typeof c[0] !== "string" || !Number.isInteger(c[1])) return null;
+      const r = this.q("SELECT size FROM chunks WHERE key=?", c[0])[0];
+      if (!r || r.size !== c[1]) miss.push(c[0]);
+    }
+    return miss;
+  }
+  row(path) { return path === "/" ? ROOT : meta(this.q(`SELECT ${META} FROM files WHERE path=?`, path)[0]) || null; }
+  stat(path) { const r = this.row(path); return r ? { status: 200, ...r } : err(404, "ENOENT"); }
+  read(path) {
+    const r = this.q(`SELECT ${META},data FROM files WHERE path=?`, path)[0];
+    if (!r) return err(404, "ENOENT");
+    return { status: 200, ...meta(r), data: r.data ? new Uint8Array(r.data) : null };
+  }
+  // Bytes of many small files in one request (a client reading a folder fetches the rest of it at
+  // once). Stops at READMANY_BYTES; the client asks again for what was left out.
+  readMany(paths) {
+    const files = [];
+    let budget = READMANY_BYTES;
+    for (const p of (paths || []).slice(0, 2000)) {
+      const r = this.q("SELECT path,hash,size,data FROM files WHERE path=? AND inline=1 AND kind='f'", norm(p))[0];
+      if (!r) continue;
+      if (r.size > budget && files.length) break;
+      budget -= r.size;
+      files.push({ path: r.path, hash: r.hash, data: Buffer.from(r.data || new ArrayBuffer(0)).toString("base64") });
+    }
+    return { status: 200, files };
+  }
+  // Every entry under dir (not dir itself), grouped by folder: ordered by (parent, path) so a client
+  // knows a folder's listing is complete once a later parent appears. Paginated by a (parent, path)
+  // cursor; no file bytes. One request replaces one list request per folder for a recursive walk.
+  tree(dir, after, limit) {
+    const d = this.row(dir);
+    if (!d) return err(404, "ENOENT");
+    if (d.kind !== "d") return err(400, "ENOTDIR");
+    const n = Math.min(Math.max(Number(limit) || TREE_PAGE, 1), TREE_PAGE);
+    const lo = dir === "/" ? "/" : dir, hi = dir === "/" ? "0" : dir + "0", sub = dir === "/" ? "/" : dir + "/";
+    const [ap, an] = Array.isArray(after) ? after : [null, null];
+    const rows = ap == null
+      ? this.q(`SELECT ${META},parent FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' ORDER BY parent,path LIMIT ?`, lo, sub, hi, n)
+      : this.q(`SELECT ${META},parent FROM files WHERE (parent=? OR (parent>? AND parent<?)) AND path!='/' AND (parent>? OR (parent=? AND path>?)) ORDER BY parent,path LIMIT ?`, lo, sub, hi, ap, ap, an, n);
+    const entries = rows.map(meta);
+    const last = rows[rows.length - 1];
+    return { status: 200, dir: d, entries, next: rows.length === n ? [last.parent, last.path] : null };
+  }
+  // Several changes in one request, applied in order. Each item gets its own result (one failing
+  // item does not undo the others). Every item's SQLite writes happen in this one synchronous
+  // call, so they are committed together and the response leaves only after they are durable.
+  // Items: { op: "commit", path, ifVersion, mode, mtime, f: { size, data, hash } | { size, chunks } }
+  //        { op: "mkdir", path, mode } (succeeds if the folder already exists, like mkdir -p)
+  batch(items) {
+    const results = [];
+    for (const it of (items || []).slice(0, BATCH_MAX)) {
+      const path = norm(it.path);
+      let r;
+      try {
+        if (it.op === "commit") r = this.ctx.storage.transactionSync(() => this.commit(path, it.f, { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, cid: it.cid, replace: it.replace }));
+        else if (it.op === "mkdir") {
+          const cur = this.q("SELECT kind FROM files WHERE path=?", path)[0];
+          if (cur && cur.kind === "d") { if (it.mode != null) this.q("UPDATE files SET mode=? WHERE path=?", it.mode, path); r = { status: 200, ...this.row(path) }; }
+          else r = this.ctx.storage.transactionSync(() => this.mkdir(path, it.mode, it.cid, true));
+        } else r = err(400, "EINVAL");
+      } catch (e) { r = err(500, "EIO", { error: String(e).slice(0, 200) }); }
+      results.push(r);
+    }
+    this.st.batchItems += results.length;
+    return { status: 200, results };
+  }
+  list(dir) {
+    const d = this.row(dir);
+    if (!d) return err(404, "ENOENT");
+    if (d.kind !== "d") return err(400, "ENOTDIR");
+    const rows = this.q(`SELECT ${META},data FROM files WHERE parent=? AND path!='/'`, dir);
+    let budget = LIST_BYTES_MAX;
+    const entries = rows.map((r) => {
+      const { data, ...rest } = r;
+      const e = meta(rest);
+      if (data && (r.kind === "l" || (r.size <= LIST_FILE_MAX && r.size <= budget))) {
+        e.data = Buffer.from(data).toString("base64");
+        if (r.kind !== "l") budget -= r.size;
+      }
+      return e;
+    });
+    return { status: 200, dir: d, entries };
+  }
+  // A folder's mtime and ctime change when an entry is added to it or removed from it, as on a local
+  // disk (git's untracked cache and file watchers rely on this).
+  touch(dir, now) {
+    if (dir !== "/") this.q("UPDATE files SET mtime=?,ctime=? WHERE path=? AND kind='d'", now, now, dir);
+  }
+  // Creates missing parent directories (like mkdir -p) so API clients can write a deep path in one go.
+  ensureParents(path) {
+    const missing = [];
+    for (let p = parentOf(path); p !== "/"; p = parentOf(p)) {
+      const r = this.q("SELECT kind FROM files WHERE path=?", p)[0];
+      if (r) { if (r.kind !== "d") return "ENOTDIR"; break; }
+      missing.push(p);
+    }
+    const now = Date.now();
+    for (const p of missing.reverse()) {
+      this.q("INSERT INTO files(path,parent,kind,mode,size,version,chunks,mtime,ctime) VALUES(?,?,'d',493,0,1,'[]',?,?)", p, parentOf(p), now, now);
+    }
+    return null;
+  }
+  // Whole-file commit. ifVersion: undefined = last writer wins; a number = compare-and-swap (0 = must not exist).
+  // f = { size, chunks: [[key, size], ...] } for a chunked file, or { size, data, hash } for an inline file.
+  // A chunked commit is refused with EMISSING (and the missing keys) unless the drive has stored
+  // every chunk it lists; clients use this to find which chunks they still have to upload.
+  // replace: the content is a new file renamed over this path (an editor's atomic save), so it gets a
+  // new id, as rename(2) gives it a new inode. Other clients then see a new file instead of the old
+  // one changing under readers that have it open.
+  commit(path, f, { ifVersion, mode, mtime, atime, cid, replace } = {}) {
+    if (path === "/") return err(400, "EISDIR");
+    const cur = this.q("SELECT version,kind,mode FROM files WHERE path=?", path)[0];
+    if (cur && cur.kind === "d") return err(400, "EISDIR");
+    const have = cur ? cur.version : 0;
+    if (ifVersion != null && ifVersion !== have) return err(409, ifVersion === 0 ? "EEXIST" : "ECONFLICT", { conflict: true, version: have });
+    if (!f.data) {
+      const list = Array.isArray(f.chunks) ? f.chunks : null;
+      const missing = list && this.missingChunks(list);
+      if (!missing || list.reduce((t, c) => t + c[1], 0) !== f.size || (f.size > 0 && !list.length)) return err(400, "EINVAL");
+      if (missing.length) return err(409, "EMISSING", { missing: [...new Set(missing)] });
+    }
+    if (!cur) { const e = this.ensureParents(path); if (e) return err(400, e); }
+    else if (replace) this.q("DELETE FROM files WHERE path=?", path);
+    const version = have + 1;
+    const inline = f.data ? 1 : 0;
+    const m = mode != null ? mode : cur ? cur.mode : 0o644;
+    const now = Date.now();
+    this.q(`INSERT INTO files(path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime) VALUES(?,?,'f',?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(path) DO UPDATE SET kind='f',mode=excluded.mode,size=excluded.size,version=excluded.version,chunks=excluded.chunks,
+      hash=excluded.hash,inline=excluded.inline,data=excluded.data,mtime=excluded.mtime,ctime=excluded.ctime,atime=excluded.atime`,
+      path, parentOf(path), m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now, now, Number(atime) || 0);
+    if (!cur) this.touch(parentOf(path), now);
+    this.emit({ type: "commit", path, version, c: cid });
+    return { status: 200, ...this.row(path) };
+  }
+  mkdir(path, mode, cid, parents) {
+    if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
+    const p = parentOf(path);
+    if (parents) { const e = this.ensureParents(path); if (e) return err(400, e); }
+    else if (p !== "/") { const r = this.q("SELECT kind FROM files WHERE path=?", p)[0]; if (!r) return err(404, "ENOENT"); if (r.kind !== "d") return err(400, "ENOTDIR"); }
+    const now = Date.now();
+    this.q("INSERT INTO files(path,parent,kind,mode,size,version,chunks,mtime,ctime) VALUES(?,?,'d',?,0,1,'[]',?,?)", path, p, mode ?? 0o755, now, now);
+    this.touch(p, now);
+    this.emit({ type: "mkdir", path, c: cid });
+    return { status: 200, ...this.row(path) };
+  }
+  symlink(path, target, cid) {
+    if (this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
+    const e = this.ensureParents(path); if (e) return err(400, e);
+    const data = new TextEncoder().encode(target);
+    const now = Date.now();
+    this.q("INSERT INTO files(path,parent,kind,mode,size,version,chunks,inline,data,mtime,ctime) VALUES(?,?,'l',511,?,1,'[]',1,?,?,?)", path, parentOf(path), data.length, data, now, now);
+    this.touch(parentOf(path), now);
+    this.emit({ type: "symlink", path, c: cid });
+    return { status: 200, ...this.row(path) };
+  }
+  // A fifo, socket or device node: only the entry is stored; the kernel on each computer does the rest.
+  mknod(path, kind, mode, rdev, cid) {
+    if (!SPECIAL.includes(kind)) return err(400, "EINVAL");
+    if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
+    const p = parentOf(path);
+    if (p !== "/") { const r = this.q("SELECT kind FROM files WHERE path=?", p)[0]; if (!r) return err(404, "ENOENT"); if (r.kind !== "d") return err(400, "ENOTDIR"); }
+    const now = Date.now();
+    this.q("INSERT INTO files(path,parent,kind,mode,size,version,chunks,mtime,ctime) VALUES(?,?,?,?,?,1,'[]',?,?)", path, p, kind, mode ?? 0o644, rdev || 0, now, now);
+    this.touch(p, now);
+    this.emit({ type: "mknod", path, c: cid });
+    return { status: 200, ...this.row(path) };
+  }
+  remove(path, ifVersion, cid) {
+    const cur = this.q("SELECT version,kind FROM files WHERE path=?", path)[0];
+    if (!cur) return err(404, "ENOENT");
+    if (cur.kind === "d") return err(400, "EISDIR");
+    if (ifVersion != null && ifVersion !== cur.version) return err(409, "ECONFLICT", { conflict: true, version: cur.version });
+    this.q("DELETE FROM files WHERE path=?", path);
+    this.touch(parentOf(path), Date.now());
+    this.emit({ type: "delete", path, c: cid });
+    return { status: 200, ok: true };
+  }
+  rmdir(path, cid) {
+    const cur = this.q("SELECT kind FROM files WHERE path=?", path)[0];
+    if (!cur) return err(404, "ENOENT");
+    if (cur.kind !== "d") return err(400, "ENOTDIR");
+    if (this.q("SELECT 1 FROM files WHERE parent=? LIMIT 1", path).length) return err(409, "ENOTEMPTY");
+    this.q("DELETE FROM files WHERE path=?", path);
+    this.touch(parentOf(path), Date.now());
+    this.emit({ type: "delete", path, c: cid });
+    return { status: 200, ok: true };
+  }
+  // Atomic rename of a file, symlink or whole directory. Replaces an existing target the way
+  // rename(2) does: a file over a file, or a directory over an empty directory.
+  rename(from, to, cid) {
+    if (from === to) return { status: 200, ok: true, moved: 0 };
+    if (to.startsWith(from + "/")) return err(400, "EINVAL");
+    const src = this.q("SELECT kind FROM files WHERE path=?", from)[0];
+    if (!src) return err(404, "ENOENT");
+    const p = parentOf(to);
+    if (p !== "/") { const r = this.q("SELECT kind FROM files WHERE path=?", p)[0]; if (!r) return err(404, "ENOENT"); if (r.kind !== "d") return err(400, "ENOTDIR"); }
+    const dst = this.q("SELECT kind FROM files WHERE path=?", to)[0];
+    if (dst) {
+      if (src.kind === "d" && dst.kind !== "d") return err(400, "ENOTDIR");
+      if (src.kind !== "d" && dst.kind === "d") return err(400, "EISDIR");
+      if (dst.kind === "d" && this.q("SELECT 1 FROM files WHERE parent=? LIMIT 1", to).length) return err(409, "ENOTEMPTY");
+      this.q("DELETE FROM files WHERE path=?", to);
+    }
+    const now = Date.now();
+    this.q("UPDATE files SET path=?,parent=?,ctime=? WHERE path=?", to, p, now, from);
+    this.touch(parentOf(from), now);
+    this.touch(p, now);
+    let moved = 1;
+    if (src.kind === "d") {
+      const rows = this.q("SELECT path FROM files WHERE path>? AND path<?", from + "/", from + "0");
+      for (const { path } of rows) {
+        const np = to + path.slice(from.length);
+        this.q("UPDATE files SET path=?,parent=? WHERE path=?", np, parentOf(np), path);
+      }
+      moved += rows.length;
+    }
+    this.emit({ type: "rename", path: from, to, dir: src.kind === "d", c: cid });
+    return { status: 200, ok: true, moved, ...this.row(to) };
+  }
+  attr(path, { mode, mtime, atime, cid }) {
+    const cur = this.row(path);
+    if (!cur || path === "/") return err(404, "ENOENT");
+    this.q("UPDATE files SET mode=?,mtime=?,atime=?,ctime=? WHERE path=?", mode ?? cur.mode, mtime ?? cur.mtime, atime ?? cur.atime, Date.now(), path);
+    this.emit({ type: "attr", path, c: cid });
+    return { status: 200, ...this.row(path) };
+  }
+  // Search, v1. Name search matches the last path part of every entry under `path`. Content search
+  // looks only inside files stored inline (up to INLINE bytes) and skips files that look binary.
+  // Both are case-insensitive for ASCII letters only (SQLite's lower()). Content search scans rows
+  // until it has `limit` matches, so on a big drive a rare word means a full scan of the inline files.
+  search({ path, q, mode, limit }) {
+    q = String(q || "");
+    if (!q) return err(400, "EINVAL", { error: "q is required" });
+    limit = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    const ql = q.toLowerCase();
+    const under = path === "/" ? ["/", "0"] : [path + "/", path + "0"]; // every path that starts with path + "/"
+    const results = [];
+    if (mode !== "content") {
+      const rows = this.q(`SELECT path,kind,size,version,mtime FROM files WHERE path>? AND path<? AND instr(lower(path),?)>0 LIMIT 5000`, under[0], under[1], ql);
+      for (const r of rows) {
+        if (results.length >= limit) break;
+        if (r.path.slice(r.path.lastIndexOf("/") + 1).toLowerCase().includes(ql)) results.push({ ...r, match: "name" });
+      }
+    }
+    let truncated = results.length >= limit;
+    if (mode !== "name" && !truncated) {
+      const rows = this.q(`SELECT path,kind,size,version,mtime,data FROM files WHERE inline=1 AND kind='f' AND path>? AND path<?
+        AND instr(lower(CAST(data AS TEXT)),?)>0 LIMIT ?`, under[0], under[1], ql, limit * 2);
+      for (const { data, ...r } of rows) {
+        if (results.length >= limit) { truncated = true; break; }
+        const bytes = new Uint8Array(data);
+        if (bytes.subarray(0, 8000).includes(0)) continue; // binary
+        const lines = new TextDecoder().decode(bytes).split("\n");
+        const hits = [];
+        for (let i = 0; i < lines.length && hits.length < 3; i++) if (lines[i].toLowerCase().includes(ql)) hits.push({ line: i + 1, text: lines[i].slice(0, 200) });
+        if (hits.length) results.push({ ...r, match: "content", lines: hits });
+      }
+    }
+    return { status: 200, q, path, mode: mode || "both", results, truncated };
+  }
+  // Which Cloudflare location runs this drive, and how long a one-row durable write takes here.
+  async where() {
+    const t = await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text();
+    const t0 = Date.now();
+    this.flushMeter();
+    await this.ctx.storage.sync();
+    return { status: 200, colo: (t.match(/colo=(\w+)/) || [])[1], syncMs: Date.now() - t0 };
+  }
+  async restore(ts) {
+    try {
+      const bookmark = await this.ctx.storage.getBookmarkForTime(ts);
+      const undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+      setTimeout(() => { try { this.ctx.abort("restore"); } catch {} }, 50);
+      return { status: 200, bookmark, undo };
+    } catch (e) { return err(500, "EIO", { error: String(e).slice(0, 300) }); }
+  }
+}
+
+// Stores one chunk in R2 unless the drive already has it, then records it in the drive.
+// Returns [key, size].
+// The record is written with op("chunkstored", { uncounted }), a step of a request that was already
+// counted (and authorised), so it works the same through the accounts Worker's stub wrapper.
+async function putChunk(env, stub, drive, part, have) {
+  const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part));
+  if (have) return [key, part.length];
+  // Same content = same key. R2 limits concurrent writes to one key, so if a put fails because
+  // another writer is storing identical bytes, accept the chunk once it exists.
+  try { await env.CHUNKS.put(key, part); } catch (e) {
+    let ok = false;
+    for (let i = 0; i < 5 && !ok; i++) { const h = await env.CHUNKS.head(key); ok = h && h.size === part.length; if (!ok) await new Promise((r) => setTimeout(r, 200)); }
+    if (!ok) throw new Error("chunk put failed: " + String(e).slice(0, 200));
+  }
+  const r = await stub.op("chunkstored", { key, size: part.length, uncounted: true });
+  if (r.status !== 200) throw new Error("chunk record refused: " + (r.errno || r.status));
+  return [key, part.length];
+}
+
+// Request bodies may be gzip-compressed by the client (header x-gz: 1): on a slow uplink this matters,
+// and source trees compress 3 to 5 times.
+async function bodyOf(req) {
+  if (req.headers.get("x-gz") === "1") return new Uint8Array(await new Response(req.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+  return new Uint8Array(await req.arrayBuffer());
+}
+const jsonOf = async (req) => JSON.parse(new TextDecoder().decode(await bodyOf(req)));
+
+const num = (v) => (v == null || v === "" ? undefined : Number(v));
+const out = (r) => {
+  const { status, ...rest } = r;
+  return Response.json(rest, { status: status || 200 });
+};
+
+export default {
+  async fetch(req, env) {
+    const u = new URL(req.url);
+    const auth = req.headers.get("authorization") || "";
+    const key = (auth.match(/^Bearer\s+(.+)$/i) || [])[1] || req.headers.get("x-key") || u.searchParams.get("key");
+    if (!env.KEY || key !== env.KEY) return Response.json({ errno: "EACCES", error: "missing or wrong key" }, { status: 401 });
+    const drives = (env.DRIVES || "main").split(",");
+    const stubOf = (d) => env.DRIVE.get(env.DRIVE.idFromName(d));
+    if (u.pathname === "/__stats") { // total over all drives, plus each drive's own numbers
+      const per = {};
+      for (const d of drives) { const { status, ...s } = await stubOf(d).op("stats"); per[d] = s; }
+      const requests = Object.values(per).reduce((t, s) => t + s.requests, 0);
+      return Response.json({ requests, cap: Number(env.CAP) || CAP_DEFAULT, drives: per });
+    }
+    if (u.pathname === "/__r2") { // what R2 holds: object count and bytes (to check upload sizes)
+      let objects = 0, bytes = 0, cursor;
+      do {
+        const l = await env.CHUNKS.list({ limit: 1000, cursor });
+        for (const o of l.objects) { objects++; bytes += o.size; }
+        cursor = l.truncated ? l.cursor : undefined;
+      } while (cursor);
+      return Response.json({ objects, bytes });
+    }
+    if (u.pathname === "/_purge") { // teardown helper: empty the bucket so it can be deleted
+      let n = 0;
+      for (let i = 0; i < 40; i++) {
+        const l = await env.CHUNKS.list({ limit: 1000 });
+        if (!l.objects.length) break;
+        await env.CHUNKS.delete(l.objects.map((o) => o.key)); n += l.objects.length;
+      }
+      return Response.json({ deleted: n });
+    }
+    const m = u.pathname.match(/^\/d\/([\w-]+)\/(\w+)$/);
+    if (!m || !drives.includes(m[1])) return new Response("not found", { status: 404 });
+    const [, drive, op] = m;
+    const stub = stubOf(drive);
+    const path = norm(u.searchParams.get("path"));
+    const cid = req.headers.get("x-client") || undefined;
+    const a = { path, cid, ifVersion: num(u.searchParams.get("ifVersion")), mode: num(u.searchParams.get("mode")), mtime: num(u.searchParams.get("mtime")), atime: num(u.searchParams.get("atime")) };
+    switch (op) {
+      case "watch": {
+        if (req.headers.get("upgrade") !== "websocket") return new Response("need websocket", { status: 426 });
+        return stub.fetch(req);
+      }
+      case "stat": case "list": case "rm": case "rmdir": case "attr":
+        return out(await stub.op(op, a));
+      case "mkdir":
+        return out(await stub.op("mkdir", a));
+      case "symlink":
+        return out(await stub.op("symlink", { ...a, target: u.searchParams.get("target") || "" }));
+      case "mknod":
+        return out(await stub.op("mknod", { ...a, kind: u.searchParams.get("kind"), rdev: num(u.searchParams.get("rdev")) }));
+      case "mv":
+        return out(await stub.op("mv", { ...a, to: norm(u.searchParams.get("to")) }));
+      case "restore":
+        return out(await stub.op("restore", { t: Number(u.searchParams.get("t")) }));
+      case "stats":
+        return out(await stub.op("stats"));
+      case "search":
+        return out(await stub.op("search", { path, q: u.searchParams.get("q"), mode: u.searchParams.get("in") || undefined, limit: num(u.searchParams.get("limit")) }));
+      case "where":
+        return out({ ...(await stub.op("where")), workerColo: req.cf && req.cf.colo });
+      case "read": {
+        const r = await stub.op("read", a);
+        if (r.status !== 200) return out(r);
+        const { data, status, ...md } = r;
+        const headers = { "x-meta": JSON.stringify(md), "accept-ranges": "bytes" };
+        if (r.kind === "d") return out({ status: 400, errno: "EISDIR" });
+        // Optional byte range: Range: bytes=a-b (or a-, or -n), or ?off=&len=. Answered with 206.
+        let start = 0, end = r.size; // end is exclusive
+        const rh = (req.headers.get("range") || "").match(/^bytes=(\d*)-(\d*)$/);
+        const qo = u.searchParams.get("off");
+        if (rh && (rh[1] || rh[2])) {
+          if (rh[1]) { start = Number(rh[1]); if (rh[2]) end = Math.min(Number(rh[2]) + 1, r.size); }
+          else start = Math.max(r.size - Number(rh[2]), 0);
+        } else if (qo != null) {
+          start = Number(qo);
+          const ql = u.searchParams.get("len");
+          if (ql != null) end = Math.min(start + Number(ql), r.size);
+        }
+        const ranged = !!((rh && (rh[1] || rh[2])) || qo != null);
+        if (ranged && (start >= r.size && r.size > 0 || start > end)) {
+          return new Response(JSON.stringify({ errno: "ERANGE", size: r.size }), { status: 416, headers: { ...headers, "content-range": `bytes */${r.size}` } });
+        }
+        if (ranged) { headers["content-range"] = `bytes ${start}-${Math.max(end - 1, start)}/${r.size}`; }
+        const st = ranged ? 206 : 200;
+        if (r.inline || r.kind !== "f") return new Response(data ? data.subarray(start, end) : null, { status: st, headers });
+        if (u.searchParams.get("inlineOnly")) return new Response(null, { headers });
+        // Big file: stream the chunks that cover [start, end) one after another, each with an R2 range,
+        // so the Worker never holds the whole file in memory. Chunks vary in size ([key, size]).
+        const segs = [];
+        for (let i = 0, cs = 0; i < r.chunks.length && cs < end; cs += r.chunks[i][1], i++) {
+          const [k, n] = r.chunks[i];
+          const a0 = Math.max(start, cs) - cs, a1 = Math.min(end, cs + n) - cs;
+          if (a1 > a0) segs.push({ k, offset: a0, length: a1 - a0 });
+        }
+        const first = segs.length ? await env.CHUNKS.get(segs[0].k, { range: { offset: segs[0].offset, length: segs[0].length } }) : null;
+        if (segs.length && !first) return Response.json({ errno: "EIO", error: "missing chunk" }, { status: 500 });
+        const { readable, writable } = new FixedLengthStream(end - start);
+        (async () => {
+          try {
+            for (let i = 0; i < segs.length; i++) {
+              const o = i === 0 ? first : await env.CHUNKS.get(segs[i].k, { range: { offset: segs[i].offset, length: segs[i].length } });
+              if (!o) throw new Error("missing chunk");
+              await o.body.pipeTo(writable, { preventClose: true });
+            }
+            await writable.close();
+          } catch (e) { await writable.abort(e).catch(() => {}); }
+        })();
+        return new Response(readable, { status: st, headers });
+      }
+      case "chunk": {
+        if (req.method === "PUT") {
+          const body = await bodyOf(req);
+          if (body.length > CDC_MAX || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
+          const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", body));
+          const t = await stub.op("chunkhave", { key, size: body.length }); // counts the request
+          if (t.status !== 200) return out(t);
+          await putChunk(env, stub, drive, body, t.have);
+          return Response.json({ key, size: body.length, stored: !t.have });
+        }
+        const t = await stub.op("tick", {});
+        if (t.status !== 200) return out(t);
+        const k = u.searchParams.get("k") || "";
+        if (!k.startsWith(`${drive}/c/`)) return Response.json({ error: "bad key" }, { status: 400 });
+        const off = u.searchParams.get("off"), len = u.searchParams.get("len");
+        const o = await env.CHUNKS.get(k, off != null ? { range: { offset: Number(off), length: Number(len) } } : undefined);
+        if (!o) return Response.json({ errno: "ENOENT" }, { status: 404 });
+        // A client that accepts gzip gets the chunk compressed by the runtime.
+        if (/gzip/.test(req.headers.get("accept-encoding") || "") && u.searchParams.get("gz")) return new Response(o.body, { headers: { "content-encoding": "gzip" } });
+        return new Response(o.body, { headers: { "content-length": String(off != null ? Math.min(Number(len), o.size - Number(off)) : o.size) } });
+      }
+      case "tree": {
+        const after = u.searchParams.get("after");
+        return out(await stub.op("tree", { path, after: after ? JSON.parse(after) : null, limit: num(u.searchParams.get("limit")) }));
+      }
+      case "batch": { // body: 4-byte big-endian header length, JSON header {items:[...]}, then the bytes of
+        // inline files back to back; an inline commit item has f.len (its byte count) instead of f.data
+        const body = await bodyOf(req);
+        if (body.length > BATCH_BYTES + 1024 * 1024) return Response.json({ error: "batch too big" }, { status: 413 });
+        const hl = new DataView(body.buffer, body.byteOffset).getUint32(0);
+        const { items } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + hl)));
+        let off = 4 + hl;
+        for (const it of items) {
+          it.cid = cid;
+          if (it.op === "commit" && it.f && it.f.len != null) {
+            const data = body.slice(off, off + it.f.len); off += it.f.len;
+            if (data.length > INLINE) return Response.json({ error: "inline item too big" }, { status: 413 });
+            it.f = { size: data.length, data, hash: hex(await crypto.subtle.digest("SHA-256", data)) };
+          }
+        }
+        return out(await stub.op("batch", { items }));
+      }
+      case "readmany": {
+        const b = await jsonOf(req);
+        return out(await stub.op("readmany", { paths: b.paths }));
+      }
+      case "commit": { // body: { size, chunks } for a file whose chunks were uploaded with PUT chunk
+        const b = await jsonOf(req);
+        return out(await stub.op("commit", { ...a, f: { size: b.size, chunks: b.chunks } }));
+      }
+      case "write": {
+        const body = await bodyOf(req);
+        if (body.length <= INLINE) {
+          const hash = hex(await crypto.subtle.digest("SHA-256", body));
+          return out(await stub.op("commit", { ...a, f: { size: body.length, data: body, hash } }));
+        }
+        // Big file: split it on the server with the same chunker as the clients, ask the drive to commit,
+        // store only the chunks it reports missing, and commit again. One counted operation: the first
+        // commit (which also checks the key may write here) counts, the steps after it don't.
+        const parts = [];
+        for (const [off, n] of cdcChunks(body)) {
+          const part = body.subarray(off, off + n);
+          parts.push({ part, key: `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part)), n });
+        }
+        const f = { size: body.length, chunks: parts.map((p) => [p.key, p.n]) };
+        let r = await stub.op("commit", { ...a, f });
+        if (r.status === 409 && r.errno === "EMISSING") {
+          const miss = new Set(r.missing);
+          for (const p of parts) if (miss.delete(p.key)) await putChunk(env, stub, drive, p.part, false);
+          r = await stub.op("commit", { ...a, f, uncounted: true });
+        }
+        return out(r);
+      }
+    }
+    return new Response("bad op", { status: 400 });
+  },
+};
