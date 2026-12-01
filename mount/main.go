@@ -198,6 +198,16 @@ type API struct {
 	bulk                  *http.Client // chunk transfers, on their own connections so small requests don't queue behind them
 	sem                   chan struct{}
 	cnt                   *Counters
+	// Uploads a program is waiting for (a lock file's content). While there are any, background
+	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
+	urgent atomic.Int32
+}
+
+// holdBulk waits, up to a minute, while an upload someone waits for is running.
+func (a *API) holdBulk() {
+	for i := 0; i < 3000 && a.urgent.Load() > 0; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 type apiErr struct {
@@ -445,6 +455,9 @@ func (b *Batcher) kick() {
 		go b.send(take(&b.hq), true)
 	}
 	for b.inflight < b.max && len(b.hq)+len(b.q) > 0 {
+		if len(b.hq) == 0 && b.api.urgent.Load() > 0 {
+			break // started again by endUrgent
+		}
 		b.inflight++
 		if len(b.hq) > 0 {
 			go b.send(take(&b.hq), false)
@@ -2871,6 +2884,10 @@ func (n *node) upload() syscall.Errno {
 		hdr["ino"] = ino
 	}
 	hdr["ctime"] = max(st.ModTime().UnixMilli(), n.pendCtime)
+	if size > inlineMax {
+		n.f.api.urgent.Add(1)
+		defer n.f.endUrgent()
+	}
 	wasCreated := n.created
 	var m *Meta
 	if size <= inlineMax {
@@ -2886,7 +2903,7 @@ func (n *node) upload() syscall.Errno {
 		h := sha256.Sum256(b)
 		n.f.cache.put("i_"+hex.EncodeToString(h[:]), b)
 	} else {
-		m, err = n.f.uploadChunked(p, hdr, n.stage, size)
+		m, err = n.f.uploadChunked(p, hdr, n.stage, size, true)
 		if err != nil {
 			log.Printf("upload %s: %v", p, err)
 			return toErrno(err)
@@ -2912,7 +2929,18 @@ func (n *node) upload() syscall.Errno {
 // uploadChunked stores a big file: it splits the local copy into content-defined chunks, asks the
 // drive to commit the new chunk list, uploads only the chunks the drive reports missing, and
 // commits again. A file with one chunk is uploaded straight away (the probe would cost a request).
-func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64) (*Meta, error) {
+// endUrgent ends an upload someone waited for and lets background uploads go on.
+func (f *FS) endUrgent() {
+	if f.api.urgent.Add(-1) == 0 {
+		f.batch.mu.Lock()
+		f.batch.kick()
+		f.batch.mu.Unlock()
+	}
+}
+
+// uploadChunked uploads a big file's missing chunks and commits it. Unless urgent (a program waits
+// for it), each chunk waits while an urgent upload runs.
+func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64, urgent bool) (*Meta, error) {
 	t0 := time.Now()
 	pieces, err := cdcSplit(r, size)
 	if err != nil {
@@ -2953,6 +2981,9 @@ func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if !urgent {
+				f.api.holdBulk()
+			}
 			b := make([]byte, pc.Len)
 			if _, err := r.ReadAt(b, pc.Off); err != nil && err != io.EOF {
 				errs[i] = err

@@ -1972,7 +1972,10 @@ func (j *Journal) send(r *jrec) {
 		j.result(r, nil, fmt.Errorf("journal data: %w", err), nil)
 		return
 	}
-	m, err := j.f.uploadChunked(p, hdr, df, r.Size)
+	j.mu.Lock()
+	waited := r.urgent || r.hot
+	j.mu.Unlock()
+	m, err := j.f.uploadChunked(p, hdr, df, r.Size, waited)
 	df.Close()
 	j.result(r, m, err, nil)
 }
