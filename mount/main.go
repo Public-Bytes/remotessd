@@ -53,7 +53,9 @@ import (
 
 const (
 	inlineMax   = 64 << 10
-	readAhead   = 16        // chunks (about 1 MB each)
+	readAhead   = 16 // chunks (about 1 MB each)
+	walkMisses  = 16 // listings lookups fetch within walkWindow that start a tree fetch
+	walkWindow  = 2 * time.Second
 	rangeBlock  = 128 << 10 // a read at a random offset of an uncached chunk fetches these blocks only
 	rangeFill   = 3         // ranged reads of one chunk after which the whole chunk is fetched
 	tmpInoStart = 1 << 48   // inode numbers from here up are chosen by clients (see newIno)
@@ -719,6 +721,7 @@ type FS struct {
 	rdSeen    map[string]bool // folders a program has read the entries of (under mu)
 	fileRead  sync.Map        // folders in which a program has read a file's content (dir -> true)
 	treeMax   int
+	walk      []walkSeen // folders lookups fetched listings of lately (see walkMiss)
 
 	pfq      *workQ
 	pfMu     sync.Mutex      // one read-ahead walk at a time
@@ -897,6 +900,7 @@ func (f *FS) lookup(p string) (*Meta, syscall.Errno) {
 		return m, 0
 	}
 	f.mu.Unlock()
+	f.walkMiss(parentOf(p))
 	ents, e := f.listing(parentOf(p))
 	if e != 0 {
 		return nil, e
@@ -908,6 +912,52 @@ func (f *FS) lookup(p string) (*Meta, syscall.Errno) {
 		return nil, syscall.ENOENT
 	}
 	return m, 0
+}
+
+type walkSeen struct {
+	dir string
+	at  time.Time
+}
+
+// walkMiss notes a folder whose listing a lookup has to fetch. Many different such folders in a moment (git
+// status stats every tracked file, many threads at once, on a mount started with no listings) mean a
+// program is going through a tree: the listings of the whole tree under their common folder are then
+// fetched in a few large requests, as for a program that reads the folders (see Readdir).
+func (f *FS) walkMiss(dir string) {
+	if f.treeMax <= 0 {
+		return
+	}
+	now := time.Now()
+	f.mu.Lock()
+	k, seen := 0, false
+	for _, w := range f.walk {
+		if now.Sub(w.at) < walkWindow {
+			f.walk[k] = w
+			k++
+			seen = seen || w.dir == dir
+		}
+	}
+	f.walk = f.walk[:k]
+	if !seen {
+		f.walk = append(f.walk, walkSeen{dir, now})
+	}
+	if len(f.walk) < walkMisses {
+		f.mu.Unlock()
+		return
+	}
+	root := f.walk[0].dir
+	for _, w := range f.walk[1:] {
+		for root != "/" && !under(w.dir, root) {
+			root = parentOf(root)
+		}
+	}
+	f.walk = f.walk[:0]
+	covered := f.coveredLocked(root)
+	f.mu.Unlock()
+	if !covered {
+		f.cnt.misc("walkTrees", 1)
+		go f.fetchTree(root)
+	}
 }
 
 // known answers a lookup from the last listings seen, for use while the drive can't be reached.
