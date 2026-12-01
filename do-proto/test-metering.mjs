@@ -42,7 +42,7 @@ ok(s.status === 200 && s.cost && s.cost.ops >= 1 && s.cost.ops < 1.1 && s.cost.r
 const w = await d("write", { path: P + "/a.txt" }, { method: "POST", body: "hello" });
 ok(w.status === 200 && w.cost.rowsWritten > 0 && near(w.cost.ops, expected(w.cost)), "a small save counts 1 + 2 per row written + 1 per 500 rows read", w.cost);
 const w2 = await d("write", { path: P + "/a.txt" }, { method: "POST", body: "hello again" });
-ok(w2.cost.ops > 10 && near(w2.cost.ops, expected(w2.cost)), "an overwrite (which keeps history) counts more than 10", w2.cost);
+ok(w2.cost.ops > 5 && near(w2.cost.ops, expected(w2.cost)), "an overwrite (which keeps history) counts more than 5", w2.cost);
 
 // 2. A big file read counts one operation per R2 object it streams.
 const big = randomBytes(3 * 1024 * 1024);

@@ -866,6 +866,14 @@ export function cloneInternal(d, name, a, W) {
     if (d.monthOps >= lim.ops) { charge(); return err(429, "EQUOTA", "monthly operation limit reached"); }
     if (a.bytes > 0 && d.bytes + a.bytes > lim.storage) { charge(); return err(507, "ENOSPC", `storage limit reached on the ${lim.planName} plan`); }
     const full = d.full(); if (full) { charge(); return full; }
+    // The R2 objects the rows use must still be in the chunk table: one the drive's cleanup marked unused
+    // (the job ran longer than CHUNK_GRACE) may be deleted from R2 any time, so the job fails instead.
+    const keys = new Set(a.chunks ? a.chunks.map((c) => c[0]) : []), want = new Set();
+    for (const r of a.rows) if (r[4] && r[4] !== "[]") for (const c of JSON.parse(r[4])) if (!keys.has(c[0])) want.add(c[0]);
+    for (const key of want) {
+      const c = d.q("SELECT dead FROM chunks WHERE key=?", key)[0];
+      if (!c || c.dead) { charge(); return err(409, "EMISSING", "the clone took too long: some of its stored data was cleaned up; start it again"); }
+    }
     const now = Date.now();
     let added = 0, hot = 0;
     d.ctx.storage.transactionSync(() => {

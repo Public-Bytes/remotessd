@@ -241,6 +241,19 @@ async function run(combo) {
   check(t("delete file and folder"), gone.status() === 404);
   await shot("07-files-after");
 
+  // ---- server-side clone from the Files toolbar
+  const REPO = process.env.CLONE_REPO || "https://github.com/octocat/Hello-World";
+  const repoName = REPO.replace(/\/+$/, "").split("/").pop().replace(/\.git$/, "");
+  await page.getByRole("button", { name: "Clone a repository" }).click();
+  await page.getByLabel("Repository address").fill(REPO);
+  await shot("07b-clone-dialog");
+  await page.locator(".modal").getByRole("button", { name: "Clone", exact: true }).click();
+  await row(`/${repoName}`).waitFor({ timeout: 60000 });
+  await page.locator(".modal").waitFor({ state: "detached" });
+  const head = await ctx.request.get(`${APP}/d/-/read?path=/${repoName}/.git/HEAD`, { headers: H });
+  check(t("clone a repository from the web"), head.status() === 200 && /^ref: refs\/heads\//.test(await head.text()));
+  await shot("07c-cloned");
+
   // ---- no sideways scrolling at this width
   const sw = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   check(t("no horizontal scroll"), sw <= 0, `overflow ${sw}px`);

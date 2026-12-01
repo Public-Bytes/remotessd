@@ -31,10 +31,15 @@ makes, and a little CPU. The rest of the request's cost is added on top, in frac
 | Each MB hashed, chunked, base64-encoded, or read back from R2 by the drive | 0.5 | about 10 ms of CPU, $0.02 per CPU-second |
 | Each MB uploaded with `PUT chunk` | 2 | the R2 space a chunk holds before a commit counts it (up to about 1.3 days) |
 | Each run of the drive's alarm | 1 | a Durable Object request and its wait |
+| Each second a server-side clone job runs | 3.2 | Durable Object duration, $12.50 per million GB-s at 128 MB |
+| Each call between a clone job and the drive, and each run of the job's alarm | 1 | a Durable Object request |
 
 The row and R2 counts are measured, not estimated: the drive reads the counters of every SQLite cursor
 (the numbers Cloudflare bills) and counts every R2 call. Background work a drive does for its own files
-(moving history to R2, deleting expired history, writing its usage) is charged to it when it runs. The
+(moving history to R2, deleting expired history, writing its usage) is charged to it when it runs. A
+server-side clone runs in its own Durable Object, which counts its own R2 calls, SQLite rows and run
+time the same way and reports them to the drive with every call and at the end of every 20-second slice;
+the rows the drive writes for it are counted there. The
 month's total keeps the fractions; `GET /api/usage` rounds it up. On a dev deployment (`DEV=1`), a
 request with the header `x-cost: 1` returns the breakdown as `_cost` (in `x-meta` for a read).
 
@@ -79,6 +84,8 @@ one run of every operation type, read from the `_cost` of each answer):
 | Change feed: messages to clients, and `ping` | 0 | | |
 | `/api` calls with a key (`usage`, `keys`, `me`, `links`) | 1 | | |
 | The alarm that writes usage (once per burst, at most every 30 s) | about 9 | | |
+| Server-side clone of microsoft/TypeScript at depth 1 (69,719 files, about 1,100 folders, a 39 MB pack, 282 MB of files; 72 s) | 430,675 (about 6.2 per file) | 283,000 / 212,542 in the drive (3 per entry: its row and two index entries) | the job's R2 calls, run time and rows: about 5,600 operations in all |
+| Server-side clone of a one-file repository (octocat/Hello-World) | about 270 | about 66 written (the file and about 20 entries of `.git`) | about 6 R2 writes |
 
 Not counted: a bad, expired or turned-off key (stopped before the drive), sign-in, agent sign-up and
 billing calls. Over the monthly limit, `/api` calls with a key still work, up to 2,000 a day.
@@ -155,6 +162,12 @@ email allowed:
 | History packs kept up to a day past expiry | under $0.01 | $0.02 | $0.04 |
 | **Total** | **$0.86 (the most a Free account can lose)** | **$12.83 (net $12.87 worst)** | **$26.75 (net $34.82 worst)** |
 
+A server-side clone doesn't change this table: everything it uses (the job's run time, its R2 calls and
+SQLite rows, the rows it writes in the drive) is charged at list price or above, so it is bounded by the
+plan's operations like any other request. A clone whose rows don't fit in what is left of the month is
+refused before its first row is written; one that reaches the limit while it runs stops at the end of its
+current slice (20 seconds of work at most past the limit).
+
 Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
 Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
 holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
@@ -169,6 +182,7 @@ nothing; every other request costs about 1 operation unless it writes.
 | Small saves over existing files, with their history (about 15 each: 7 now, 6 when the old version moves to R2, 2 when it expires) | about 65,000 | about 650,000 | about 1.3 million |
 | Clean installs of a 22,000-file project (`node_modules` of 626 MB; about 160,000 each: 148,000 measured for the small files and folders, 13,000 for 560 MB of big files) | about 6 | about 60 | about 120 |
 | Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
+| Server-side clones of microsoft/TypeScript at depth 1 (69,719 files; 430,675 operations each, measured above) | about 2 | about 23 | about 46 |
 | Reads that miss the local cache (stat, list, small read) | about 1 million | about 10 million | about 20 million |
 
 Before the row cuts above, the same install cost about 430,000 operations (23 a month on Personal) and
@@ -183,7 +197,9 @@ accepted any client message (billed, and it woke the drive), and a 2-second time
 and billed after every burst.
 
 What the model leaves out, and why that is safe:
-- R2 space of chunks uploaded but never committed is charged per MB on upload (2 per MB).
+- R2 space of chunks uploaded but never committed is charged per MB on upload (2 per MB). A clone job
+  that fails leaves its R2 objects in the drive's chunk table, and the drive's cleanup deletes them a day
+  later. A clone job's own Durable Object keeps a few KB of status after it ends (about $0.20 per GB-month).
 - Duration: the drive holds no timers, so it hibernates between requests and the change feed costs
   nothing while idle. Waits on R2 are covered by the R2 weights; long SQLite scans by the row weights.
 - A drive that stops before its totals are written (a deploy, a crash) counts its stored bytes and hot set
