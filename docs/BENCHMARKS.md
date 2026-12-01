@@ -233,8 +233,8 @@ What the distance changes:
   100 MB file with the drive's own chunker (the same one the mount uses, chunks of about 1 MB), the
   256 MiB file in fixed 4 MiB chunks. The previous mount fetched the whole chunk that holds the
   offset, so its time grew with the chunk size and fell with download speed (about 26 Mbps per
-  connection here). The first measurement also includes opening the file on a mount that had just
-  started; the current mount's measurement times the read alone.
+  connection here). Both measurements time the read with the same script, right after the file is
+  opened on a mount that had just started.
 - The 1 GiB upload was stopped after 250 s; its fully-uploaded time is computed from the measured
   upload rate.
 - A ranged read of a chunk takes R2 about 200–400 ms to start answering from this client (measured
