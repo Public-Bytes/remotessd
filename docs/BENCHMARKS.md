@@ -78,8 +78,10 @@ What changed:
   (git rewrites `HEAD` between fetching and checking out, and the new `HEAD.lock` used to wait for the
   pack), and the time the mount spends on each file's `close()` fell from 9.8 ms to 1.7 ms on average
   (see below). Most of what is left is git's `index.lock`: its content (3 MB) must be on the drive
-  before `close()` returns, and it shares the 3.8 Mbps link with the clone's upload backlog. That one
-  close took 55 s.
+  before `close()` returns, and it shared the 3.8 Mbps link with the clone's upload backlog. That one
+  close took 55 s. The mount now holds back background uploads while such an upload runs: in two
+  clones back to back after the run above, without and with that change, the clone finished in 64 s
+  and 52 s, and the longest close took 45 s and 21 s.
 - **`git status` reads only attributes.** The mount reports the same inode number, modification time
   and change time (`ctime`) for a file before and after it is uploaded and after a restart, so git no
   longer re-reads every tracked file and rewrites its 3 MB index the first time. After a remount it
