@@ -2,6 +2,8 @@
 // Usage: BASE=https://... TEST_KEY=... [DEV_KEY=...] [RETENTION_MS=...] node test-versions.mjs
 // The cleanup part runs only with DEV_KEY (the deployment's dev KEY) and a short VERSION_RETENTION_MS on the
 // deployment (RETENTION_MS here, at most 10 minutes); it waits for the retention to pass.
+// The part on old small-file versions moved to R2 needs DEV_KEY and a short OFFLOAD_DELAY_MS (a few seconds).
+// GUARD=1 runs only the SQLite soft-limit check, against a deployment with SQLITE_SOFT_MAX at about 400000.
 import { createHash } from "node:crypto";
 
 const BASE = process.env.BASE, TEST_KEY = process.env.TEST_KEY, DEV_KEY = process.env.DEV_KEY;
@@ -31,6 +33,33 @@ const mk = async (body) => (await http("POST", "/api/keys", { key: S, body })).j
 const A = await mk({ name: "laptop" }), B = await mk({ name: "agent" });
 const RO = await mk({ name: "ro", readOnly: true }), SC = await mk({ name: "scoped", folder: "/team" });
 const drive = (await http("GET", "/api/me", { key: S })).j.drive;
+const dk = (op, q = {}, init = {}) => http(init.method || "GET", `/d/${drive}/${op}?` + new URLSearchParams(q), { headers: { "x-key": DEV_KEY }, ...init });
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const blob = (seed, n) => { const b = Buffer.alloc(n); let x = seed; for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; b[i] = x >>> 24; } return b; };
+// Waits until the alarm has moved every old inline version out of SQLite.
+const offloaded = async () => { for (let i = 0; i < 40; i++) { const s = (await dk("stats")).j; if (s.versionsInSqlite === 0) return s; await sleep(2000); } return (await dk("stats")).j; };
+
+// ---- SQLite soft limit (separate run, GUARD=1, small SQLITE_SOFT_MAX) ----
+if (process.env.GUARD) {
+  let refused = null, kept = [], r;
+  for (let i = 0; i < 40 && !refused; i++) {
+    r = await put(A, `/fill/f${i}.bin`, blob(1000 + i, 60_000));
+    if (r.status === 200) kept.push(`/fill/f${i}.bin`); else refused = r;
+  }
+  ok(refused && refused.status === 507 && refused.j.errno === "ENOSPC" && refused.j.index === true && /file index is full/.test(refused.j.error), "a save over the SQLite soft limit is refused with a clear ENOSPC error", refused && refused.j);
+  const u = await usage(S);
+  ok(u.sqliteBytes >= u.sqliteLimit && u.sqliteLimit > 0, "usage shows the drive's SQLite size at its limit", u);
+  ok((await d(A, "mkdir", { path: "/newdir" }, { method: "POST" })).status === 507, "making a folder is refused too");
+  ok((await d(A, "read", { path: kept[0] })).b.equals(blob(1000, 60_000)), "reads still work at the limit");
+  for (const p of kept) r = await d(A, "rm", { path: p }, { method: "POST" });
+  ok(r.status === 200, "deletes still work at the limit", r.j);
+  const s = await offloaded();
+  ok(s.versionsInSqlite === 0, "the deleted files' content moves out of SQLite", s);
+  r = await put(A, "/after.txt", "room again\n");
+  ok(r.status === 200, "after deleting, saves work again", { r: r.j, u: await usage(S) });
+  console.log(`\n${passes} passed, ${fails} failed`);
+  process.exit(fails ? 1 : 0);
+}
 
 // ---- merging (ordinary saves that started from an older version: base=N) ----
 const lines = (n, f = (i) => `line ${i}`) => Array.from({ length: n }, (_, i) => f(i + 1)).join("\n") + "\n";
@@ -166,10 +195,60 @@ ok(s1 - s0 === 1400, "storage counts the current file plus the version it replac
 await d(A, "rm", { path: "/store.bin" }, { method: "POST" });
 ok((await usage(S)).storageBytes === s1, "a deleted file still counts until its history expires");
 
+// ---- old versions of small files move from SQLite to R2 ----
+let packKey = null, packPath = null;
+if (DEV_KEY) {
+  ok(typeof (await usage(S)).sqliteBytes === "number", "usage reports the drive's SQLite size");
+  const N = 120, SZ = 32_000; // per round: 3 files saved 40 times each, 32 KB each save
+  const round = async (k) => { for (let i = 0; i < N; i++) { const r = await put(A, `/small/f${i % 3}.bin`, blob(k * 10_000 + i, SZ)); if (r.status !== 200) return r; } return null; };
+  await round(0); let st = await offloaded();
+  const size0 = st.sqliteBytes;
+  const nv = async () => { let n = 0; for (let i = 0; i < 3; i++) n += (await d(A, "versions", { path: `/small/f${i}.bin`, limit: 1000 })).j.versions.length; return n; };
+  const v0 = await nv();
+  const e1 = await round(1); st = await offloaded(); const size1 = st.sqliteBytes; const v1 = await nv();
+  const e2 = await round(2); st = await offloaded(); const size2 = st.sqliteBytes; const v2 = await nv();
+  ok(!e1 && !e2 && v1 === v0 + N && v2 === v1 + N, "every save of a small file is kept as a version", { v0, v1, v2, e1: e1 && e1.j, e2: e2 && e2.j });
+  ok(st.versionsInSqlite === 0, "the alarm moved every old version's bytes out of SQLite", st);
+  const grow = Math.max(size1, size2) - size0;
+  ok(grow < N * SZ * 0.15, `SQLite stays flat while versions grow (${size0} -> ${size1} -> ${size2} bytes after ${2 * N} saves of ${SZ} bytes)`, { size0, size1, size2 });
+  console.log(`  info: SQLite ${size0} -> ${size1} -> ${size2} bytes; ${((size2 - size0) / (2 * N)).toFixed(0)} bytes per kept version`);
+  // Read, restore, merge and undelete of moved versions.
+  let vl = (await d(A, "versions", { path: "/small/f0.bin", limit: 1000 })).j.versions;
+  const oldest = vl[vl.length - 1];
+  let rd = await d(A, "read", { path: "/small/f0.bin", vid: oldest.vid });
+  const md = JSON.parse(rd.h.get("x-meta"));
+  ok(rd.b.equals(blob(0, SZ)) && md.inline === true && /\/c\/[0-9a-f]{64}$/.test(md.pack || ""), "an old version moved to R2 reads back (inline as before)", md);
+  packKey = md.pack; packPath = "/small/f0.bin";
+  ok((await d(A, "chunk", { k: packKey })).status === 200, "its pack is in R2 under the drive's chunk prefix");
+  r = await d(A, "revert", { path: "/small/f0.bin", vid: oldest.vid }, { method: "POST" });
+  ok(r.status === 200 && r.j.inline === true && (await d(A, "read", { path: "/small/f0.bin" })).b.equals(blob(0, SZ)), "restoring a moved version brings back its bytes as an inline file", r.j);
+  const mp = lines(30);
+  const m1 = (await put(A, "/small/merge.md", mp)).j.version;
+  await put(A, "/small/merge.md", mp.replace("line 2\n", "line 2 top\n"), { base: m1 });
+  await offloaded();
+  rd = await d(A, "read", { path: "/small/merge.md", version: m1 });
+  ok(!!JSON.parse(rd.h.get("x-meta")).pack, "the merge base is in R2 now");
+  r = await put(B, "/small/merge.md", mp.replace("line 29\n", "line 29 bottom\n"), { base: m1 });
+  ok(r.j.merged === true && (await cat(A, "/small/merge.md")) === mp.replace("line 2\n", "line 2 top\n").replace("line 29\n", "line 29 bottom\n"), "a merge whose base was moved to R2 still merges", r.j);
+  await put(A, "/small/del.txt", "keep me\n");
+  await d(A, "rm", { path: "/small/del.txt" }, { method: "POST" });
+  await offloaded();
+  r = await d(A, "undelete", { path: "/small/del.txt" }, { method: "POST" });
+  ok(r.status === 200 && (await cat(A, "/small/del.txt")) === "keep me\n", "undelete of a file whose content was moved to R2", r.j);
+  // Identical content is stored once: 40 files whose replaced versions are all the same bytes.
+  const same = blob(77, SZ);
+  for (let i = 0; i < 40; i++) await put(A, `/dup/f${i}.bin`, same);
+  st = (await dk("stats")).j; const putBytes0 = st.r2PutBytes;
+  for (let i = 0; i < 40; i++) await put(A, `/dup/f${i}.bin`, `new ${i}\n`);
+  st = await offloaded();
+  ok(st.r2PutBytes - putBytes0 <= SZ, "40 identical old versions take one copy in R2", { put: st.r2PutBytes - putBytes0 });
+  const pk = new Set();
+  for (const i of [0, 17, 39]) { const v = (await d(A, "versions", { path: `/dup/f${i}.bin` })).j.versions[0]; const x = await d(A, "read", { path: `/dup/f${i}.bin`, vid: v.vid }); pk.add(JSON.parse(x.h.get("x-meta")).pack); ok(x.b.equals(same), `dup file ${i}'s old version reads back`); }
+  ok(pk.size === 1, "they point into the same pack", [...pk]);
+} else console.log("SKIP moving old versions to R2 (set DEV_KEY)");
+
 // ---- cleanup (short retention on a test deployment) ----
 if (DEV_KEY && RETENTION_MS && RETENTION_MS <= 600_000) {
-  const dk = (op, q = {}, init = {}) => http(init.method || "GET", `/d/${drive}/${op}?` + new URLSearchParams(q), { headers: { "x-key": DEV_KEY }, ...init });
-  const blob = (seed, n) => { const b = Buffer.alloc(n); let x = seed; for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; b[i] = x >>> 24; } return b; };
   const old = blob(1, 300_000), mid = blob(3, 300_000), cur = blob(2, 300_000);
   await put(A, "/gc/f.bin", old);
   await put(A, "/gc/f.bin", mid);
@@ -202,6 +281,13 @@ if (DEV_KEY && RETENTION_MS && RETENTION_MS <= 600_000) {
   r = await dk("cleanup");
   ok(r.status === 200 && r.j.expired === 0 && r.j.deleted === 0, "cleanup again changes nothing (idempotent)", r.j);
   ok(sha((await d(A, "read", { path: "/gc/f.bin" })).b) === sha(cur) && sha((await d(A, "read", { path: "/gc/again.bin" })).b) === sha(again), "files still intact after repeated cleanup");
+  if (packKey) {
+    ok((await d(A, "chunk", { k: packKey })).status === 404, "a pack of expired small-file versions is gone from R2");
+    vs = (await d(A, "versions", { path: packPath })).j;
+    ok(vs.current && vs.versions.length === 0 && (await d(A, "read", { path: packPath })).b.equals(blob(0, 32_000)), "the small file's current content is kept, its old versions are gone", vs);
+    const s = await offloaded();
+    ok(s.versionsInSqlite === 0, "nothing left waiting in SQLite", s);
+  }
 } else console.log("SKIP cleanup (set DEV_KEY and RETENTION_MS)");
 
 console.log(`\n${passes} passed, ${fails} failed`);

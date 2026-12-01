@@ -16,6 +16,12 @@
 // uses (see cleanup()). Expiry counts from when a version stopped being current, so every file as it was
 // at any moment of the retention window keeps its chunks, and a point-in-time restore of the Durable
 // Object still brings files back.
+// Old versions of inline files don't stay in SQLite: shortly after a version stops being current, the
+// alarm packs the bytes of waiting versions (identical content once) into one R2 object, stored and
+// cleaned up like a chunk (<drive>/c/<sha256 of the pack>), and the version row keeps only
+// [[packKey, size, offset]] (see offload()). Packing keeps R2 writes to about one per minute or per
+// PACK_BYTES, however many small saves there are. A soft limit (SQLITE_SOFT_MAX) refuses new content
+// with ENOSPC before the Durable Object's 10 GB SQLite limit is near.
 //
 // For a mounted folder the drive also keeps explicit directories, symlinks, a mode per entry (for the
 // executable bit), a stable inode number per entry (the row id, kept across renames), rename that
@@ -40,6 +46,11 @@ const RETENTION = 30 * DAY; // history kept after a version stops being current;
 const CHUNK_GRACE = DAY; // an unreferenced chunk younger than this may belong to a commit in progress; env CHUNK_GRACE_MS
 const SWEEP_DELAY = 10 * 60_000; // a chunk marked unused is deleted from R2 this long after; env CHUNK_SWEEP_MS
 const CLEANUP_EVERY = 6 * 3600_000; // env CLEANUP_EVERY_MS
+const OFFLOAD_DELAY = 60_000; // an inline version is moved to R2 about this long after it stops being current; env OFFLOAD_DELAY_MS
+const PACK_BYTES = 4 * 1024 * 1024; // most bytes in one pack of old inline versions
+const PACK_ROWS = 1000; // most versions in one pack
+const PACK_DEDUP_AGE = DAY; // a new version may point into an existing pack only if that pack is younger (bounds how long a pack outlives its own versions)
+const SQLITE_SOFT_MAX = 8e9; // new content is refused above this many bytes of SQLite (the hard limit is 10 GB); env SQLITE_SOFT_MAX
 const VCOLS = "path,fid,version,kind,mode,size,chunks,hash,inline,data,mtime,saved,ended,by,cid,how,bytes";
 
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
@@ -61,6 +72,8 @@ export class RemotessdDrive extends DurableObject {
     this.sweepDelay = Number(env.CHUNK_SWEEP_MS) || SWEEP_DELAY;
     this.cleanupEvery = Number(env.CLEANUP_EVERY_MS) || CLEANUP_EVERY;
     this.capTotal = Number(env.CAP_TOTAL) || Number(env.CAP) || CAP_DEFAULT;
+    this.offloadDelay = Number(env.OFFLOAD_DELAY_MS) || OFFLOAD_DELAY;
+    this.sqliteMax = Number(env.SQLITE_SOFT_MAX) || SQLITE_SOFT_MAX;
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
       parent TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'f', mode INTEGER NOT NULL DEFAULT 420,
@@ -75,7 +88,10 @@ export class RemotessdDrive extends DurableObject {
         hash TEXT, inline INTEGER NOT NULL DEFAULT 0, data BLOB, mtime INTEGER NOT NULL, saved INTEGER NOT NULL, ended INTEGER NOT NULL,
         by TEXT, cid TEXT, how TEXT, bytes INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS versions_path ON versions(path, vid);
-      CREATE INDEX IF NOT EXISTS versions_ended ON versions(ended);`);
+      CREATE INDEX IF NOT EXISTS versions_ended ON versions(ended);
+      CREATE INDEX IF NOT EXISTS versions_inline ON versions(vid) WHERE inline=1 AND data IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS versions_packed ON versions(hash) WHERE inline=1 AND data IS NULL;
+      CREATE TABLE IF NOT EXISTS conf(k TEXT PRIMARY KEY, v TEXT);`);
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
     const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
@@ -89,6 +105,9 @@ export class RemotessdDrive extends DurableObject {
     if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
     if (!ccols.includes("dead")) this.sql.exec("ALTER TABLE chunks ADD COLUMN dead INTEGER NOT NULL DEFAULT 0");
     this.sweeping = null; // { keys: Set, done: Promise } while chunks are being deleted from R2
+    // The drive's name (the R2 key prefix), kept so the alarm knows it after a restart.
+    const nm = this.sql.exec("SELECT v FROM conf WHERE k='name'").toArray()[0];
+    if (nm) this.name = nm.v;
     const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
     this.requests = m ? m.v : 0;
     this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, chunkDedup: 0, batchItems: 0 };
@@ -132,12 +151,13 @@ export class RemotessdDrive extends DurableObject {
   op(name, a = {}) {
     if (!this.tick(name)) return err(429, "EQUOTA");
     this.st.calls++;
-    if (a.drive) this.name = a.drive;
+    if (a.drive && a.drive !== this.name) { this.name = a.drive; this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('name',?)", a.drive); }
     switch (name) {
       case "tick": return { status: 200 };
       case "chunkhave": return this.chunkHave(a.key, a.size);
       case "chunkstored": this.chunkStored(a.key, a.size, true); return { status: 200 };
-      case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length };
+      case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length, ...this.sqliteUse(),
+        versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM versions WHERE inline=1 AND data IS NOT NULL").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path);
       case "read": return a.vid != null || a.version != null ? this.readVersion(a.path, a.vid, a.version) : this.read(a.path);
@@ -157,7 +177,7 @@ export class RemotessdDrive extends DurableObject {
       case "deleted": return this.deleted(a.path, a.limit);
       case "revert": return this.revert(a.path, a.vid, a);
       case "undelete": return this.undelete(a.path, a);
-      case "cleanup": return this.cleanup();
+      case "cleanup": return this.offload().then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, offloadMore: o.more }));
       case "search": return this.search(a);
       case "where": return this.where();
     }
@@ -306,6 +326,7 @@ export class RemotessdDrive extends DurableObject {
     if (cur && cur.kind === "d") return err(400, "EISDIR");
     const have = cur ? cur.version : 0;
     if (ifVersion != null && ifVersion !== have) return err(409, ifVersion === 0 ? "EEXIST" : "ECONFLICT", { conflict: true, version: have });
+    const full = this.full(); if (full) return full;
     if (!f.data) {
       const list = Array.isArray(f.chunks) ? f.chunks : null;
       const missing = list && this.missingChunks(list);
@@ -358,6 +379,7 @@ export class RemotessdDrive extends DurableObject {
       CASE WHEN saved>0 THEN saved ELSE mtime END,?,by,cid,how,? FROM files WHERE path=? AND kind='f'`, now, bytes, path);
     this.billed(bytes);
     this.armCleanup();
+    this.armOffload();
   }
   verRow(path, vid, version) {
     const r = vid != null
@@ -365,11 +387,15 @@ export class RemotessdDrive extends DurableObject {
       : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY vid DESC LIMIT 1`, path, Number(version))[0];
     return r && { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
   }
-  readVersion(path, vid, version) {
+  // An old inline version reads the same whether its bytes are still in SQLite or already packed in R2.
+  async readVersion(path, vid, version) {
     const r = this.verRow(path, vid, version);
     if (!r) return err(404, "ENOENT");
     const { data, fid, bytes, ...rest } = r;
-    return { status: 200, ...rest, id: fid, data: data ? new Uint8Array(data) : null };
+    if (!r.inline) return { status: 200, ...rest, id: fid, data: null };
+    const b = await this.bytesOf(r);
+    if (!b) return err(500, "EIO", { error: "version data missing" });
+    return { status: 200, ...rest, chunks: [], id: fid, data: b, ...(r.chunks.length ? { pack: r.chunks[0][0] } : {}) };
   }
   versions(path, limit, before) {
     const n = Math.min(Math.max(Number(limit) || 100, 1), 1000);
@@ -397,10 +423,15 @@ export class RemotessdDrive extends DurableObject {
     return { status: 200, path: dir, files };
   }
   // Makes an old version current again, as a new version. Works on a deleted file too.
-  revert(path, vid, { ifVersion, cid, by } = {}) {
+  async revert(path, vid, { ifVersion, cid, by } = {}) {
     const r = this.verRow(path, vid, null);
     if (!r) return err(404, "ENOENT", { error: "no such version" });
-    const f = r.inline ? { size: r.size, data: r.data ? new Uint8Array(r.data) : new Uint8Array(0), hash: r.hash } : { size: r.size, chunks: r.chunks };
+    let f = { size: r.size, chunks: r.chunks };
+    if (r.inline) {
+      const data = await this.bytesOf(r);
+      if (!data) return err(500, "EIO", { error: "version data missing" });
+      f = { size: r.size, data, hash: r.hash };
+    }
     return this.ctx.storage.transactionSync(() => this.commit(path, f, { ifVersion, mode: r.mode, cid, by, how: "restore" }));
   }
   undelete(path, a = {}) {
@@ -419,12 +450,14 @@ export class RemotessdDrive extends DurableObject {
     const cur = this.q("SELECT version,kind FROM files WHERE path=?", path)[0];
     return !!cur && cur.kind === "f" && cur.version !== o.ifVersion;
   }
+  // The bytes of a file row: inline, packed (chunk entries [key, size, offset] are ranges of an R2 object),
+  // or chunked.
   async bytesOf(r) {
-    if (r.inline) return r.data ? new Uint8Array(r.data) : new Uint8Array(0);
+    if (r.inline && (r.data || !r.chunks.length)) return r.data ? new Uint8Array(r.data) : new Uint8Array(0);
     const out = new Uint8Array(r.size);
     let off = 0;
-    for (const [k] of r.chunks) {
-      const o = await this.env.CHUNKS.get(k);
+    for (const [k, n, at] of r.chunks) {
+      const o = await this.env.CHUNKS.get(k, at != null ? { range: { offset: at, length: n } } : undefined);
       if (!o) return null;
       const b = new Uint8Array(await o.arrayBuffer());
       out.set(b, off); off += b.length;
@@ -489,13 +522,124 @@ export class RemotessdDrive extends DurableObject {
   armCleanup() {
     if (this.armed) return;
     this.armed = true;
-    this.ctx.storage.getAlarm().then((t) => { if (t == null) return this.ctx.storage.setAlarm(Date.now() + this.cleanupEvery); }).catch(() => { this.armed = false; });
+    this.arm(false);
   }
+  // Moving old inline versions to R2 is due OFFLOAD_DELAY after a save; the rest of cleanup every
+  // CLEANUP_EVERY. One alarm serves both (the earlier time wins).
+  armOffload() {
+    // Re-armed at most once per delay; a lost alarm is made up for by the next save after that.
+    if (Date.now() - (this.offloadArmed || 0) < this.offloadDelay || !this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length) return;
+    this.offloadArmed = Date.now();
+    this.arm(true);
+  }
+  // Sets the alarm for the next cleanup (meter cleanupAt) or, sooner, for moving versions to R2.
+  // this.alarmAt remembers the alarm this instance set, so a later time never replaces an earlier one.
+  arm(soon) {
+    const now = Date.now();
+    if (this.meterOf("cleanupAt") < now) this.setMeter("cleanupAt", now + this.cleanupEvery);
+    const pending = soon || this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length;
+    const at = pending ? now + this.offloadDelay : this.meterOf("cleanupAt");
+    if (this.alarmAt != null && this.alarmAt > now - 60_000 && this.alarmAt <= at) return;
+    this.alarmAt = at;
+    this.ctx.storage.setAlarm(at).catch(() => { this.alarmAt = null; this.offloadArmed = 0; this.armed = false; });
+  }
+  setAlarmAt(at) { this.alarmAt = at; return this.ctx.storage.setAlarm(at); }
   async alarm() {
-    const r = await this.cleanup();
-    if (r.more || this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
-      await this.ctx.storage.setAlarm(Date.now() + (r.more ? 1000 : this.cleanupEvery));
+    this.offloadArmed = 0;
+    this.alarmAt = null;
+    const now = Date.now();
+    let o = { more: false };
+    try { o = await this.offload(); } catch (e) { console.log(JSON.stringify({ offloadError: String(e && e.stack || e).slice(0, 500) })); }
+    let r = { more: false };
+    const due = this.meterOf("cleanupAt");
+    if (now >= due) { r = await this.cleanup(); this.setMeter("cleanupAt", now + this.cleanupEvery); }
+    if (o.more || r.more) await this.setAlarmAt(Date.now() + 1000);
+    else if (this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length) await this.setAlarmAt(Date.now() + this.offloadDelay);
+    else if (this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
+      await this.setAlarmAt(Math.max(this.meterOf("cleanupAt"), Date.now() + 1000));
+      this.armed = true;
     } else this.armed = false;
+  }
+  // Moves the bytes of old inline versions from SQLite to R2, a pack at a time (up to PACK_ROWS versions
+  // or PACK_BYTES). Content already packed recently (PACK_DEDUP_AGE) or earlier in the same pack is
+  // pointed to instead of stored again. The pack is recorded in the chunks table before it is written
+  // (live and young), so cleanup can't mark it in between; the rows are switched to it after the write.
+  // A row that expired meanwhile leaves the pack unreferenced, and the next chunk cleanup removes it.
+  offload() {
+    // One at a time: an alarm and a cleanup request may both ask.
+    if (!this.offloading) this.offloading = this.offloadNow().finally(() => { this.offloading = null; });
+    return this.offloading;
+  }
+  async offloadNow() {
+    let moved = 0, packs = 0, more = false;
+    const prefix = this.chunkPrefix();
+    if (!prefix || !this.env.CHUNKS) return { moved, packs, more };
+    for (let round = 0; round < 8; round++) {
+      const rows = this.q("SELECT vid,hash,data FROM versions WHERE inline=1 AND data IS NOT NULL ORDER BY vid LIMIT ?", PACK_ROWS);
+      if (!rows.length) break;
+      const parts = [], refs = [], byHash = new Map();
+      let size = 0;
+      for (const r of rows) {
+        const b = new Uint8Array(r.data);
+        if (!b.length) { this.q("UPDATE versions SET data=NULL WHERE vid=?", r.vid); continue; }
+        const h = hex(await crypto.subtle.digest("SHA-256", b));
+        let ref = byHash.get(h) || null;
+        if (!ref) {
+          const old = this.q("SELECT v.chunks FROM versions v JOIN chunks c ON c.key=json_extract(v.chunks,'$[0][0]') WHERE v.hash=? AND v.inline=1 AND v.data IS NULL AND v.chunks!='[]' AND c.dead=0 AND c.at>? LIMIT 1", h, Date.now() - PACK_DEDUP_AGE)[0];
+          if (old) { const c = JSON.parse(old.chunks)[0]; if (c[1] === b.length) ref = { chunks: old.chunks }; }
+        }
+        if (!ref) {
+          if (size && size + b.length > PACK_BYTES) break;
+          ref = { at: size, n: b.length };
+          parts.push(b); size += b.length;
+          byHash.set(h, ref);
+        }
+        refs.push({ vid: r.vid, h, ref });
+      }
+      let key = null;
+      if (parts.length) {
+        const pack = new Uint8Array(size);
+        for (let i = 0, o = 0; i < parts.length; o += parts[i].length, i++) pack.set(parts[i], o);
+        key = `${prefix}/c/` + hex(await crypto.subtle.digest("SHA-256", pack));
+        if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
+        this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
+        try { await this.env.CHUNKS.put(key, pack); } catch (e) { this.q("UPDATE chunks SET dead=1,at=0 WHERE key=?", key); throw e; }
+        this.st.r2Puts++; this.st.r2PutBytes += size; packs++;
+      }
+      let lost = false;
+      this.ctx.storage.transactionSync(() => {
+        for (const { vid, h, ref } of refs) {
+          const chunks = ref.chunks || JSON.stringify([[key, ref.n, ref.at]]);
+          // Delete and insert again rather than UPDATE: SQLite keeps the first few KB of a big value in the
+          // row's own b-tree page, and an UPDATE would leave those pages mostly empty but not merged.
+          const row = this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND data IS NOT NULL`, vid)[0];
+          if (!row) { lost = true; continue; }
+          this.q("DELETE FROM versions WHERE vid=?", vid);
+          this.q(`INSERT INTO versions(vid,${VCOLS}) VALUES(${"?,".repeat(17)}?)`, ...[vid, ...VCOLS.split(",").map((c) => (c === "data" ? null : c === "chunks" ? chunks : c === "hash" ? h : row[c]))]);
+          moved++;
+        }
+      });
+      if (lost) this.setMeter("gc", 1);
+    }
+    more = this.q("SELECT 1 FROM versions WHERE inline=1 AND data IS NOT NULL LIMIT 1").length > 0;
+    return { moved, packs, more };
+  }
+  // SQLite bytes in use (pages minus free pages, when the runtime reports them) and the soft limit.
+  sqliteUse() {
+    let bytes = 0;
+    try { bytes = this.sql.databaseSize; } catch {}
+    try {
+      const ps = this.sql.exec("PRAGMA page_size").toArray()[0], fl = this.sql.exec("PRAGMA freelist_count").toArray()[0];
+      if (ps && fl) bytes -= Object.values(ps)[0] * Object.values(fl)[0];
+    } catch {}
+    return { sqliteBytes: bytes, sqliteLimit: this.sqliteMax };
+  }
+  // The soft guard: above the limit, saves and new entries are refused (ENOSPC); reads, deletes, moves
+  // and renames still work. Deleting files frees space once their history is moved to R2 or expires.
+  full() {
+    const { sqliteBytes, sqliteLimit } = this.sqliteUse();
+    if (sqliteBytes < sqliteLimit) return null;
+    return err(507, "ENOSPC", { error: `This drive's file index is full (${sqliteBytes.toLocaleString("en-US")} of ${sqliteLimit.toLocaleString("en-US")} bytes): it holds too many small files or folders. Delete files you no longer need, or pack many small files into an archive. Reading, deleting and moving files still work.`, index: true, sqliteBytes, sqliteLimit });
   }
   meterOf(k) { const r = this.q("SELECT v FROM meter WHERE k=?", k)[0]; return r ? r.v : 0; }
   // 1. Drop versions that stopped being current more than RETENTION ago (a file's current version is
@@ -509,8 +653,8 @@ export class RemotessdDrive extends DurableObject {
     const now = Date.now();
     let expired = 0, freed = 0, chunked = false;
     for (let i = 0; i < 20; i++) {
-      const rows = this.q("SELECT vid,bytes,inline FROM versions WHERE ended<? ORDER BY ended LIMIT 500", now - this.retention);
-      for (const r of rows) { this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; if (!r.inline) chunked = true; }
+      const rows = this.q("SELECT vid,bytes,chunks FROM versions WHERE ended<? ORDER BY ended LIMIT 500", now - this.retention);
+      for (const r of rows) { this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; if (r.chunks !== "[]") chunked = true; }
       expired += rows.length;
       if (rows.length < 500) break;
     }
@@ -520,7 +664,8 @@ export class RemotessdDrive extends DurableObject {
     if (this.meterOf("gc")) {
       const used = new Set();
       for (const t of ["files", "versions"]) {
-        for (const r of this.q(`SELECT chunks FROM ${t} WHERE inline=0 AND kind='f' AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
+        // Includes packed old inline versions (inline=1 with a chunk list), which hold their pack.
+        for (const r of this.q(`SELECT chunks FROM ${t} WHERE kind='f' AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
       }
       for (const r of this.q("SELECT key,at FROM chunks WHERE dead=0")) {
         if (used.has(r.key)) continue;
@@ -542,6 +687,7 @@ export class RemotessdDrive extends DurableObject {
     return { status: 200, expired, freed, marked, young, deleted, more: expired >= 10000 || dead.length >= 1000 };
   }
   mkdir(path, mode, cid, parents) {
+    const full = this.full(); if (full) return full;
     if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const p = parentOf(path);
     if (parents) { const e = this.ensureParents(path); if (e) return err(400, e); }
@@ -553,6 +699,7 @@ export class RemotessdDrive extends DurableObject {
     return { status: 200, ...this.row(path) };
   }
   symlink(path, target, cid) {
+    const full = this.full(); if (full) return full;
     if (this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const e = this.ensureParents(path); if (e) return err(400, e);
     const data = new TextEncoder().encode(target);
@@ -564,6 +711,7 @@ export class RemotessdDrive extends DurableObject {
   }
   // A fifo, socket or device node: only the entry is stored; the kernel on each computer does the rest.
   mknod(path, kind, mode, rdev, cid) {
+    const full = this.full(); if (full) return full;
     if (!SPECIAL.includes(kind)) return err(400, "EINVAL");
     if (path === "/" || this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const p = parentOf(path);

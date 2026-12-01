@@ -263,7 +263,7 @@ export class AccountDrive extends BaseDrive {
       }
       case "meter": // internal: spending guard totals for /__stats
         this.flushUsage();
-        return { status: 200, requests: this.requests, cap: Number.isFinite(this.cap()) ? this.cap() : null, month: this.month, monthOps: this.monthOps, bytes: this.bytes };
+        return { status: 200, requests: this.requests, cap: Number.isFinite(this.cap()) ? this.cap() : null, month: this.month, monthOps: this.monthOps, bytes: this.bytes, ...this.sqliteUse() };
       case "reapply": { // internal: after a restore, see restore()
         this.sql.exec("DELETE FROM keys");
         for (const k of a.keys || []) this.insertKey(k, true);
@@ -286,7 +286,8 @@ export class AccountDrive extends BaseDrive {
       case "usage": {
         const lim = this.limits();
         return { status: 200, drive: this.acct.drive, plan: lim.plan, planName: lim.planName, seats: lim.seats, month: this.month,
-          ops: this.monthOps, opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth() };
+          ops: this.monthOps, opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth(),
+          ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list":
         return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link").sort((x, y) => x.created - y.created).map(publicKey) };
