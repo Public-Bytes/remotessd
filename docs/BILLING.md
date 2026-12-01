@@ -72,7 +72,7 @@ one run of every operation type):
 | `readmany` of 150 cold files in one folder | 8.8 | 154 / 3 | 0 / 1 |
 | `readmany` of 100 cold files in two folders | 3.5 | 101 / 0 | 0 / 2 |
 | `tree?data=1` or content `search` over 400 cold files | 5.2 | 807 / 0 | 0 / 2 (1.1 MB read) |
-| Later, packing a cold small file into R2 (when the hot set is full) | about 9 | about 4 written | 1 per 1,000 files or 4 MB |
+| Later, packing a cold small file into R2 (when the hot set is full) | about 12 | about 6 written | 1 per 1,000 files or 4 MB |
 | `revert` to a packed version | 22 | 17 / 10 | 0 / 1 |
 | Change feed: opening it | 1 | | |
 | Change feed: messages to clients, and `ping` | 0 | | |
