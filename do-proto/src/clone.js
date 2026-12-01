@@ -200,11 +200,14 @@ export class GitRemote {
 }
 class GitError extends Error { constructor(m) { super(m); this.permanent = true; } }
 
+// A buffer that doesn't hold on to a much bigger one it was cut from.
+const tight = (b) => (b.byteLength * 2 < b.buffer.byteLength ? Buffer.from(b) : b);
+
 function applyDelta(base, d) {
   let p = 0;
   const varint = () => { let r = 0, s = 1, b; do { b = d[p++]; r += (b & 0x7f) * s; s *= 128; } while (b & 0x80); return r; };
   if (varint() !== base.length) throw new Error("delta base size mismatch");
-  const out = Buffer.allocUnsafe(varint());
+  const out = Buffer.allocUnsafeSlow(varint());
   let o = 0;
   while (p < d.length) {
     const c = d[p++];
@@ -247,6 +250,55 @@ class PackStore {
   }
 }
 
+// Checkpoint of the walk over the pack, in a compact binary form (a JSON version of a big pack's
+// object table would not fit in a Durable Object's memory next to the work itself).
+function saveCk({ i, pos, done, objs, locs, keep, chunks }) {
+  const n = objs.length, packs = new Map(), big = {}, refs = {}, keepIdx = [];
+  const u = new Uint32Array(n * 6), b8 = new Uint8Array(n * 3), sha = new Uint8Array(n * 20), lh = new Uint8Array(n * 32), lpos = new Uint32Array(n * 2), lpk = new Int32Array(n);
+  const ix = new Map();
+  objs.forEach((o, k) => {
+    ix.set(o.off, k);
+    u[k * 6] = o.off; u[k * 6 + 1] = o.dataAt; u[k * 6 + 2] = o.end; u[k * 6 + 3] = o.crc; u[k * 6 + 4] = o.base ?? 0xffffffff; u[k * 6 + 5] = Math.min(o.size, 0xffffffff);
+    b8[k * 3] = o.type; b8[k * 3 + 1] = o.real || 0; b8[k * 3 + 2] = o.sha ? 1 : 0;
+    if (o.baseSha) refs[k] = o.baseSha;
+    lpk[k] = -1;
+    if (!o.sha) return;
+    Buffer.from(o.sha, "hex").copy(sha, k * 20);
+    const l = locs.get(o.sha);
+    if (l) {
+      if (l.chunks) { lpk[k] = -2; big[k] = l.chunks; lpos[k * 2 + 1] = l.n; }
+      else { if (l.key && !packs.has(l.key)) packs.set(l.key, packs.size); lpk[k] = l.key ? packs.get(l.key) : -3; lpos[k * 2] = l.at; lpos[k * 2 + 1] = l.n; Buffer.from(l.h, "hex").copy(lh, k * 32); }
+    }
+    const kp = keep.get(o.sha);
+    if (kp) keepIdx.push([k, kp.type, kp.data.length]);
+  });
+  const head = Buffer.from(JSON.stringify({ i, pos, done, n, packs: [...packs.keys()], big, refs, keep: keepIdx, chunks: [...chunks] }));
+  const kdata = keepIdx.map(([k]) => keep.get(objs[k].sha).data);
+  const len = Buffer.alloc(4); len.writeUInt32BE(head.length);
+  return Buffer.concat([len, head, Buffer.from(u.buffer), Buffer.from(lpos.buffer), Buffer.from(lpk.buffer), b8, sha, lh, ...kdata]);
+}
+function restoreCk(buf) {
+  const hl = buf.readUInt32BE(0), j = JSON.parse(buf.subarray(4, 4 + hl).toString()), n = j.n;
+  let at = 4 + hl;
+  const take = (bytes) => { const b = Buffer.from(buf.subarray(at, at + bytes)); at += bytes; return b; };
+  const ub = take(n * 24), u = new Uint32Array(ub.buffer, ub.byteOffset, n * 6);
+  const pb = take(n * 8), lpos = new Uint32Array(pb.buffer, pb.byteOffset, n * 2);
+  const kb = take(n * 4), lpk = new Int32Array(kb.buffer, kb.byteOffset, n);
+  const b8 = take(n * 3), sha = take(n * 20), lh = take(n * 32);
+  const objs = [], locs = [], keep = [];
+  for (let k = 0; k < n; k++) {
+    const o = { off: u[k * 6], dataAt: u[k * 6 + 1], end: u[k * 6 + 2], crc: u[k * 6 + 3], size: u[k * 6 + 5], type: b8[k * 3] };
+    if (u[k * 6 + 4] !== 0xffffffff) o.base = u[k * 6 + 4];
+    if (j.refs[k]) o.baseSha = j.refs[k];
+    if (b8[k * 3 + 2]) { o.sha = sha.subarray(k * 20, k * 20 + 20).toString("hex"); o.real = b8[k * 3 + 1]; }
+    objs.push(o);
+    if (lpk[k] === -2) locs.push([o.sha, { chunks: j.big[k], n: lpos[k * 2 + 1] }]);
+    else if (lpk[k] !== -1) locs.push([o.sha, { key: lpk[k] >= 0 ? j.packs[lpk[k]] : null, at: lpos[k * 2], n: lpos[k * 2 + 1], h: lh.subarray(k * 32, k * 32 + 32).toString("hex") }]);
+  }
+  for (const [k, type, len] of j.keep) keep.push([objs[k].sha, { type, data: take(len) }]);
+  return { i: j.i, pos: j.pos, done: j.done, objs, locs, keep, chunks: j.chunks };
+}
+
 // ---------- the job ----------
 
 export class CloneJob extends DurableObject {
@@ -261,7 +313,7 @@ export class CloneJob extends DurableObject {
   }
   get(k) { const r = this.sql.exec("SELECT v FROM kv WHERE k=?", k).toArray()[0]; return r ? JSON.parse(r.v) : undefined; }
   set(k, v) { this.sql.exec("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, JSON.stringify(v)); }
-  save(force) { const now = Date.now(); if (force || now - (this.savedAt || 0) > 2000) { this.savedAt = now; this.set("st", this.st); } }
+  save(force) { const now = Date.now(); if (force || now - (this.savedAt || 0) > 2000) { this.savedAt = now; this.st.beat = now; this.set("st", this.st); } }
 
   async start(cfg) {
     if (this.cfg) return this.status();
@@ -273,8 +325,14 @@ export class CloneJob extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now());
     return this.status();
   }
-  status() {
+  async status() {
     const s = this.st || {};
+    // A run the runtime stopped without retrying (it gives up on an alarm after a few failures) leaves the
+    // job silent: start it again from its last saved place.
+    if ((s.state === "running" || s.state === "queued") && Date.now() - (s.beat || s.created) > 90_000 && !this.kicked) {
+      this.kicked = true;
+      if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now());
+    }
     return { status: 200, ...s, ms: s.started ? (s.ended || Date.now()) - s.started : 0 };
   }
   async alarm() {
@@ -389,22 +447,16 @@ export class CloneJob extends DurableObject {
     this.small = { parts: [], n: 0, pending: [] }; this.chunkRecs = new Map();
     const ck = await this.env.CHUNKS.get(this.ckKey());
     if (ck) { // continue where the last slice stopped
-      const j = JSON.parse(zlib.gunzipSync(Buffer.from(await ck.arrayBuffer())).toString());
-      for (const a of j.objs) {
-        const o = { off: a[0], type: a[1], size: a[2], dataAt: a[5], end: a[6], crc: a[7] };
-        if (a[3] >= 0) o.base = a[3]; if (a[4]) o.baseSha = a[4]; if (a[8]) { o.sha = a[8]; o.real = a[9]; bySha.set(o.sha, o); }
-        objs.push(o); byOff.set(o.off, o);
-      }
-      for (const [k, v] of j.locs) locs.set(k, v);
-      for (const [k, t, b] of j.keep) { const data = Buffer.from(b, "base64"); keep.set(k, { type: t, data }); kept += data.length; }
-      for (const [k, n] of j.chunks) this.chunkRecs.set(k, n);
-      pos = j.pos; i0 = j.i; done = j.done;
+      const r = restoreCk(Buffer.from(await ck.arrayBuffer()));
+      for (const o of r.objs) { objs.push(o); byOff.set(o.off, o); if (o.sha) bySha.set(o.sha, o); }
+      for (const [k, v] of r.locs) locs.set(k, v);
+      for (const [k, v] of r.keep) { keep.set(k, v); kept += v.data.length; }
+      for (const [k, n] of r.chunks) this.chunkRecs.set(k, n);
+      pos = r.pos; i0 = r.i; done = r.done;
     }
     const checkpoint = async (i, fin) => {
       await this.flushSmall(); await this.drain();
-      const j = { i, pos, done: fin, objs: objs.map((o) => [o.off, o.type, o.size, o.base ?? -1, o.baseSha || "", o.dataAt, o.end, o.crc, o.sha || "", o.real || 0]),
-        locs: [...locs], keep: [...keep].map(([k, v]) => [k, v.type, v.data.toString("base64")]), chunks: [...this.chunkRecs] };
-      await this.env.CHUNKS.put(this.ckKey(), zlib.gzipSync(Buffer.from(JSON.stringify(j)))); this.puts++;
+      await this.env.CHUNKS.put(this.ckKey(), saveCk({ i, pos, done: fin, objs, locs, keep, chunks: this.chunkRecs })); this.puts++;
     };
     const remember = (off, o) => {
       if (o.data.length > CACHE_BYTES / 4) return;
@@ -413,7 +465,7 @@ export class CloneJob extends DurableObject {
     };
     const inflate = async (o) => {
       const b = await store.slice(o.dataAt, o.end - o.dataAt);
-      return zlib.inflateSync(b);
+      return tight(zlib.inflateSync(b, { chunkSize: Math.max(o.size, 64) }));
     };
     const resolve = async (o) => { // full content of object o (an entry of objs)
       const hit = cache.get(o.off);
@@ -455,7 +507,9 @@ export class CloneJob extends DurableObject {
       if (size > MAX_OBJECT) throw new GitError(`a file in the repository is too big for a server-side clone (${size} bytes)`);
       o.dataAt = pos + p;
       const win = await store.slice(o.dataAt, Math.min(size + (size >> 8) + 256, packEnd - o.dataAt));
-      const { buffer: raw, engine } = zlib.inflateSync(win, { info: true });
+      // chunkSize = the object's size: otherwise every small result keeps a 16 KB buffer alive.
+      const { buffer: out, engine } = zlib.inflateSync(win, { info: true, chunkSize: Math.max(size, 64) });
+      const raw = tight(out);
       o.end = o.dataAt + engine.bytesWritten;
       o.crc = crc32(win.subarray(0, engine.bytesWritten), crc32(h.subarray(0, p)));
       objs.push(o); byOff.set(o.off, o);
