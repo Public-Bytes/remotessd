@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import random
 import re
 import time
@@ -237,9 +238,11 @@ class Drive:
         """Copy a drive file to a local file, in 4 MB parts for big files, without holding it all in memory."""
         path, dest = _norm(path), Path(dest)
         st = self.stat(path)
-        tmp = dest.with_name(f".{dest.name}.remotessd-{os.getpid()}")
+        # A random name, created exclusively: a name another user could guess would let them plant a link there.
+        tmp = dest.with_name(f".{dest.name}.remotessd-{secrets.token_hex(8)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
         try:
-            with open(tmp, "wb") as f:
+            with open(fd, "wb") as f:
                 f.truncate(st.size)
 
                 def get(a: int) -> None:

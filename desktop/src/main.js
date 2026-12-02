@@ -104,7 +104,8 @@ async function loadApp() {
 
 app.on("web-contents-created", (_, wc) => {
   wc.on("will-navigate", (e, url) => { if (!sameOrigin(url)) { e.preventDefault(); openExternal(url); } });
-  wc.on("will-redirect", (e, url) => { if (!sameOrigin(url) && !url.startsWith("file:")) { e.preventDefault(); openExternal(url); } });
+  // A redirect may only stay on the app's origin; a file: target (or any other scheme) is dropped, not opened.
+  wc.on("will-redirect", (e, url) => { if (!sameOrigin(url)) { e.preventDefault(); openExternal(url); } });
   wc.on("will-attach-webview", (e) => e.preventDefault());
   wc.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: "deny" }; });
 });
