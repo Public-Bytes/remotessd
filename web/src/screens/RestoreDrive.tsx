@@ -50,7 +50,7 @@ export function RestoreDrive() {
       ) : undone ? <div className="notice ok" role="status" data-testid="restore-undone">The restore was undone: the drive is back as it was before it.</div> : null}
       {err && <div className="notice err" role="alert">{err}</div>}
       <div className="row wrap">
-        <label className="field grow" style={{ minWidth: 200 }}><span>Date and time (your local time)</span>
+        <label className="field grow" style={{ minWidth: 200, maxWidth: 360 }}><span>Date and time (your local time)</span>
           <input type="datetime-local" step="1" value={when} min={local(Date.now() - 30 * 86400_000)} max={local(Date.now())}
             onChange={(e) => setWhen(e.target.value)} data-testid="restore-time" />
         </label>

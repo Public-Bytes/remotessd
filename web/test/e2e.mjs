@@ -2,7 +2,8 @@
 //   APP=https://... TEST_KEY=... SHOTS=/path/to/screens node test/e2e.mjs
 // WEB_DIST=dist tests a local build against the deployed API: pages and assets come from it, /api and /d stay live.
 // ONLY=<combo name> runs one width/theme; ONLY=versions runs just sign-in and the file-history section on all four;
-// ONLY=delete runs just sign-in and account deletion on all four.
+// ONLY=delete runs just sign-in and account deletion on all four; ONLY=restore just sign-in and the
+// whole-drive restore and its undo (COMBO=<combo name> picks one).
 // TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
 // emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts.
 import { chromium } from "playwright";
@@ -146,6 +147,37 @@ async function run(combo) {
     check(t("the deleted account's sessions stop working"), me.status() >= 401, String(me.status()));
     await page.unroute("**/api/account/delete-link");
   };
+  // ---- whole-drive restore to a point in time (Account), then undo it
+  if (ONLY === "restore") {
+    const exists = async (p) => (await ctx.request.get(`${APP}/d/-/stat?path=${p}`, { headers: H })).ok();
+    const a = await (await ctx.request.post(`${APP}/d/-/write?path=/restore/a.txt`, { headers: H, data: "before" })).json();
+    const T = Math.floor((a.mtime + 1500) / 1000) * 1000; // whole seconds, as the time field takes them
+    await page.waitForTimeout(Math.max(0, T + 1500 - Date.now()));
+    await ctx.request.post(`${APP}/d/-/write?path=/restore/b.txt`, { headers: H, data: "after" });
+    await nav("Account");
+    const box = page.getByTestId("restore-drive");
+    await box.scrollIntoViewIfNeeded();
+    const local = await page.evaluate((ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19), T);
+    await page.getByTestId("restore-time").fill(local);
+    await shot("30-restore-control");
+    await page.getByTestId("restore-open").click();
+    await page.getByRole("heading", { name: "Restore the whole drive?" }).waitFor();
+    await shot("31-restore-confirm");
+    await page.getByTestId("restore-confirm").click();
+    await page.getByTestId("restore-done").waitFor({ timeout: 20000 });
+    await page.waitForTimeout(1500);
+    await box.scrollIntoViewIfNeeded();
+    await shot("32-restore-done");
+    check(t("restore keeps what was saved by then and drops what came after"), await exists("/restore/a.txt") && !(await exists("/restore/b.txt")));
+    await page.getByTestId("restore-undo").click();
+    await page.getByTestId("restore-undone").waitFor({ timeout: 20000 });
+    await page.waitForTimeout(1500);
+    await shot("33-restore-undone");
+    check(t("undo restore brings the later file back"), await exists("/restore/b.txt"));
+    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await browser.close();
+    return;
+  }
   if (ONLY === "delete") {
     await deleteFlow();
     check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
@@ -446,7 +478,8 @@ const COMBOS = [
   { name: "phone-dark", width: 390, height: 844, scheme: "dark", mobileShell: true },
 ];
 for (const c of COMBOS) {
-  if (ONLY && ONLY !== "versions" && ONLY !== "delete" && c.name !== ONLY) continue;
+  if (ONLY && !["versions", "delete", "restore"].includes(ONLY) && c.name !== ONLY) continue;
+  if (process.env.COMBO && c.name !== process.env.COMBO) continue;
   try { await run(c); } catch (e) { check(`[${c.name}] flow finished`, false, String(e.message || e).split("\n")[0]); }
 }
 const failed = results.filter((r) => !r.ok);
