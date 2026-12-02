@@ -26,7 +26,7 @@ the Apple developer account. Everything else is a command.
 
        npx wrangler email sending list remotessd.com
 
-2. Staging is green: deploy it and run the rehearsal (section 9) with test-mode Stripe keys.
+2. Staging is green: deploy it and run the rehearsal (section 10) with test-mode Stripe keys.
 
        set -a; . ./staging.env; set +a      # ADMIN_KEY, TEST_KEY, STRIPE_SECRET_KEY=sk_test_...
        RELEASE_VERSION=0.1.0 scripts/deploy.sh staging
@@ -41,7 +41,7 @@ In the live Stripe account:
 1. **Managed Payments.** Decide whether Stripe acts as merchant of record. The Worker turns Managed
    Payments off on its Checkout sessions unless the Worker var `MANAGED_PAYMENTS` is `on`. To use it,
    add `"MANAGED_PAYMENTS": "on"` to `vars` in `do-proto/wrangler.jsonc` before step 3, and do the
-   live purchase in step 8. Products already carry the SaaS tax codes it needs.
+   live purchase in step 9. Products already carry the SaaS tax codes it needs.
 2. **Failed payments.** Settings, Billing, Subscriptions and emails: set the retry schedule, choose
    "cancel the subscription" when retries fail, and turn on the failed-payment emails.
 3. **Business details and branding** on Checkout and the customer portal (name, icon, support email,
@@ -86,13 +86,13 @@ Requests blocked in front of the Worker are not billed. In the Cloudflare dashbo
 remotessd.com, Security, WAF, Rate limiting rules, create:
 
 - **Name:** remotessd app flood
-- **If incoming requests match:** `(http.host eq "app.remotessd.com" and (starts_with(http.request.uri.path, "/d/") or starts_with(http.request.uri.path, "/api/")))`
+- **If incoming requests match:** `(http.host in {"app.remotessd.com" "mcp.remotessd.com"} and (starts_with(http.request.uri.path, "/d/") or starts_with(http.request.uri.path, "/api/") or starts_with(http.request.uri.path, "/mcp")))`
 - **With the same characteristics:** IP
 - **When rate exceeds:** 600 requests per 10 seconds
 - **Then:** Block, for 10 seconds
 
-Add a second rule with `http.host eq "mcp.remotessd.com"` and 300 requests per 10 seconds. Check from a
-shell that normal use passes: `scripts/smoke.sh` as above.
+The Free plan allows one such rule with a 10-second period, which is why both hosts share it. Then
+check that normal use still passes: `scripts/smoke.sh` as in step 3.
 
 ## 5. Turnstile (owner, when sign-up spam appears)
 
@@ -120,7 +120,22 @@ folder and publish them to the production bucket:
     curl -fsSI https://app.remotessd.com/releases/desktop/mac/latest-mac.yml
     spctl -a -t open --context context:primary-signature -v remoteSSD-<version>-universal.dmg   # on a Mac, after download
 
-## 7. Website
+## 7. Publish the CLI and the Python SDK
+
+The CLI and the SDK in this repository are newer than what the package registries may hold (file
+history, server-side clone and `remotessd mount` came after 0.1.0). `install.sh`, `join.txt` and the
+docs tell people to run `npm install -g remotessd` and `pip install remotessd`, so publish first:
+
+    npm view remotessd version; grep '"version"' cli/package.json        # registry vs repository
+    (cd cli && npm publish --access public)
+    (cd python && python3 -m pip install -q build twine && python3 -m build && python3 -m twine upload dist/*)
+
+Check from a clean shell:
+
+    npx -y remotessd@latest help | grep -q 'mount' && echo cli ok
+    python3 -m venv /tmp/v && /tmp/v/bin/pip install -q remotessd && /tmp/v/bin/python -c 'import remotessd; print(remotessd.__version__)'
+
+## 8. Website
 
 The marketing site is deployed from its own repository. Before deploying it:
 
@@ -134,7 +149,7 @@ The marketing site is deployed from its own repository. Before deploying it:
    the DMG URL from step 6.
 3. Deploy the site and open each of those links from it.
 
-## 8. Live checks
+## 9. Live checks
 
 1. Sign up at `https://app.remotessd.com` with a real address; the email arrives from the sending
    domain and the link signs you in.
@@ -152,8 +167,9 @@ The marketing site is deployed from its own repository. Before deploying it:
 
 ## Rollback
 
-- **Worker code:** list versions and roll back to the previous one. Bindings, D1 and R2 data are
-  untouched.
+- **Worker code:** list versions and roll back to the previous one. D1, R2, KV and Durable Object data
+  are untouched. A Durable Object class migration (new `migrations` tag) can't be rolled back this way,
+  so ship those in a release of their own.
 
       npx wrangler deployments list --name remotessd-drive
       npx wrangler rollback <version-id> --name remotessd-drive
@@ -177,19 +193,23 @@ The marketing site is deployed from its own repository. Before deploying it:
 - **Custom domains:** removing a domain from the Worker (dashboard, Workers, Settings, Domains)
   takes the service offline at that address; the website and data are unaffected.
 
-## 9. Rehearsal on staging
+## 10. Rehearsal on staging
 
 What to check on staging before each launch-day deploy (all with test-mode Stripe; `TEST_KEY` returns
 sign-in links in the API answer instead of emailing them):
 
 | Check | How |
 | --- | --- |
-| Web sign-up, files, keys, usage, versions | `APP=<staging app> TEST_KEY=... node web/test/e2e.mjs` |
-| Agent sign-up from `join.txt` | follow `<staging app>/join.txt` as an agent, with `x-test-key` on `/api/join` |
-| CLI from npm | `REMOTESSD_URL=<staging app> REMOTESSD_KEY=... npx -y remotessd ls /` |
-| Python SDK from PyPI | `pip install remotessd`, then `remotessd.Drive(url=..., key=...)` |
-| MCP with OAuth | `node mcp/test/oauth-test.mjs` |
-| Server-side clone | `node do-proto/test-clone.mjs` |
-| install.sh | `REMOTESSD_RELEASES=<staging app>/releases REMOTESSD_INSTALL_DIR=$(mktemp -d) sh -c "$(curl -fsSL <staging app>/install.sh)"` |
-| Checkout and portal | Billing page with card 4242 4242 4242 4242 |
-| Request meter | `curl -H "x-admin-key: $ADMIN_KEY" <staging app>/__stats` |
+| Deploy and smoke test | `scripts/deploy.sh staging` (ends with `scripts/smoke.sh`) |
+| Web sign-up, files, versions, undelete, clone, keys, usage | `cd web && APP=$APP TEST_KEY=$TEST_KEY node test/e2e.mjs` |
+| Agent sign-up from `join.txt` | `cd web && BASE=$APP TEST_KEY=$TEST_KEY node test/join-e2e.mjs`, and once by hand: follow `$APP/join.txt` as an agent would, adding `-H "x-test-key: $TEST_KEY"` to the `/api/join` call to get the link |
+| CLI from npm | `REMOTESSD_URL=$APP REMOTESSD_KEY=rssd_... npx -y remotessd ls /` |
+| Python SDK from PyPI | `pip install remotessd`, then `REMOTESSD_URL=$APP REMOTESSD_KEY=rssd_... python -c 'import remotessd; print(remotessd.Drive().list("/"))'` |
+| MCP with OAuth | `cd mcp && MCP_URL=$MCP DRIVE_URL=$APP TEST_KEY=$TEST_KEY TEST_EMAIL=oauth-<date>@example.com node test/oauth-test.mjs` |
+| Server-side clone | `cd do-proto && DRIVE_URL=$APP DRIVE_KEY=rssd_... node test-clone.mjs` |
+| install.sh | `curl -fsSL $APP/install.sh \| REMOTESSD_INSTALL_DIR=$(mktemp -d) sh` (a deployment's install.sh installs from that deployment) |
+| Checkout, webhook and portal | `cd do-proto && BASE=$APP TEST_KEY=$TEST_KEY EMAIL=buyer-<date>@example.com STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... node test-checkout.mjs` |
+| Real email | one `POST $APP/api/auth/request` without the test key, to an inbox you read |
+| Request meter | `curl -H "x-admin-key: $ADMIN_KEY" $APP/__stats` |
+
+Each address gets at most 5 sign-in links an hour, so use a fresh test address for each run.
