@@ -1,0 +1,289 @@
+# Operating remoteSSD
+
+This guide is for whoever runs a remoteSSD deployment. It covers how to tell when the service breaks, how to tell when costs climb, and how to recover. It assumes the deployment described in `do-proto/wrangler.jsonc`: one Worker with the web app, the API and the drives, one Durable Object per drive, file contents in R2 and accounts in D1.
+
+All admin endpoints take the `ADMIN_KEY` secret in the `x-admin-key` header. In the examples, `$APP` is the deployment's URL (for example `https://app.example.com`) and `$ADMIN` is the admin key.
+
+## Contents
+
+1. [Health check](#health-check)
+2. [Logs](#logs)
+3. [Metrics](#metrics)
+4. [Alerts](#alerts)
+5. [Status page](#status-page)
+6. [Backups](#backups)
+7. [Runbook](#runbook)
+8. [Secrets and configuration](#secrets-and-configuration)
+
+## Health check
+
+`GET /__health` needs no key and returns no data:
+
+```
+200 {"ok":true}     the Worker runs and D1 answers
+503 {"ok":false}    D1 does not answer
+```
+
+Point any uptime monitor at it, once a minute or less often. Each check is one Worker request and one D1 query, a few cents a month. The status page (below) also probes it.
+
+## Logs
+
+The Worker writes one JSON object per line, with `level` (`info`, `warn` or `error`) and `event`:
+
+| event | level | when |
+|---|---|---|
+| `server_error` | error | an answer with status 500 or more (`where`, `method`, `drive`, `ms`) |
+| `uncaught` | error | an exception no handler caught |
+| `refusal` | info | a 4xx answer (`status`, `errno`, `where`, `drive`); at most one a minute per drive and error, with `suppressed` counting the rest |
+| `quota` | warn | `EQUOTA`, `ENOSPC` or `ELIMIT` (a plan limit was hit); rate-limited the same way |
+| `stripe_webhook_failed` | error | the Stripe webhook answered with an error |
+| `stripeEvent` | – | each Stripe event applied (from `src/billing.js`) |
+| `clone_started`, `clone_failed` | info, warn | server-side clone jobs |
+| `alarm_failed` | error | a drive's background alarm (history moves, cleanup) threw; the runtime retries it |
+| `account_created`, `account_erased` | info | sign-ups and finished account deletions |
+| `admin_action` | warn | every admin action on an account (an audit trail) |
+| `email_sent`, `email_failed` | info, error | Cloudflare Email Sending results |
+| `alert`, `alert_email_failed` | warn, error | alert rules that fired |
+
+What logs never contain: file contents, file paths and names, keys, sign-in tokens, query strings or email addresses. An email address is replaced by a salted hash (`e_` and 16 hex digits, salted with the `LOG_SALT` secret), so one person's events can be followed without the address. Free-text error messages are scrubbed of anything that looks like a key, a sign-in link or an address.
+
+One exception is on purpose: with `EMAIL_MODE` set to `log` (test deployments only), the whole sign-in email, link included, goes to the log so tests can read it. Never use `log` in production.
+
+### Where logs go
+
+- **Workers Logs** (on by default in `wrangler.jsonc`: `"observability": { "enabled": true }`). Search and filter in the dashboard under Workers & Pages → the Worker → Logs, for example `event = "server_error"`. Logs are kept for 7 days. The Workers Paid plan includes 20 million log lines a month, then $0.60 per million. If volume grows, lower `head_sampling_rate` (for example `0.1` keeps 10% of requests' logs).
+- **Live tail:** `npx wrangler tail remotessd-drive --format json`, filtered with `jq 'select(.logs[].message[0] | contains("\"level\":\"error\""))'`.
+- **Logpush** (optional, for longer retention or your own log store): Workers Trace Events can be pushed to R2, S3 or another destination. Turn on `"logpush": true` in `wrangler.jsonc`, then create a job in the dashboard under Analytics & Logs → Logpush → Workers trace events. To keep logs on Cloudflare, push to an R2 bucket of its own (for example `remotessd-logs`) with a lifecycle rule that deletes objects after 30 days, so logs never outlive the deletion promise below.
+
+## Metrics
+
+`GET /api/admin/metrics?hours=24` (up to 2,160 hours) returns:
+
+- `hourly`: one row per hour with `requests`, `errors`, `refusals`, `busy` (ECONFLICT and EBUSY answers), `quota`, `emails`, `accounts` (new), `clones`, `clone_fail`, `webhooks`, `webhook_fail`, `alarm_fail`, `ops` (operations billed to drives), `rows_written` and `rows_read` (Durable Object SQLite), `r2_a` and `r2_b` (R2 class A and B calls made by drives), `alerts`, plus `errorRate` and `busyRate`.
+- `totals` over the period, and `estimatedUsd`: what the counted work costs at list prices (Worker requests, SQLite rows, R2 calls, emails). Storage and Durable Object duration are not in it.
+- `storage`: total bytes stored over all drives (current files plus 30-day history) and the number of drives.
+- `accounts`: total and paid.
+- `topDrives`: the ten drives with the most operations this month, for spotting abuse.
+
+```
+curl -s "$APP/api/admin/metrics?hours=24" -H "x-admin-key: $ADMIN" | jq '.totals, .storage, .topDrives[:3]'
+```
+
+### How counting works, and what it costs
+
+Counters are kept in memory and added to the D1 table `ops_hourly` with one upsert per flush. A Worker isolate flushes at most every 30 seconds, and within 2 seconds when it has a rare event (an error, an email, a sign-up, a clone, a webhook). A drive flushes with its own usage (every 200 operations, or 30 seconds after activity) and also records its storage and month's operations in `drive_usage`. Request and refusal counts are therefore approximate: an isolate that is shut down loses up to 30 seconds of them. Operations, rows and R2 calls come from the drives' own metering and are close to exact.
+
+Cost: each flush is one D1 row written ($1.00 per million beyond the 50 million included in Workers Paid). A busy isolate writes at most 2,880 rows a day. A drive writes two rows per flush, and they are charged to that drive as 4 operations, so plan margins hold.
+
+Analytics Engine was the alternative. It costs about the same at this scale (10 million data points a month included, then $0.25 per million), but reading it needs an API token with Account Analytics access, and its 3-month retention makes storage totals harder. If D1 write volume ever becomes a concern (thousands of flushes a second), move the Worker counters to Analytics Engine first; the drive side can stay on D1.
+
+## Alerts
+
+A cron trigger (every 10 minutes, `triggers.crons` in `wrangler.jsonc`) checks the current and the previous hour of `ops_hourly`. A rule fires when either hour is over its limit:
+
+| rule | variable | default (per hour) | why |
+|---|---|---|---|
+| error rate | `ALERT_ERROR_RATE` | 0.02, with at least 20 errors | something is broken |
+| busy rate | `ALERT_BUSY_RATE` | 0.05, with at least 50 | writers fighting over files, or a client bug |
+| SQLite rows written | `ALERT_ROWS_WRITTEN_HOURLY` | 5,000,000 (about $5) | the biggest cost driver |
+| R2 class A calls | `ALERT_R2_CLASS_A_HOURLY` | 500,000 (about $2.25) | upload storms |
+| emails | `ALERT_EMAILS_HOURLY` | 300 | sign-up spam |
+| new accounts | `ALERT_ACCOUNTS_HOURLY` | 200 | sign-up spam |
+| requests | `ALERT_REQUESTS_HOURLY` | 0 (off) | traffic spikes |
+| Stripe webhook failures | `ALERT_WEBHOOK_FAILURES` | 1 | paid plans stop being applied |
+| drive alarm failures | `ALERT_ALARM_FAILURES` | 20 | cleanup or history moves failing |
+| clone job failures | `ALERT_CLONE_FAILURES` | 20 | git hosts refusing, or a bug |
+
+A value of 0 turns a rule off. Firing rules are always logged (`event: "alert"`). When `ALERT_EMAIL` is set, they are also emailed to that address through the same Email Sending binding and `EMAIL_FROM` as sign-in emails. The email is rate-limited: each rule at most once per `ALERT_COOLDOWN_MIN` (default 360 minutes), and at most `ALERT_MAX_PER_DAY` alert emails a day (default 6).
+
+To check the rules by hand, or to test the email:
+
+```
+curl -s -X POST "$APP/api/admin/alerts/check" -H "x-admin-key: $ADMIN" -H "content-type: application/json" -d '{"send":false}'
+```
+
+To test delivery, deploy once with a threshold that is sure to fire (`npx wrangler deploy --var ALERT_REQUESTS_HOURLY:1`), call it with `{"send":true}`, then deploy again without the override.
+
+### Cloudflare dashboard notifications to turn on
+
+The in-app alerts watch what the app counts. Cloudflare's own notifications watch the bill and cover what the app can't see, such as Durable Object duration and storage:
+
+1. **Usage-based billing alerts:** Notifications → Add → *Usage Based Billing*. Add one per product with a threshold well under what you expect: Workers requests, Durable Objects (requests, duration, SQLite rows written, storage), R2 (class A operations, storage) and D1 (rows written).
+2. **Billing budget alerts**, where the account offers them (Manage Account → Billing): a monthly spend alert at, for example, 50% and 90% of the budget.
+3. **Worker errors:** in Workers & Pages → the Worker → Observability, check the error rate and set an alert where the account offers it. The in-app `error_rate` rule covers the same ground for the API and drives.
+4. **Stripe:** in the Stripe dashboard, Developers → Webhooks → the endpoint, make sure the account's email gets Stripe's notices about failing webhook deliveries.
+5. **An external uptime monitor** on `$APP/__health` (any provider), so an outage of the whole account or of Cloudflare's Workers runtime is still noticed.
+
+## Status page
+
+`status/` is a small Worker of its own, so it keeps working when the app's Worker is broken. It probes `/__health` of each deployment in `TARGETS` (cached for 60 seconds per Cloudflare location, so visitors can't turn it into a flood of probes) and lists the incidents in `INCIDENTS`. `GET /` is the page (HTTP 503 when something is down, so monitors can watch it too) and `GET /api` is the same as JSON.
+
+```
+cd status
+npx wrangler deploy
+```
+
+Edit `TARGETS` and `INCIDENTS` in `status/wrangler.jsonc` and deploy again to post an incident:
+
+```jsonc
+"TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.example.com\"},{\"name\":\"Website\",\"url\":\"https://example.com\",\"path\":\"/\"}]",
+"INCIDENTS": "[{\"date\":\"2026-12-01\",\"title\":\"Slow sign-in emails\",\"status\":\"resolved\",\"body\":\"Delayed by up to 10 minutes.\"}]"
+```
+
+A target with a `path` other than `/__health` only needs a 2xx answer. A Worker can't fetch another Worker of the same account through workers.dev (Cloudflare error 1042), so a workers.dev target needs a service binding: add `"services": [{ "binding": "APP", "service": "<worker name>" }]` and `"service": "APP"` to the target.
+
+Later, the page can be served as `status.<your domain>`: add `"routes": [{ "pattern": "status.example.com", "custom_domain": true }]` and set `workers_dev` to false. Keep it on a different zone from the app if you can, so a DNS or zone problem doesn't take both down.
+
+## Backups
+
+What holds data, and how it is protected:
+
+| data | where | built-in recovery | what to run |
+|---|---|---|---|
+| file tree, small files, history, keys, usage | one Durable Object per drive (SQLite) | point-in-time recovery, any second of the last 30 days | the drive restore (below) |
+| file contents | R2 bucket `remotessd-chunks` | none on R2's side; the drive keeps 30 days of history and deletes chunks only after that | `ops/r2-lifecycle-check.sh` |
+| accounts, billing, sign-in links, counters | D1 `remotessd-db` | Time Travel, any minute of the last 30 days | `ops/d1-backup.sh` |
+
+### D1: Time Travel and exports
+
+Time Travel is always on. To see the current bookmark, or the one for a time:
+
+```
+npx wrangler d1 time-travel info remotessd-db
+npx wrangler d1 time-travel info remotessd-db --timestamp 2026-12-01T10:00:00Z
+```
+
+`do-proto/ops/d1-backup.sh` records the current bookmark and writes a full SQL export (gzip, mode 600) to `./backups` (gitignored). With `BACKUP_BUCKET` set it also stores the export in that R2 bucket. It deletes local exports older than 30 days. Run it daily from a trusted machine or CI:
+
+```
+cd do-proto
+BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db
+```
+
+An export blocks other queries while it runs (seconds for a small database), so run it at a quiet hour. Exports contain email addresses: keep them private, and keep them no longer than 30 days (see "Deletion requests"); for an R2 backup bucket, add a lifecycle rule that expires `d1/` after 30 days.
+
+### R2 lifecycle sanity check
+
+The drive deletes chunks itself once no file or kept version uses them and the 30-day window has passed. An R2 lifecycle rule that expires or moves objects would silently break files and restores.
+
+```
+cd do-proto
+ops/r2-lifecycle-check.sh remotessd-chunks
+```
+
+It fails (exit 1) if any rule deletes objects or changes their storage class. A rule that aborts incomplete multipart uploads is fine; R2 adds one (7 days) to new buckets. Run it after any bucket change, and monthly.
+
+## Runbook
+
+### Restore one person's drive to a point in time
+
+Restore rolls the drive's whole tree and history back to a moment in the last 30 days. Current keys and usage are kept. Files saved after that moment are gone from the tree, but their contents are still in R2 until cleanup, so a restore can be undone by restoring to a later time.
+
+The person can do it themselves from the web app, or with their session key:
+
+```
+curl -X POST "$APP/d/-/restore?t=<unix ms>" -H "authorization: Bearer <session key>"
+```
+
+For support, get a short audited session for the account (5 to 60 minutes) and use it the same way:
+
+```
+curl -s -X POST "$APP/api/admin/accounts/session" -H "x-admin-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"email":"user@example.com","ttl":900}'
+# -> {"session":"rssd_...","drive":"...","expiresIn":900}
+curl -X POST "$APP/d/-/restore?t=1764583200000" -H "authorization: Bearer rssd_..."
+curl -X POST "$APP/api/auth/logout" -H "authorization: Bearer rssd_..."
+```
+
+A single file can be brought back from its history instead (the web app's version list, or `GET /d/-/versions?path=` and restore one version, see `docs/API.md`). That is gentler than a whole-drive restore.
+
+Limits: a drive less than about a minute old can't be restored, and requests in flight during the restore fail and must be retried by the client.
+
+### Recover from a bad deploy
+
+```
+npx wrangler deployments list                 # recent versions, newest first
+npx wrangler rollback                         # back to the previous version
+npx wrangler rollback <version-id> -m "why"   # or to a chosen one
+```
+
+A rollback switches code only. It does not undo D1 migrations or Durable Object class migrations, and it keeps secrets and bindings as they are now. So:
+
+- Write D1 migrations that only add (new tables, new columns with defaults), so older code keeps working with the newer schema.
+- Never rename or delete a Durable Object class in the same deploy as other changes.
+- If a deploy wrote bad data to D1, restore D1 with Time Travel after the rollback: `npx wrangler d1 time-travel restore remotessd-db --timestamp <before the deploy>`. Anything written since is lost, so check `ops_hourly` and the logs first.
+- Deploy the web app and the Worker together (one `wrangler deploy` does both), so a rollback keeps them matched.
+
+Then check `$APP/__health`, `GET /api/admin/metrics?hours=2` (errors should fall) and the logs.
+
+### Rotate secrets
+
+Each `wrangler secret put` takes effect within seconds, with no deploy.
+
+| secret | how | effect |
+|---|---|---|
+| `ADMIN_KEY` | `openssl rand -hex 32 \| npx wrangler secret put ADMIN_KEY` | the old key stops working at once; update monitoring scripts |
+| `STRIPE_WEBHOOK_SECRET` | Stripe dashboard → Webhooks → the endpoint → Roll secret (keep the old one valid for a while), then `secret put` the new one | events signed with the old secret fail until it is updated; Stripe retries them |
+| `STRIPE_SECRET_KEY` | Stripe dashboard → API keys → roll (or a new restricted key), then `secret put` | checkout and the portal fail between the roll and the update |
+| `LOG_SALT` | `secret put` a new random value | email hashes in logs and in `deletions` change from then on; old ones no longer match |
+| `TEST_KEY`, `KEY` | test deployments only; never set them in production | |
+
+People's sessions and agent keys are not secrets of the deployment: only their SHA-256 hashes are stored, in each drive. A person turns their own keys off in the web app; an operator turns all of an account's keys off with `revoke-keys` below.
+
+### Revoke all keys of an abusive account
+
+Find the account (by email or drive id) and look at it. The answer has no email address:
+
+```
+curl -s -X POST "$APP/api/admin/accounts/lookup" -H "x-admin-key: $ADMIN" -H "content-type: application/json" -d '{"email":"user@example.com"}'
+```
+
+Then either:
+
+- `POST /api/admin/accounts/revoke-keys` with `{"drive":"..."}`: turns off every session, agent key and download link, and closes the change feed. The person can sign in again.
+- `POST /api/admin/accounts/suspend`: the same, and every key, including new sign-ins, is refused with `403 ESUSPENDED` until `POST /api/admin/accounts/unsuspend`. Data stays and keeps its 30-day history.
+
+Every action is logged as `admin_action`. If the abuse is sign-up spam rather than one account, lower `NEW_EMAIL_HOURLY` and the `EMAIL_RL` limit (docs/BILLING.md, "Abuse"), or set `MAX_ACCOUNTS`.
+
+### Deletion requests (erasure)
+
+To delete an account and all its data, confirm with the account's drive id (from `lookup`) so a typo can't delete the wrong account:
+
+```
+curl -s -X POST "$APP/api/admin/accounts/delete" -H "x-admin-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"email":"user@example.com","confirm":"<drive id>"}'
+# -> 202 {"drive":"...","account":"...","state":"deleting","stripeCustomer":"deleted"|"none"}
+curl -s "$APP/api/admin/accounts/delete?drive=<drive id>" -H "x-admin-key: $ADMIN"
+# -> {"state":"done","objects":<R2 objects deleted>,"r2ObjectsLeft":0,"accountRow":false,...}
+```
+
+What it does, in order:
+
+1. If the account has a Stripe customer, deletes it in Stripe, which also cancels any subscription at once. If that fails, nothing else is done and the request can be repeated.
+2. Turns off every key and closes the change feed, so the drive refuses everything from then on (`410 EGONE`).
+3. Deletes the account's rows in D1: `accounts`, `billing`, `links` and `joins`. A record stays in `deletions` with the drive id, the account id, the salted email hash and the times, as proof of erasure without the address.
+4. In the background (Durable Object alarms), deletes every R2 object under the drive's prefix (file chunks, packs of small files, clone checkpoints), the state of the drive's clone jobs, and then all of the drive's Durable Object storage (tree, small files, history, keys, usage). `state` turns to `done` when that is finished.
+
+What is kept, and for how long. Tell the person this in your privacy policy:
+
+- **D1 Time Travel** keeps the deleted rows restorable for 30 days, then they are gone. Don't restore D1 to a time before a deletion without deleting that account again.
+- **Durable Object point-in-time recovery** keeps the drive's old states for 30 days.
+- **D1 exports** made by `ops/d1-backup.sh` are deleted after 30 days.
+- **Workers Logs** keep 7 days of logs, which hold no email addresses or file contents.
+- **Stripe** keeps invoices and payments as the law requires; this is outside remoteSSD.
+- **R2 objects** are deleted at once and can't be recovered.
+
+Signing up again with the same address afterwards creates a new, empty account.
+
+## Secrets and configuration
+
+| name | kind | what |
+|---|---|---|
+| `ADMIN_KEY` | secret | admin endpoints, `/__stats` |
+| `LOG_SALT` | secret | salt of the email hashes in logs and `deletions` |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | paid plans (docs/BILLING.md); also used to delete Stripe customers |
+| `ALERT_EMAIL` | var | where alert emails go; empty = alerts are only logged |
+| `ALERT_*` | var | thresholds and rate limits (table under "Alerts") |
+| `EMAIL_MODE`, `EMAIL_FROM` | var | the sender used for sign-in and alert emails |
+
+D1 tables used by operations (migration `0004_ops.sql`): `ops_hourly`, `drive_usage`, `ops_alerts` and `deletions`. Apply it with `npx wrangler d1 migrations apply remotessd-db --remote` before deploying this version.

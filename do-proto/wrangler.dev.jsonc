@@ -17,17 +17,20 @@
 //   npx wrangler deploy -c wrangler.dev.jsonc --var SIGNIN_ORIGINS:https://remotessd-test-mcp.<your-subdomain>.workers.dev
 {
   "name": "remotessd-test-drive",
-  "main": "src/app.js",
+  "main": "src/ops.js",
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"], // a clone's fetch reaches hosts as from the internet, never this zone's origins
   "workers_dev": true,
   "limits": { "cpu_ms": 300000 },
-  "observability": { "enabled": true },
+  // Workers Logs: structured JSON logs (src/obs.js), 7 days. head_sampling_rate lowers volume if needed.
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // The alert check (src/ops.js, docs/OPERATIONS.md), every 10 minutes.
+  "triggers": { "crons": ["*/10 * * * *"] },
   "assets": {
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
+    "run_worker_first": ["/api/*", "/d/*", "/__health", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
   },
   "vars": {
     "DEV": "1",
@@ -38,7 +41,9 @@
     // and at most MAX_ACCOUNTS accounts can be created. Leave DRIVE_CAP out of production.
     "DRIVE_CAP": "250000",
     "MAX_ACCOUNTS": "20",
-    "NEW_EMAIL_HOURLY": "100"
+    "NEW_EMAIL_HOURLY": "100",
+    // Alerts are logged only (no ALERT_EMAIL) on test deployments unless set with --var.
+    "ALERT_EMAIL": ""
   },
   // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
   // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is

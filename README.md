@@ -100,13 +100,14 @@ for what the mounted folder guarantees.
 
 | Area | Start here |
 | --- | --- |
-| Drive Worker and Durable Object | [`do-proto/src/drive.js`](do-proto/src/drive.js) is the drive (file tree, chunks, history, change feed); [`do-proto/src/app.js`](do-proto/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app. D1 migrations are in [`do-proto/migrations-accounts/`](do-proto/migrations-accounts/). |
+| Drive Worker and Durable Object | [`do-proto/src/drive.js`](do-proto/src/drive.js) is the drive (file tree, chunks, history, change feed); [`do-proto/src/app.js`](do-proto/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app; [`do-proto/src/ops.js`](do-proto/src/ops.js) is the Worker entry and adds the health check, operator metrics, alerts and account admin. D1 migrations are in [`do-proto/migrations-accounts/`](do-proto/migrations-accounts/); backup and bucket checks in [`do-proto/ops/`](do-proto/ops/). |
 | Mount | [`mount/`](mount/): `remotessd-mount` in Go, with the on-disk cache, write-back journal and the same chunking as the Worker (`cdc.go`). [`mount/test/`](mount/test/README.md) has the integration suite and benchmarks. |
 | CLI | [`cli/remotessd.mjs`](cli/remotessd.mjs): a dependency-free Node CLI. See [`cli/README.md`](cli/README.md). |
 | Python SDK | [`python/remotessd/`](python/remotessd/). See [`python/README.md`](python/README.md). |
 | MCP server | [`mcp/src/`](mcp/src/): a separate Worker (Streamable HTTP, OAuth 2.1) that reaches the drive through a service binding. |
 | Web app | [`web/src/`](web/src/): React + Vite; `npm run build` writes `web/dist`, which the drive Worker serves. |
 | Desktop app | [`desktop/src/`](desktop/src/): Electron for Linux and macOS, with the mount, a tray or menu-bar item and updates. |
+| Status page | [`status/`](status/): a Worker of its own that probes each deployment's `/__health`. See [`docs/OPERATIONS.md`](docs/OPERATIONS.md). |
 | Releases | [`release/`](release/): reproducible `remotessd-mount` builds, the installer (`install.sh`) and upload to R2. |
 
 ## Requirements
@@ -231,6 +232,8 @@ and set its `KEY` and `TEST_KEY` secrets too.
 | --- | --- | --- |
 | `ADMIN_KEY` | secret | Key for `/api/admin/*` and `/__stats`. |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | Enable paid plans (docs/BILLING.md). Without them billing answers 503. |
+| `LOG_SALT` | secret | Salt for the email hashes in logs (docs/OPERATIONS.md). |
+| `ALERT_EMAIL`, `ALERT_*` | var | Where operator alerts go, and their thresholds (docs/OPERATIONS.md). |
 | `TEST_KEY` | secret, tests only | With `x-test-key`, sign-in and join requests return the link instead of emailing it. |
 | `KEY` | secret, dev only | Shared key accepted as `x-key` when `DEV=1`. |
 | `DEV` | var | `1` turns on dev mode. Leave unset in production. |

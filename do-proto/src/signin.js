@@ -1,6 +1,7 @@
 // Signing a person in once their email is proven (a sign-in link, or an agent sign-up link): creates the
 // account and its drive the first time, and adds a 30-day session key (or a shorter one, `ttl` seconds).
 import { sha } from "./account-drive.js";
+import { log, count } from "./obs.js";
 
 const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -36,6 +37,7 @@ export async function signIn(env, email, where, ttl = null) {
     await db.prepare("INSERT OR IGNORE INTO accounts(id,email,drive,plan,seats,region,created) VALUES(?,?,?,'free',1,?,?)").bind(id, email, drive, hint || null, now).run();
     acct = await db.prepare("SELECT * FROM accounts WHERE email=?").bind(email).first();
     created = acct.id === id;
+    if (created) { count("accounts"); log("info", "account_created", { account: id, drive, region: hint || null }); }
   }
   // The first touch of a new drive's Durable Object carries the location hint, which fixes its region.
   const session = `rssd_${acct.drive}_${b64url(rand(32))}`;

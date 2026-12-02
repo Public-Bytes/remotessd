@@ -1,0 +1,18 @@
+// remoteSSD status page (docs/OPERATIONS.md, "Status page"). A Worker of its own, so it stays up when the
+// app's Worker is broken. Deploy: npx wrangler deploy
+// For a staging copy on workers.dev: npx wrangler deploy --name <name> --var TARGETS:'[{"name":"App","url":"https://..."}]'
+// To serve it as status.<your domain> later, add a custom domain route here and set workers_dev to false.
+{
+  "name": "remotessd-status",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    // Deployments to probe; each must answer GET /__health with {"ok":true}.
+    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.example.com\"}]",
+    // Incidents shown on the page, newest first. Edit and redeploy to post one.
+    "INCIDENTS": "[]",
+    "CACHE_SECONDS": "60"
+  }
+}

@@ -10,23 +10,27 @@
 //   npx wrangler secret put ADMIN_KEY                   # admin endpoints and /__stats
 //   npx wrangler secret put STRIPE_SECRET_KEY           # optional: paid plans, see docs/BILLING.md
 //   npx wrangler secret put STRIPE_WEBHOOK_SECRET       # optional: paid plans
+//   npx wrangler secret put LOG_SALT                    # salt for the email hashes in logs (docs/OPERATIONS.md)
 // Deploy: (cd ../web && npm ci && npm run build) && npx wrangler deploy
 // For a throwaway test deployment use wrangler.dev.jsonc instead.
 {
   "name": "remotessd-drive",
-  "main": "src/app.js",
+  "main": "src/ops.js",
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"], // a clone's fetch reaches hosts as from the internet, never this zone's origins
   "workers_dev": false,
   // Replace with your own hostname. The routes and the URL vars below must agree.
   "routes": [{ "pattern": "app.remotessd.com", "custom_domain": true }],
   "limits": { "cpu_ms": 300000 },
-  "observability": { "enabled": true },
+  // Workers Logs: structured JSON logs (src/obs.js), 7 days. head_sampling_rate lowers volume if needed.
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // The alert check (src/ops.js, docs/OPERATIONS.md), every 10 minutes.
+  "triggers": { "crons": ["*/10 * * * *"] },
   "assets": {
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/d/*", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
+    "run_worker_first": ["/api/*", "/d/*", "/__health", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
   },
   "vars": {
     "EMAIL_MODE": "cloudflare",
@@ -41,7 +45,15 @@
     "MAX_ACCOUNTS": "0",
     // Emails an hour, over the whole deployment, to addresses that have no account yet (sign-up spam guard).
     "NEW_EMAIL_HOURLY": "100",
-    "DRIVES": ""
+    "DRIVES": "",
+    // Alerts (docs/OPERATIONS.md): where they go, and thresholds per hour (0 turns a rule off).
+    "ALERT_EMAIL": "",
+    "ALERT_ERROR_RATE": "0.02",
+    "ALERT_ROWS_WRITTEN_HOURLY": "5000000",
+    "ALERT_R2_CLASS_A_HOURLY": "500000",
+    "ALERT_EMAILS_HOURLY": "300",
+    "ALERT_COOLDOWN_MIN": "360",
+    "ALERT_MAX_PER_DAY": "6"
   },
   // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
   // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is

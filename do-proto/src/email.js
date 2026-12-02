@@ -4,8 +4,11 @@
 //   "cloudflare" sends through Cloudflare Email Sending with the `send_email` binding named EMAIL,
 //                from EMAIL_FROM (for example "remoteSSD <signin@remotessd.com>"). The domain must have
 //                Email Sending enabled (wrangler email sending enable remotessd.com).
+import { log, count, emailId } from "./obs.js";
+
 export async function sendEmail(env, msg) {
   const mode = env.EMAIL_MODE || "log";
+  count("emails");
   if (mode === "log") {
     console.log(JSON.stringify({ email: { to: msg.to, subject: msg.subject, text: msg.text } }));
     return { ok: true, mode };
@@ -17,10 +20,10 @@ export async function sendEmail(env, msg) {
     const from = m ? { name: m[1].replace(/^"|"$/g, ""), email: m[2] } : env.EMAIL_FROM;
     try {
       const r = await env.EMAIL.send({ from, to: msg.to, subject: msg.subject, text: msg.text, html: msg.html });
-      console.log(JSON.stringify({ emailSent: { to: msg.to, messageId: r && r.messageId } }));
+      log("info", "email_sent", { to: await emailId(env, msg.to), messageId: r && r.messageId });
       return { ok: true, mode, id: r && r.messageId };
     } catch (e) {
-      console.log(JSON.stringify({ emailError: { to: msg.to, code: e && e.code, message: String(e && e.message || e) } }));
+      log("error", "email_failed", { to: await emailId(env, msg.to), code: e && e.code, message: String(e && e.message || e) });
       throw e;
     }
   }

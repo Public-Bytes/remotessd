@@ -56,3 +56,6 @@ coverage/
 *~
 .DS_Store
 Thumbs.db
+
+# Database exports (do-proto/ops/d1-backup.sh)
+backups/
