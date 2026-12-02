@@ -1,14 +1,17 @@
-# usage: pjd-compare.py <prove -v output on the mount> <prove -v output on a local disk>
-# Counts the failures seen only on the mount, by cause, and exits 1 if any is not in a behaviour the drive
-# doesn't support (ownership, hard links, extended attributes, device files, sub-millisecond timestamps,
-# access times). A failure is "direct" when its own step uses such a behaviour, for example a step run as
-# another user ("-u N -g N"), a chown, a link or a mknod of a block or character device. Other failures in
-# the same test file after a direct one are counted as its "follow-on": pjdfstest reuses one set of names
-# in a file, so a refused step makes later ones fail (a sticky-folder rename as another user, a mknod over
-# a device node that was never made).
+# usage: pjd-compare.py [--macos] <prove -v output on the mount> <prove -v output on a local disk>
+# Counts the failures seen only on the mount, by cause, and exits 1 if any is not in a behaviour the mount
+# doesn't support (docs/mount.md, "What the mount doesn't support"): ownership, hard links, extended
+# attributes, device files, setuid/setgid/sticky bits, sub-millisecond timestamps, access times, and on a
+# Mac (--macos) also FIFOs, sockets, paths longer than 1,024 bytes and group and other permission bits
+# (reported as the owner's unless the mount runs with -nfs-other-perms). A failure is "direct" when its own
+# step uses such a behaviour, for example a step run as another user ("-u N -g N"), a chown, a link or a
+# mknod of a block or character device. Other failures in the same test file after a direct one are
+# counted as its "follow-on": pjdfstest reuses one set of names in a file, so a refused step makes later
+# ones fail (a sticky-folder rename as another user, a mknod over a device node that was never made).
 import collections, re, sys
 
-SUPPORTED_GAPS = {"ownership", "hard links", "xattrs", "device files", "timestamps", "atime"}
+UNSUPPORTED = {"ownership", "hard links", "xattrs", "device files", "setuid/setgid/sticky bits", "timestamps", "atime"}
+UNSUPPORTED_MACOS = {"fifos", "sockets", "long paths", "permission bits"}
 # mknod/08.t makes a block device (checks 16-20) and a character device (21-25) with a helper that reports
 # no result, then expects EEXIST; without device files the name is free and the mknod succeeds.
 DEVICE_FOLLOW_ON = {("mknod/08.t", n) for n in range(16, 26)}
@@ -29,6 +32,7 @@ def direct(f, d):
     top = f.split("/")[0]
     if top in ("chown", "lchown") or re.search(r"-u \d|-g \d|\bl?chown\b|uid|gid", d): return "ownership"
     if top == "link" or re.search(r"'link |nlink", d): return "hard links"
+    if re.search(r"[^\s']{1000,}", d): return "long paths"
     if "xattr" in d.lower(): return "xattrs"
     if re.search(r"mknod \S+ [bc] ", d) or re.search(r"expected (block|char)", d): return "device files"
     if re.search(r"mkfifo|mknod \S+ f |expected fifo", d): return "fifos"
@@ -40,7 +44,8 @@ def direct(f, d):
     if re.search(r"time", d): return "timestamps"
     return None
 
-def main(mount_out, local_out):
+def main(mount_out, local_out, macos=False):
+    expected = UNSUPPORTED | (UNSUPPORTED_MACOS if macos else set())
     m, l = parse(mount_out), parse(local_out)
     fails = {k: d for k, (ok, d) in m.items() if not ok}
     only = {k: d for k, d in fails.items() if not (k in l and not l[k][0])}
@@ -52,7 +57,7 @@ def main(mount_out, local_out):
         elif (f, n) in DEVICE_FOLLOW_ON: c = "device files"; kinds[(c, "follow-on")] += 1
         elif f in first: c = first[f]; kinds[(c, "follow-on")] += 1
         else: c = "other"; kinds[(c, "")] += 1
-        if c not in SUPPORTED_GAPS: bad.append((f, n, c, d))
+        if c not in expected: bad.append((f, n, c, d))
     lf = sum(1 for ok, _ in l.values() if not ok)
     print("mount: %d tests, %d pass, %d fail; local disk: %d tests, %d fail; failing only on the mount: %d"
           % (len(m), len(m) - len(fails), len(fails), len(l), lf, len(only)))
@@ -61,4 +66,7 @@ def main(mount_out, local_out):
     return 1 if bad else 0
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+    args = sys.argv[1:]
+    mac = "--macos" in args
+    args = [a for a in args if a != "--macos"]
+    sys.exit(main(args[0], args[1], mac))

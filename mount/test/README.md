@@ -64,7 +64,7 @@ Each prints `PASS ...` or `FAIL ...` on its last line and exits non-zero on fail
 | `refused.sh` | An upload the drive refuses (read-only key in `RO_KEY`) is kept in `<cache>/.remotessd-conflicts` and reported. |
 | `bigfile.sh` | A 1 GiB file edited in place and with 1 MiB inserted: each change uploads at most `UPLOAD_MAX` (10 MB), and the other mount reads the exact new sha256. |
 | `workloads.sh` | npm install with install scripts and a native binary, `npm test`, `cargo build`/`test`, `pytest`. |
-| `pjdfstest.sh` | POSIX conformance (pjdfstest, as root), compared with a local disk; `pjd-compare.py` sorts the mount-only failures by cause. Only ownership, hard-link, xattr, device-file, sub-millisecond timestamp and access-time failures pass. |
+| `pjdfstest.sh` | POSIX conformance (pjdfstest, as root), compared with a local disk; `pjd-compare.py` sorts the mount-only failures by cause. Only failures in what the mount doesn't support ([docs/mount.md](../../docs/mount.md#what-the-mount-doesnt-support)) pass; on macOS (`--macos`) the Mac-only items too. |
 | `bench.sh mount\|local` | git clone, npm install (empty and again), git status and grep (cold after a remount with an empty cache, then warm); prints when each step finished and, on the mount, when its writes were all uploaded, with requests and load average; keeps the mount's counters for each step, with the time spent per FUSE request, in `$WORK/bench-<tag>-<step>-stats.json`. |
 
 | `latency.py` | p50, p95 and p99 of a first stat, listing and small-file read on a mount with an empty cache, of small saves, and of the same requests through the API. |

@@ -466,10 +466,10 @@ drive as a local NFS share (the default on macOS), with a drive near the Linux t
 
 Everything had reached the drive when the steps finished (`remotessd-mount -sync` returned at once).
 
-**Known problem:** with git's parallel checkout (`-c checkout.workers=32`), which the Linux benchmarks
-use, the clone failed with `Stale NFS file handle` on 1 to 6 files in 9 of 12 clones
-(`fatal: unable to checkout working tree`). A plain `git clone` (one checkout worker, git's default)
-passed both times it ran.
+With git's parallel checkout (`-c checkout.workers=32`), which the Linux benchmarks use, this run's
+build failed with `Stale NFS file handle` on 1 to 6 files in 9 of 12 clones: the NFS server read a file
+handle that straddled the end of its read buffer only in part. That is fixed; 20 clones of
+expressjs/express in a row with 32 checkout workers then passed with a clean `git status`.
 
 ## Load
 

@@ -116,7 +116,28 @@ key count as made with another key.
 
 The mount is `nodev` and `nosuid`, so a device node or setuid file on the drive never acts as one, and
 creating a device node (`mknod` of a character or block device) is refused unless the mount runs with
-`-allow-devices`. Fifos and sockets can still be created.
+`-allow-devices`. On Linux, FIFOs and sockets can still be created; on a Mac they can't (see below).
+
+## What the mount doesn't support
+
+These differ from a local disk on purpose and are not planned for this version:
+
+- **Owners:** every file belongs to the user who runs the mount. `chown` to another user is refused on
+  Linux and ignored on a Mac.
+- **Hard links:** `link()` is refused. Symbolic links work (see above).
+- **Device nodes:** refused unless the mount runs with `-allow-devices` (Linux), and never usable as
+  devices (`nodev`).
+- **setuid, setgid and sticky bits:** dropped on Linux and on a Mac. The mount is `nosuid`, so they
+  would never take effect; a `chmod` that sets them doesn't keep them (Linux keeps the setuid bit of a
+  file, which still has no effect).
+- **Times finer than a millisecond** are rounded to the millisecond.
+- **On a Mac only:**
+  - FIFOs and sockets can't be created: `mkfifo`, `mknod` of a FIFO and `bind` of a unix socket fail
+    with `EACCES`. The macOS NFS client doesn't create them on an NFS version 3 share.
+  - Paths longer than 1,024 bytes (`PATH_MAX` on macOS) can't be used; the system refuses them before
+    they reach the mount.
+  - By default the mount reports the owner's permission bits only (`-nfs-other-perms` reports them all;
+    see below).
 
 ## Control endpoint
 
@@ -150,7 +171,9 @@ password is needed. The journal, write-back, caches and change feed are the same
   verifier and the client sends the data again.
 - If the mount program stops, the folder stays mounted and programs using it wait (the mount is
   `hard`). Starting `remotessd-mount` again with the same `-cache` takes over the same port and the
-  folder carries on, with no lost saves. `umount <folder>` or SIGTERM to the program ends it cleanly.
+  folder carries on, with no lost saves. `umount <folder>`, ejecting the folder in Finder, or SIGTERM
+  to the program ends it cleanly: the program notices an unmount within about 2 seconds, finishes the
+  pending uploads (up to `-drain-timeout`) and exits.
 - Other computers' changes show within about a second: the NFS client keeps attributes for at most
   `-ttl` (1 s).
 - Locks (`flock`, `fcntl`) work between programs on this Mac only (`locallocks`), as on Linux.
@@ -161,7 +184,10 @@ password is needed. The journal, write-back, caches and change feed are the same
   and files in folders not opened, aren't read. Over NFS the mount can't tell which program reads, so
   it doesn't read ahead across a folder, and reads ahead in a file only once the file is read in order
   past its first 4 MB.
-- Limits: a file renamed while a program still has it open can't be written through the old name
-  any more (NFS file handles name a path). Uploads aren't prioritized per program, since an NFS server
-  doesn't see which program made a call. Finder keeps extended attributes in `._name` files, which are
+- File handles name a file by its inode number, not its path: a file renamed or moved with its folder
+  while a program has it open stays usable through the open file, as on a local disk. A handle becomes
+  stale only when its file is deleted or replaced by another file under its name (on this Mac or on
+  another computer).
+- Limits: uploads aren't prioritized per program, since an NFS server doesn't see which program made a
+  call. Finder keeps extended attributes in `._name` files, which are
   synced like other files.
