@@ -23,13 +23,13 @@ package main
 // reports them all), so other users' programs are refused by the client as well.
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -66,6 +66,7 @@ type nfsFS struct {
 	rd   map[string]*nfsOpen // files open for reading, by path: one handle across READ calls, so
 	// the node sees sequential reads as such
 	trace func(p string, off int64, n int) // with REMOTESSD_NFS_TRACE: what clients read, per file
+	ids   *nfsIDs
 }
 
 type nfsOpen struct {
@@ -76,7 +77,7 @@ type nfsOpen struct {
 
 func newNFSFS(f *FS, ttl time.Duration) *nfsFS {
 	raw := fs.NewNodeFS(f.root, &fs.Options{EntryTimeout: &ttl, AttrTimeout: &ttl, NullPermissions: true, UID: f.uid, GID: f.gid})
-	x := &nfsFS{f: f, raw: raw, open: map[string]*nfsOpen{}, rd: map[string]*nfsOpen{}}
+	x := &nfsFS{f: f, raw: raw, open: map[string]*nfsOpen{}, rd: map[string]*nfsOpen{}, ids: newNFSIDs()}
 	go x.reap()
 	return x
 }
@@ -102,7 +103,7 @@ func (x *nfsFS) walk(p string) (uint64, fuse.Attr, error) {
 		st := x.raw.GetAttr(nil, &fuse.GetAttrIn{InHeader: x.hdr(1)}, &out)
 		return 1, out.Attr, errOf(st)
 	}
-	id, attr := uint64(1), fuse.Attr{}
+	id, attr, dir := uint64(1), fuse.Attr{}, uint64(nfsRootID)
 	for _, name := range strings.Split(p[1:], "/") {
 		var out fuse.EntryOut
 		h := x.hdr(id)
@@ -113,17 +114,24 @@ func (x *nfsFS) walk(p string) (uint64, fuse.Attr, error) {
 			return 0, attr, syscall.ENOENT
 		}
 		id, attr = out.NodeId, out.Attr
+		x.ids.note(attr.Ino, dir, name)
+		dir = attr.Ino
 	}
 	return id, attr, nil
 }
 
-func (x *nfsFS) parent(p string) (uint64, string, error) {
+// parent returns the node id and file id of p's folder, and p's last name.
+func (x *nfsFS) parent(p string) (uint64, uint64, string, error) {
 	p = clean(p)
 	id, a, err := x.walk(path.Dir(p))
 	if err == nil && a.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		err = syscall.ENOTDIR
 	}
-	return id, path.Base(p), err
+	ino := a.Ino
+	if id == 1 {
+		ino = nfsRootID
+	}
+	return id, ino, path.Base(p), err
 }
 
 // release closes the files open for writing at p or below it, so a rename or delete acts on what
@@ -245,7 +253,7 @@ func (x *nfsFS) OpenFile(p string, flag int, perm os.FileMode) (billy.File, erro
 		return nil, os.ErrExist
 	}
 	if err == syscall.ENOENT && flag&os.O_CREATE != 0 {
-		pid, name, err := x.parent(p)
+		pid, _, name, err := x.parent(p)
 		if err != nil {
 			return nil, err
 		}
@@ -321,15 +329,27 @@ func (x *nfsFS) Lstat(p string) (os.FileInfo, error) {
 func (x *nfsFS) Rename(from, to string) error {
 	x.release(from)
 	x.release(to)
-	fp, fname, err := x.parent(from)
+	fp, _, fname, err := x.parent(from)
 	if err != nil {
 		return err
 	}
-	tp, tname, err := x.parent(to)
+	tp, tdir, tname, err := x.parent(to)
 	if err != nil {
 		return err
 	}
-	return errOf(x.raw.Rename(nil, &fuse.RenameIn{InHeader: x.hdr(fp), Newdir: tp}, fname, tname))
+	_, moved, merr := x.walk(from)
+	_, over, oerr := x.walk(to)
+	if err := errOf(x.raw.Rename(nil, &fuse.RenameIn{InHeader: x.hdr(fp), Newdir: tp}, fname, tname)); err != nil {
+		return err
+	}
+	// The client keeps using the handles it has for the moved entry and everything under it.
+	if oerr == nil && (merr != nil || over.Ino != moved.Ino) {
+		x.ids.forget(over.Ino)
+	}
+	if merr == nil {
+		x.ids.note(moved.Ino, tdir, tname)
+	}
+	return nil
 }
 
 func (x *nfsFS) Remove(p string) error {
@@ -338,15 +358,20 @@ func (x *nfsFS) Remove(p string) error {
 	if err != nil {
 		return err
 	}
-	pid, name, err := x.parent(p)
+	pid, _, name, err := x.parent(p)
 	if err != nil {
 		return err
 	}
 	h := x.hdr(pid)
 	if a.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-		return errOf(x.raw.Rmdir(nil, &h, name))
+		err = errOf(x.raw.Rmdir(nil, &h, name))
+	} else {
+		err = errOf(x.raw.Unlink(nil, &h, name))
 	}
-	return errOf(x.raw.Unlink(nil, &h, name))
+	if err == nil {
+		x.ids.forget(a.Ino)
+	}
+	return err
 }
 
 func (x *nfsFS) Join(elem ...string) string { return path.Join(elem...) }
@@ -402,7 +427,7 @@ func (x *nfsFS) MkdirAll(p string, perm os.FileMode) error {
 		}
 		return os.ErrExist
 	}
-	pid, name, err := x.parent(p)
+	pid, _, name, err := x.parent(p)
 	if err != nil {
 		return err
 	}
@@ -411,7 +436,7 @@ func (x *nfsFS) MkdirAll(p string, perm os.FileMode) error {
 }
 
 func (x *nfsFS) Symlink(target, link string) error {
-	pid, name, err := x.parent(link)
+	pid, _, name, err := x.parent(link)
 	if err != nil {
 		return err
 	}
@@ -575,15 +600,19 @@ func (i *nfsInfo) Sys() any {
 	return &nfsfile.FileInfo{Nlink: i.a.Nlink, UID: i.a.Uid, GID: i.a.Gid, Fileid: id}
 }
 
-// nfsHandler maps NFS file handles to paths. A short path is its own handle, so handles survive a
-// restart of this program (the client keeps using them); a long one is a hash recorded in a file
-// in the cache directory for the same reason.
+// nfsHandler maps NFS file handles to files. A handle names a file by its file id (the inode number
+// the server reports), never by its path, and every handle has the same small size:
+//   - a handle stays valid while the file is renamed, moved with its folder, or uploaded, as NFS
+//     clients expect; the file's current path comes from the id table (nfsIDs);
+//   - a handle of a file that was deleted, or replaced by another file under its name, is stale.
+//
+// Ids come from the inode numbers the node code keeps for a file through its upload (see newIno).
 type nfsHandler struct {
-	fs     *nfsFS
-	mu     sync.Mutex
-	hashes map[string]string
-	log    *os.File
-	sess   nfsSession
+	fs   *nfsFS
+	ids  *nfsIDs
+	sess nfsSession
+	// lookup returns the file id at a path (see nfsFS.walk); a test sets its own.
+	lookup func(p string) (uint64, error)
 }
 
 // nfsSession is what a mount session's handles and export path are made from. It is kept in the
@@ -691,21 +720,14 @@ func (s nfsSession) check(fh []byte) ([]byte, bool) {
 
 const nfsMACLen = 16
 
-func newNFSHandler(x *nfsFS, cacheDir string, sess nfsSession) *nfsHandler {
-	h := &nfsHandler{fs: x, hashes: map[string]string{}, sess: sess}
-	name := filepath.Join(cacheDir, "nfs-handles")
-	if f, err := os.Open(name); err == nil {
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
-		for sc.Scan() {
-			if k, v, ok := strings.Cut(sc.Text(), "\t"); ok {
-				h.hashes[k] = v
-			}
+func newNFSHandler(x *nfsFS, sess nfsSession) *nfsHandler {
+	return &nfsHandler{fs: x, ids: x.ids, sess: sess, lookup: func(p string) (uint64, error) {
+		id, a, err := x.walk(p)
+		if id == 1 {
+			return nfsRootID, err
 		}
-		f.Close()
-	}
-	h.log, _ = os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	return h
+		return a.Ino, err
+	}}
 }
 
 func (h *nfsHandler) Mount(_ context.Context, _ net.Conn, r nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
@@ -731,46 +753,45 @@ func (h *nfsHandler) FSStat(_ context.Context, _ billy.Filesystem, s *nfs.FSStat
 	return nil
 }
 
-// A handle is a payload and its HMAC (nfsMACLen bytes); NFSv3 allows 64 bytes in all.
+// A handle is 'i', three zero bytes and the file id (12 bytes), then its HMAC (nfsMACLen bytes):
+// 28 bytes, a multiple of 4 (the XDR decoder in go-nfs does not skip opaque padding).
+const nfsHandleLen = 12 + nfsMACLen
+
+func (h *nfsHandler) handle(id uint64) []byte {
+	b := make([]byte, 12, nfsHandleLen)
+	b[0] = 'i'
+	binary.BigEndian.PutUint64(b[4:], id)
+	return h.sess.sign(b)
+}
+
 func (h *nfsHandler) ToHandle(_ billy.Filesystem, parts []string) []byte {
-	p := clean(strings.Join(parts, "/"))
-	// Lengths are multiples of 4: the XDR decoder in go-nfs does not skip opaque padding.
-	if len(p) <= 64-nfsMACLen-4 {
-		b := append([]byte{'p'}, p...)
-		return h.sess.sign(append(b, make([]byte, (4-len(b)%4)%4)...))
+	id, err := h.lookup(clean(strings.Join(parts, "/")))
+	if err != nil {
+		id = 0 // gone already: a handle that never resolves
 	}
-	sum := sha256.Sum256([]byte(p))
-	k := hex.EncodeToString(sum[:16])
-	h.mu.Lock()
-	if _, ok := h.hashes[k]; !ok {
-		h.hashes[k] = p
-		if h.log != nil {
-			fmt.Fprintf(h.log, "%s\t%s\n", k, p)
-		}
-	}
-	h.mu.Unlock()
-	return h.sess.sign(append([]byte{'h', 0, 0, 0}, sum[:16]...))
+	return h.handle(id)
 }
 
 func (h *nfsHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
-	fh, ok := h.sess.check(fh)
-	if !ok || len(fh) < 2 {
-		return nil, nil, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
+	stale := &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
+	b, ok := h.sess.check(fh)
+	if !ok || len(fh) != nfsHandleLen || b[0] != 'i' {
+		return nil, nil, stale
 	}
-	var p string
-	switch fh[0] {
-	case 'p':
-		p = strings.TrimRight(string(fh[1:]), "\x00")
-	case 'h':
-		h.mu.Lock()
-		p = h.hashes[hex.EncodeToString(fh[4:])]
-		h.mu.Unlock()
-	}
-	if p == "" {
-		return nil, nil, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
-	}
-	if p == "/" {
+	id := binary.BigEndian.Uint64(b[4:])
+	if id == nfsRootID {
 		return h.fs, []string{}, nil
+	}
+	p, ok := h.ids.path(id)
+	if !ok {
+		return nil, nil, stale
+	}
+	// The table may be behind a change made on another computer (seen through the change feed):
+	// the name may be gone or name another file now. Other errors (the drive unreachable) are left
+	// to the operation itself.
+	got, err := h.lookup(p)
+	if (err == nil && got != id) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, nil, stale
 	}
 	return h.fs, strings.Split(p[1:], "/"), nil
 }
@@ -812,7 +833,16 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	default:
 		nfs.Log.SetLevel(nfs.TraceLevel)
 	}
-	srv := &nfs.Server{Handler: newNFSHandler(x, cacheDir, sess), Authorize: sess.authorize}
+	idFile := filepath.Join(cacheDir, "nfs-ids")
+	os.Remove(filepath.Join(cacheDir, "nfs-handles")) // path-based handles of older versions
+	if mounted && ok {
+		x.ids.load(idFile)
+	}
+	if err := x.ids.open(idFile); err != nil {
+		ln.Close()
+		return nil, nil, err
+	}
+	srv := &nfs.Server{Handler: newNFSHandler(x, sess), Authorize: sess.authorize}
 	done := make(chan struct{})
 	go func() { log.Printf("nfs server: %v", srv.Serve(ownerListener{ln, f.uid})); close(done) }()
 
@@ -835,16 +865,45 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 			return nil, nil, fmt.Errorf("mount_nfs: %v: %s", e, strings.TrimSpace(string(out)))
 		}
 	}
+	var stop sync.Once
 	unmount = func() error {
 		x.release("/")
 		// Already unmounted (by the app or the user) is fine.
 		if out, e := exec.Command("/sbin/umount", mnt).CombinedOutput(); e != nil && nfsMounted(mnt) {
 			return fmt.Errorf("umount: %v: %s", e, strings.TrimSpace(string(out)))
 		}
-		ln.Close()
+		stop.Do(func() { ln.Close() })
 		return nil
 	}
+	// An unmount from outside (umount, Finder's eject) tells this server nothing: watch the mount
+	// table, and end as after a signal, so the journal is drained and the program exits.
+	go func() {
+		dir := resolvedMount(mnt)
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+			}
+			if !mountedAt(dir) {
+				log.Printf("%s was unmounted", mnt)
+				x.release("/")
+				stop.Do(func() { ln.Close() })
+				return
+			}
+		}
+	}()
 	return unmount, func() { <-done; x.release("/") }, nil
+}
+
+// resolvedMount returns the path of mnt as the mount table names it (/var is /private/var on a
+// Mac); only the parent is resolved, not the mount itself.
+func resolvedMount(mnt string) string {
+	abs, _ := filepath.Abs(mnt)
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		abs = filepath.Join(dir, filepath.Base(abs))
+	}
+	return abs
 }
 
 // traceReads logs, every 10 seconds, how many bytes clients read from each file and the furthest
@@ -882,11 +941,7 @@ func nfsMounted(mnt string) bool {
 	if err != nil {
 		return false
 	}
-	abs, _ := filepath.Abs(mnt)
-	// The mount table names the real path (/var is /private/var); resolve the parent, not the mount.
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		abs = filepath.Join(dir, filepath.Base(abs))
-	}
+	abs := resolvedMount(mnt)
 	for _, l := range strings.Split(string(out), "\n") {
 		if strings.Contains(l, " on "+abs+" (") {
 			return true

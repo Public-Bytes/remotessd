@@ -26,3 +26,17 @@ func peerUID(lport, fport int) (uint32, bool) {
 	}
 	return 0, false
 }
+
+// mountedAt reports whether an NFS file system is mounted at dir (a resolved path).
+func mountedAt(dir string) bool {
+	b, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		return true // unknown: assume still mounted
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if x := strings.Fields(l); len(x) > 2 && x[1] == dir && strings.HasPrefix(x[2], "nfs") {
+			return true
+		}
+	}
+	return false
+}

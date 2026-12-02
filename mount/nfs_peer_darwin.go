@@ -38,3 +38,23 @@ func peerUID(lport, fport int) (uint32, bool) {
 	}
 	return 0, false
 }
+
+// mountedAt reports whether an NFS file system is mounted at dir (a resolved path), from the
+// kernel's mount table without asking any file server.
+func mountedAt(dir string) bool {
+	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil || n <= 0 {
+		return true // unknown: assume still mounted
+	}
+	buf := make([]unix.Statfs_t, n+8)
+	n, err = unix.Getfsstat(buf, unix.MNT_NOWAIT)
+	if err != nil {
+		return true
+	}
+	for _, s := range buf[:n] {
+		if unix.ByteSliceToString(s.Mntonname[:]) == dir && unix.ByteSliceToString(s.Fstypename[:]) == "nfs" {
+			return true
+		}
+	}
+	return false
+}

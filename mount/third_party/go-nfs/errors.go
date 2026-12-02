@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"syscall"
+
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
 // RPCError provides the error interface for errors thrown by
@@ -246,3 +249,81 @@ func statusFromWriteError(err error) NFSStatus {
 	}
 	return NFSStatusIO
 }
+
+// errnoStatus is the NFS status for an errno the file system returned.
+var errnoStatus = map[syscall.Errno]NFSStatus{
+	syscall.EPERM:        NFSStatusPerm,
+	syscall.ENOENT:       NFSStatusNoEnt,
+	syscall.EIO:          NFSStatusIO,
+	syscall.ENXIO:        NFSStatusNXIO,
+	syscall.EACCES:       NFSStatusAccess,
+	syscall.EEXIST:       NFSStatusExist,
+	syscall.EXDEV:        NFSStatusXDev,
+	syscall.ENODEV:       NFSStatusNoDev,
+	syscall.ENOTDIR:      NFSStatusNotDir,
+	syscall.EISDIR:       NFSStatusIsDir,
+	syscall.EINVAL:       NFSStatusInval,
+	syscall.EFBIG:        NFSStatusFBig,
+	syscall.ENOSPC:       NFSStatusNoSPC,
+	syscall.EROFS:        NFSStatusROFS,
+	syscall.ENAMETOOLONG: NFSStatusNameTooLong,
+	syscall.ENOTEMPTY:    NFSStatusNotEmpty,
+	syscall.EDQUOT:       NFSStatusDQuot,
+	syscall.ESTALE:       NFSStatusStale,
+	syscall.ENOTSUP:      NFSStatusNotSupp,
+}
+
+// refineStatus gives an error the status of the errno it carries when a handler answered with a
+// generic one (an I/O error, access denied, a server fault, or a plain error, which would go out as
+// an RPC system error), so that for example rmdir of a folder that is not empty fails with
+// ENOTEMPTY rather than EIO.
+func refineStatus(err error) error {
+	if err == nil {
+		return nil
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return err
+	}
+	st, ok := errnoStatus[errno]
+	if !ok {
+		return err
+	}
+	var se *NFSStatusError
+	if errors.As(err, &se) {
+		switch se.NFSStatus {
+		case NFSStatusIO, NFSStatusAccess, NFSStatusServerFault:
+		default:
+			return err
+		}
+	} else {
+		var re RPCError
+		if errors.As(err, &re) {
+			return err
+		}
+	}
+	return &NFSStatusError{st, err}
+}
+
+// readOpaque reads an XDR variable-length opaque (a file handle, a path) and its padding.
+// xdr.ReadOpaque from go-nfs-client does a single Read, which returns less than asked when the
+// request straddles the end of the connection's read buffer: the rest of the handle was left zero,
+// and the handle was refused as stale. That happened under load, e.g. git's parallel checkout.
+func readOpaque(r io.Reader) ([]byte, error) {
+	n, err := xdr.ReadUint32(r)
+	if err != nil {
+		return nil, err
+	}
+	if n > maxOpaque {
+		return nil, ErrInputInvalid
+	}
+	buf := make([]byte, (n+3)&^3)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// maxOpaque bounds what readOpaque allocates; the largest opaque in a request this server reads
+// this way is a path (MOUNT), well below it.
+const maxOpaque = 64 << 10

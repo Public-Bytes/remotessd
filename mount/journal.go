@@ -808,6 +808,9 @@ func (j *Journal) metaOf(r *jrec) *Meta {
 			r.Ino = newIno()
 		}
 		m.tmpIno = r.Ino
+		// A folder shown only because of pending entries under it keeps this number too: an NFS
+		// client takes a changed file id for a different folder.
+		dirInos.Store(r.Path, r.Ino)
 		return m
 	case "mvd":
 		var m Meta

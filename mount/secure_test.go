@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -109,34 +110,124 @@ func TestNFSAuthorize(t *testing.T) {
 }
 
 func TestNFSHandles(t *testing.T) {
-	h := &nfsHandler{hashes: map[string]string{}, sess: newNFSSession(501)}
-	for _, p := range []string{"/", "/a/b", "/" + strings.Repeat("long/", 30) + "x"} {
-		parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	// A fake tree: path -> file id.
+	tree := map[string]uint64{"/": nfsRootID, "/a": 10, "/a/b": 11, "/a/b/" + strings.Repeat("long", 60): 12}
+	newHandler := func(ids *nfsIDs) *nfsHandler {
+		return &nfsHandler{ids: ids, sess: newNFSSession(501), lookup: func(p string) (uint64, error) {
+			id, ok := tree[p]
+			if !ok {
+				return 0, syscall.ENOENT
+			}
+			// As nfsFS.walk does: each part of the path is noted.
+			dir, cur := uint64(nfsRootID), ""
+			for _, name := range strings.Split(p, "/")[1:] {
+				if name == "" {
+					break
+				}
+				cur += "/" + name
+				ids.note(tree[cur], dir, name)
+				dir = tree[cur]
+			}
+			return id, nil
+		}}
+	}
+	ids := newNFSIDs()
+	h := newHandler(ids)
+	split := func(p string) []string {
 		if p == "/" {
-			parts = nil
+			return nil
 		}
-		fh := h.ToHandle(nil, parts)
-		if len(fh) > 64 || len(fh)%4 != 0 {
+		return strings.Split(p[1:], "/")
+	}
+	from := func(fh []byte) (string, error) {
+		_, got, err := h.FromHandle(fh)
+		return "/" + strings.Join(got, "/"), err
+	}
+	hs := map[string][]byte{}
+	for p := range tree {
+		fh := h.ToHandle(nil, split(p))
+		if len(fh) != nfsHandleLen || len(fh) > 32 || len(fh)%4 != 0 {
 			t.Fatalf("%s: handle length %d", p, len(fh))
 		}
-		_, got, err := h.FromHandle(fh)
-		if err != nil || "/"+strings.Join(got, "/") != p {
+		if got, err := from(fh); err != nil || got != p {
 			t.Fatalf("%s: FromHandle = %v %v", p, got, err)
 		}
 		bad := bytes.Clone(fh)
 		bad[len(bad)-1] ^= 1
-		if _, _, err := h.FromHandle(bad); err == nil {
+		if _, err := from(bad); err == nil {
 			t.Fatalf("%s: a changed handle was accepted", p)
 		}
+		hs[p] = fh
 	}
-	// The old unsigned form, and a handle signed by another session, are refused.
-	forged := append([]byte{'p'}, "/etc"...)
-	if _, _, err := h.FromHandle(append(forged, 0, 0, 0)); err == nil {
+	// A rename of a folder: the old handles name the files at their new paths.
+	delete(tree, "/a")
+	delete(tree, "/a/b")
+	delete(tree, "/a/b/"+strings.Repeat("long", 60))
+	tree["/c"], tree["/c/b"], tree["/c/b/"+strings.Repeat("long", 60)] = 10, 11, 12
+	ids.note(10, nfsRootID, "c")
+	if got, err := from(hs["/a/b"]); err != nil || got != "/c/b" {
+		t.Fatalf("after rename: %v %v", got, err)
+	}
+	if got, err := from(hs["/a/b/"+strings.Repeat("long", 60)]); err != nil || got != "/c/b/"+strings.Repeat("long", 60) {
+		t.Fatalf("after rename: %v %v", got, err)
+	}
+	// Another file under the same name (a save that renamed a new file over it): the old handle is
+	// stale, the new file gets its own.
+	tree["/c/b"] = 13
+	if _, err := from(hs["/a/b"]); err == nil {
+		t.Fatal("handle of a replaced file accepted")
+	}
+	if got, err := from(h.ToHandle(nil, split("/c/b"))); err != nil || got != "/c/b" {
+		t.Fatalf("new file: %v %v", got, err)
+	}
+	// Gone.
+	delete(tree, "/c/b/"+strings.Repeat("long", 60))
+	if _, err := from(hs["/a/b/"+strings.Repeat("long", 60)]); err == nil {
+		t.Fatal("handle of a deleted file accepted")
+	}
+	// The old forms (path handles), unsigned handles and another session's handles are refused.
+	forged := append([]byte{'i', 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 10)
+	if _, err := from(append(forged, make([]byte, nfsMACLen)...)); err == nil {
 		t.Fatal("unsigned handle accepted")
 	}
-	other := &nfsHandler{hashes: map[string]string{}, sess: newNFSSession(501)}
-	if _, _, err := h.FromHandle(other.ToHandle(nil, []string{"a"})); err == nil {
+	if _, err := from(h.sess.sign(append([]byte{'p'}, "/c\x00"...))); err == nil {
+		t.Fatal("path handle accepted")
+	}
+	other := newHandler(newNFSIDs())
+	if _, err := from(other.ToHandle(nil, []string{"c"})); err == nil {
 		t.Fatal("another session's handle accepted")
+	}
+}
+
+func TestNFSIDsFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "nfs-ids")
+	a := newNFSIDs()
+	if err := a.open(f); err != nil {
+		t.Fatal(err)
+	}
+	a.note(10, nfsRootID, "dir")
+	a.note(11, 10, "odd name\n with \"quotes\"")
+	a.note(12, 10, "gone")
+	a.note(10, nfsRootID, "moved")
+	a.forget(12)
+	b := newNFSIDs()
+	b.load(f)
+	if p, ok := b.path(11); !ok || p != "/moved/odd name\n with \"quotes\"" {
+		t.Fatalf("reloaded path %q %v", p, ok)
+	}
+	if _, ok := b.path(12); ok {
+		t.Fatal("forgotten id came back")
+	}
+	if err := b.open(f); err != nil {
+		t.Fatal(err)
+	}
+	c := newNFSIDs()
+	c.load(f)
+	if len(c.loc) != 2 {
+		t.Fatalf("compacted table has %d entries", len(c.loc))
+	}
+	if st, _ := os.Stat(f); st.Mode().Perm() != 0o600 {
+		t.Fatalf("id file mode %v", st.Mode())
 	}
 }
 

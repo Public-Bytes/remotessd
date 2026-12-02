@@ -3229,6 +3229,9 @@ func (n *node) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn
 		return syscall.EFBIG
 	}
 	if hasSize {
+		// A truncate changes ctime even when the size stays the same (an NFS client sends
+		// SETATTR, so no kernel does it for us).
+		n.pendCtime = time.Now().UnixMilli()
 		if n.stage == nil {
 			if e := n.openStage(size == 0); e != 0 {
 				n.mu.Unlock()

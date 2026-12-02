@@ -128,7 +128,7 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
-	appError := handler(ctx, w, c.Server.Handler)
+	appError := refineStatus(handler(ctx, w, c.Server.Handler))
 	if drainErr := w.drain(ctx); drainErr != nil {
 		return drainErr
 	}
