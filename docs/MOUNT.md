@@ -122,7 +122,9 @@ creating a device node (`mknod` of a character or block device) is refused unles
 
 `remotessd-mount -status`, `-sync`, the CLI and the desktop app talk to a running mount through
 `control.sock`, a unix socket in the `-cache` directory, which the mount keeps at mode 0700. Only the
-user who runs the mount can reach it. `-stats host:port` serves it on TCP instead: then every request
+user who runs the mount can reach it. When the cache folder's path is too long for a socket (104 bytes on macOS, 108 on
+Linux), the socket is made in `/tmp/remotessd-<uid>-<hash>/` instead, a 0700 folder of that user's,
+and `status.json` in the cache folder names it. `-stats host:port` serves it on TCP instead: then every request
 needs `Authorization: Bearer <token>` with the token in `<cache>/control-token` (mode 0600, new at every
 start), and a `Host` header naming the loopback address and port, so a web page can't reach it through
 DNS rebinding.

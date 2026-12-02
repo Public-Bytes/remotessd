@@ -295,3 +295,11 @@ Updates on macOS only install over an app signed by the same team.
 a Linux machine with FUSE, under `xvfb-run`, or on a Mac (`APP_PATH=<path>/remoteSSD.app` tests a
 packaged build). It checks the window settings, the user agent, the bridge,
 sign-in creating the key, mounting, tray states while files upload, the tray menu, and the quit warning.
+
+`desktop/test/mac-smoke.mjs` is the same check of a packaged Mac app without its window, for a Mac whose
+screen is locked (`APP_PATH`, `APP`, `DRIVE_KEY`, `PLAYWRIGHT`, `NO_KEYRING=1`): the app's own helper,
+the control socket, the NFS server refusing another user's credentials, writes, renames and links,
+uploads, the menu, Login Items and quitting with an upload pending. `desktop/test/mac-update-feed.mjs`
+runs the packaged app against a local release host (`APP_PATH`, `FEED`: a `latest-mac.yml` with a
+newer version, signed with the release key) and checks that it downloads the update only when the
+feed's signature is good.
