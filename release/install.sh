@@ -96,8 +96,12 @@ main() {
 
   check_fuse
   say ""
-  say "next: sign in and mount your drive with the remotessd command-line tool:"
-  say "  npm install -g remotessd && remotessd login && remotessd mount"
+  app=${base%/releases}
+  login="remotessd login"
+  [ "$app" = https://app.remotessd.com ] || login="remotessd login --url $app"
+  say "next: you need a drive key. Sign in to the web app and create one under Agent keys: $app/keys"
+  say "then sign in with that key and mount your drive with the remotessd command-line tool (Node 20 or later):"
+  say "  npm install -g remotessd && $login && remotessd mount"
 }
 
 # verify_sig <file> <base64 signature file>: checks an ed25519 signature by RELEASE_KEY.

@@ -42,20 +42,44 @@ remotessd put PATH [FILE|-] [--if-unchanged V | --if-absent]
 remotessd mv SRC DST                           move or rename (atomic)
 remotessd rm [-r] PATH                         delete a file or folder
 remotessd mkdir [-p] PATH                      create a folder
-remotessd versions [--json] PATH               a file's saved versions, newest first
+remotessd versions [--json] [--limit N] [--before VID] PATH
+                                               a file's saved versions, newest first; --limit caps the
+                                               list, --before VID continues below an earlier page
 remotessd revert [--if-unchanged V] PATH VID   make an old version current again (saved as a new version)
 remotessd undelete PATH                        bring back a deleted file
 remotessd deleted [--json] [DIR]               files deleted in the last 30 days
 remotessd search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
+remotessd clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]
+                                               clone a Git repository into the drive, on the server
+remotessd clone-status [JOB] [--json]          a clone job's progress, or the recent jobs
 remotessd watch [--json]                       print changes as they happen
-remotessd help
+remotessd help                                 all commands; remotessd COMMAND --help for one
 ```
+
+## Clone a Git repository on the server
+
+`clone` asks the drive to fetch a repository and write its files itself, so nothing passes through your
+computer, which makes it the quick way to put a big repository on the drive.
+
+```sh
+remotessd clone https://github.com/user/project               # into /project; shows progress until done
+remotessd clone https://github.com/user/project /src/p --ref v2.0 --depth 0   # full history of tag v2.0
+remotessd clone https://github.com/user/private --token-stdin < token.txt      # a private repository
+remotessd clone https://github.com/user/project --no-wait --json              # print the job and return
+remotessd clone-status <job>                                   # state, phase and files done
+remotessd clone-status                                         # recent jobs (JSON)
+```
+
+`--depth` defaults to 1 (the latest commit only); `--depth 0` clones the full history. `--ref` takes a
+branch, tag or commit. The token is read from stdin so it never shows in the process list or shell history; the
+server keeps it only while the job runs. A clone counts operations like the writes it makes (see the pricing page); one that
+would not fit in what is left of the month's operations is refused before it starts.
 
 ## Mount the drive as a folder (Linux)
 
 ```sh
 remotessd mount                 # ~/remoteSSD; or remotessd mount /some/folder
-remotessd mount --status        # pending uploads, conflicts, last error
+remotessd mount --status        # pending uploads, conflicts, last error; "not mounted" (exit 3) if it isn't
 remotessd unmount               # waits until pending uploads are on the drive
 remotessd mount --enable        # mount now and at every login (systemd user service)
 remotessd mount --disable       # stop mounting at login
@@ -63,7 +87,7 @@ remotessd mount --disable       # stop mounting at login
 
 `mount` runs `remotessd-mount`, the native FUSE client, with the saved login. If it isn't on `PATH`
 (or named by `REMOTESSD_MOUNT_BIN`), it is downloaded from `REMOTESSD_RELEASES` (default
-`https://app.remotessd.com/releases`; https only), checked against the release's `SHA256SUMS`, which must
+`$REMOTESSD_URL/releases`, the release files of the service you logged in to; https only), checked against the release's `SHA256SUMS`, which must
 carry a valid signature by the remoteSSD release key built into the CLI, and installed in
 `REMOTESSD_INSTALL_DIR` (default `~/.local/bin`, or `/usr/local/bin` as root). FUSE 3 must be installed
 (`sudo apt-get install fuse3`). The cache and journal live in `~/.cache/remotessd/mount-<drive>`, and the
@@ -75,6 +99,9 @@ Safe update loop: `remotessd cat -v F > f 2> ver`, edit `f`, then
 `remotessd put F f --if-unchanged "$(cut -d' ' -f2 ver)"`; on exit code 4, read again and retry.
 
 ## History
+
+`versions` lists newest first. `--limit N` shows at most N versions; when older ones exist it says
+`(older versions exist: --before VID)` on stderr, and `--before VID` lists the ones older than VID.
 
 The drive keeps every saved version of a file for 30 days after it stops being current, including
 the content of deleted files.

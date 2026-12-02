@@ -81,8 +81,8 @@ b) You are Cursor: add to ~/.cursor/mcp.json (merge with what is there), then do
 c) Another app that can't keep a key in its settings (like claude.ai): tell the person to add a custom
    connector with MCP_URL (see the top of this file), then to turn off the key named AGENT_NAME at keys_url.
    Skip step 6 and stop.
-d) You can run Node 22 or later: the CLI, with nothing saved to disk. Put the three settings on each
-   command, because your shell may not keep exported variables:
+d) You can run Node 20 or later: the CLI, with nothing saved to disk (only `remotessd watch` needs
+   Node 22). Put the three settings on each command, because your shell may not keep exported variables:
 
        REMOTESSD_URL=API_URL REMOTESSD_DRIVE=DRIVE REMOTESSD_KEY=KEY npx -y remotessd ls /
 

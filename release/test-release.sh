@@ -86,10 +86,19 @@ env REMOTESSD_RELEASES=http://example.com REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT
 ok $(( $? == 0 )) "install.sh refuses a plain-http release host"
 grep -q "must be an https:// URL" "$T/inst.log"; ok $? "the refusal names https"
 
+clienv() { env -u REMOTESSD_MOUNT_BIN HOME=$T/home XDG_CACHE_HOME=$T/home/.cache PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
+  REMOTESSD_KEY=rssd_test REMOTESSD_URL=https://example.com REMOTESSD_INSTALL_DIR=$T/bin "$@"; }
+rm -rf "$T/bin"
+clienv REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB node "$ROOT/cli/remotessd.mjs" mount --status "$T/mnt" > "$T/cli.log" 2>&1
+[ $? -eq 3 ] && grep -q "not mounted" "$T/cli.log" && [ ! -e "$T/bin/remotessd-mount" ]; ok $? "CLI mount --status says not mounted and downloads nothing"
+
 if command -v fusermount3 >/dev/null && [ -e /dev/fuse ]; then
-  cli() { rm -rf "$T/bin"; env -u REMOTESSD_MOUNT_BIN HOME=$T/home XDG_CACHE_HOME=$T/home/.cache PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
-    REMOTESSD_KEY=rssd_test REMOTESSD_URL=https://example.com REMOTESSD_INSTALL_DIR=$T/bin "$@" node "$ROOT/cli/remotessd.mjs" mount --status > "$T/cli.log" 2>&1; }
-  cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; grep -q "remotessd-mount 9.9.9 -status" "$T/cli.log"; ok $? "CLI installs a signed release and runs it"
+  # The fake remotessd-mount prints its arguments and exits, so a foreground mount ends at once.
+  cli() { rm -rf "$T/bin"; clienv "$@" node "$ROOT/cli/remotessd.mjs" mount --foreground "$T/mnt" > "$T/cli.log" 2>&1; }
+  cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; grep -q "remotessd-mount 9.9.9 -drive" "$T/cli.log"; ok $? "CLI installs a signed release and runs it"
+  ln -s . "$T/serve/releases"
+  cli REMOTESSD_URL=$BASE REMOTESSD_RELEASE_KEY=$PUB; grep -q "from $BASE/releases" "$T/cli.log" && grep -q "remotessd-mount 9.9.9 -drive" "$T/cli.log"; ok $? "CLI downloads from the logged-in URL's /releases by default"
+  rm "$T/serve/releases"
   cli REMOTESSD_RELEASES=$BASE; ok $(( $? == 0 )) "CLI refuses a release signed by another key"
   grep -q "not signed by the remoteSSD release key" "$T/cli.log" && [ ! -e "$T/bin/remotessd-mount" ]; ok $? "CLI says why and installs nothing"
   serve "$T/evil"

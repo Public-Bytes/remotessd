@@ -9,12 +9,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
-const DEFAULT_RELEASES = "https://app.remotessd.com/releases";
 // Public half of the release signing key (ed25519, base64 SPKI; release/release-key.pub). mount/latest and SHA256SUMS are
 // trusted only with a valid signature by it (release/sign.mjs).
 const RELEASE_KEY = "MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=";
@@ -62,7 +61,7 @@ Usage: remotessd <command> [options]
 Settings come from ~/.config/remotessd/config.json (written by login), overridden by
 REMOTESSD_URL, REMOTESSD_DRIVE and REMOTESSD_KEY. The URL defaults to ${DEFAULT_URL} and the
 drive to "-" (the drive the key belongs to). Agents: see https://remotessd.com/join.txt
-mount downloads remotessd-mount from REMOTESSD_RELEASES (default ${DEFAULT_RELEASES}) unless it
+mount downloads remotessd-mount from REMOTESSD_RELEASES (default: the URL above + /releases) unless it
 is on PATH or REMOTESSD_MOUNT_BIN names it, into REMOTESSD_INSTALL_DIR (default ~/.local/bin,
 or /usr/local/bin as root).
 
@@ -246,10 +245,10 @@ const cmds = {
     const cur = loadCfg();
     const cfg = { url: (opts.url || cur.url).replace(/\/+$/, ""), drive: opts.drive || cur.drive, key: opts.key || "" };
     if (!cfg.key) {
-      if (process.stdin.isTTY) process.stderr.write("Paste the drive key and press Enter: ");
+      if (process.stdin.isTTY) process.stderr.write(`Create a key in the web app under Agent keys (${cfg.url}/keys), then paste it here and press Enter: `);
       cfg.key = (await readStdin()).toString().trim().split("\n")[0].trim();
     }
-    if (!cfg.key) throw new Fail(EXIT.USAGE, "no key given");
+    if (!cfg.key) throw new Fail(EXIT.USAGE, `no key given. Create one in the web app under Agent keys (${cfg.url}/keys), then run "remotessd login" and paste it`);
     await client(cfg).json("stat", { path: "/" }, {}, "/");
     mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
     writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
@@ -485,14 +484,14 @@ function clearStale(dir) {
 
 // Finds remotessd-mount, or downloads it from the release host and checks it against SHA256SUMS
 // (the same steps as install.sh).
-async function mountBin() {
+async function mountBin(cfg) {
   const env = process.env.REMOTESSD_MOUNT_BIN;
   if (env) { if (!existsSync(env)) throw new Fail(EXIT.USAGE, `REMOTESSD_MOUNT_BIN: ${env} not found`); return env; }
   const found = which("remotessd-mount");
   if (found) return found;
   const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
   if (!arch) throw new Fail(EXIT.ERROR, `no remotessd-mount build for ${process.arch}`);
-  const base = (process.env.REMOTESSD_RELEASES || DEFAULT_RELEASES).replace(/\/+$/, "");
+  const base = (process.env.REMOTESSD_RELEASES || `${cfg.url}/releases`).replace(/\/+$/, "");
   // https only (plain http just to this computer, for a local test host), redirects included.
   const okUrl = (u) => { try { const x = new URL(u); return x.protocol === "https:" || (x.protocol === "http:" && ["127.0.0.1", "localhost"].includes(x.hostname)); } catch { return false; } };
   if (!okUrl(base)) throw new Fail(EXIT.USAGE, `REMOTESSD_RELEASES must be an https:// URL`);
@@ -590,14 +589,19 @@ const mountCmds = {
       systemctl("daemon-reload");
       return void process.stderr.write("the drive is no longer mounted at login\n");
     }
-    fuseCheck();
     if (!cfg.key) throw new Fail(EXIT.USAGE, "not logged in: run `remotessd login` first");
     const p = mountPaths(cfg, pos[0]);
     if (opts.status) {
-      const r = run(await mountBin(), ["-status", "-cache", p.cache], { stdio: "inherit" });
+      // Never downloads anything: with no mount there is nothing to ask, and a mounted drive has its program.
+      const bin = process.env.REMOTESSD_MOUNT_BIN || which("remotessd-mount");
+      const pid = mountPid(p.cache), alive = pid > 0 && (() => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } })();
+      if (!isMounted(p.dir) && !alive) { out(`not mounted (${p.dir})\n`); process.exitCode = EXIT.NOTFOUND; return; }
+      if (!bin) { out(`mounted at ${p.dir}\n`); return; }
+      const r = run(bin, ["-status", "-cache", p.cache], { stdio: "inherit" });
       process.exitCode = r.status ?? EXIT.ERROR; return;
     }
-    const bin = await mountBin();
+    fuseCheck();
+    const bin = await mountBin(cfg);
     if (opts.enable) {
       if (isMounted(p.dir) && !unitActive()) await mountCmds.unmount([p.dir], cfg);
       const dir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd/user");
@@ -661,12 +665,27 @@ const mountCmds = {
 };
 mountCmds.umount = mountCmds.unmount;
 
+// The usage lines of one command (and their continuation lines) from HELP.
+function commandHelp(cmd) {
+  const name = cmd === "umount" ? "unmount" : cmd;
+  const lines = HELP.split("\n"), picked = [];
+  let on = false;
+  for (const l of lines) {
+    if (/^ {2}\S/.test(l)) on = l.slice(2).split(" ")[0] === name;
+    else if (!/^ {3,}\S/.test(l)) on = false;
+    if (on) picked.push(l);
+  }
+  return `Usage: remotessd ${name} ...\n\n${picked.join("\n")}\n\nAll commands: remotessd help`;
+}
+
 async function main() {
   const [cmd, ...argv] = process.argv.slice(2);
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { out(HELP + "\n"); return; }
   if (cmd === "--version" || cmd === "version") { out(VERSION + "\n"); return; }
   const fn = cmds[cmd];
   if (!fn && !mountCmds[cmd]) throw new Fail(EXIT.USAGE, `unknown command "${cmd}"; run remotessd help`);
+  const flags = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  if (flags.includes("--help") || flags.includes("-h")) { out(commandHelp(cmd) + "\n"); return; }
   if (cmd === "login") return fn(argv);
   if (mountCmds[cmd]) return mountCmds[cmd](argv, loadCfg());
   const cfg = loadCfg();
