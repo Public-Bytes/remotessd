@@ -13,6 +13,8 @@ export function Connect() {
   const url = cfg.data?.apiUrl || location.origin;
   const mcp = cfg.data?.mcpUrl || "https://mcp.remotessd.com/mcp";
   const KEY = "rssd_your_agent_key";
+  // The CLI talks to app.remotessd.com unless told otherwise.
+  const login = url.replace(/\/+$/, "") === "https://app.remotessd.com" ? "" : ` --url ${url}`;
 
   return (
     <div className="page">
@@ -23,15 +25,21 @@ export function Connect() {
       {tab === "Mount" && (
         <div className="stack">
           <section className="card stack">
-            <h2>Linux</h2>
-            <p className="muted small">The drive appears as a normal folder. Reads are cached on your disk, and changes from others show up live. Needs FUSE 3 (<code>sudo apt install fuse3</code>).</p>
-            <Snippet code={`export DRIVE_URL=${url}\nexport DRIVE_KEY=${KEY}\nmkdir -p ~/remoteSSD\nremotessd-mount -drive ${drv} -mount ~/remoteSSD`} />
-            <p className="tiny">Unmount with <code>fusermount3 -u ~/remoteSSD</code>.</p>
+            <h2>Mac</h2>
+            <ol className="steps small">
+              <li><a href="https://remotessd.com/download">Download the remoteSSD app</a> (macOS 26 or later).</li>
+              <li>Open it and sign in with {session.email || "your email"}.</li>
+              <li>Your drive appears at <code>~/remoteSSD</code> and in Finder.</li>
+            </ol>
+            <p className="tiny">To mount it whenever you log in, turn on Start at login in the remoteSSD menu bar icon.</p>
           </section>
           <section className="card stack">
-            <h2>Mac</h2>
-            <p className="muted small">Install the remoteSSD app, open it and sign in with {session.email || "your email"}. Turn the drive on once in System Settings › General › Login Items &amp; Extensions. It then shows under Locations in Finder and mounts again after a restart.</p>
-            <p className="tiny">The Mac app (macOS 26 and later) is not released yet. Until then, use an agent key with the CLI, MCP or Python below.</p>
+            <h2>Linux</h2>
+            <p className="muted small">The drive appears as a normal folder at <code>~/remoteSSD</code>. Reads are cached on your disk, and changes from others show up live. Needs Node 22 or later and FUSE 3 (<code>sudo apt install fuse3</code>).</p>
+            <Snippet code={`npm install -g remotessd\nremotessd login${login}   # paste ${KEY} when asked\nremotessd mount`} />
+            <p className="muted small">Create the key in <Link to="/keys">Agent keys</Link>; <code>remotessd login</code> also reads it from stdin. <code>remotessd mount</code> installs the mount program the first time. To mount the drive again at every login:</p>
+            <Snippet code="remotessd mount --enable" />
+            <p className="tiny">Or install the mount program on its own with <code>curl -fsSL https://remotessd.com/install.sh | sh</code>. Unmount with <code>remotessd unmount</code>; <code>remotessd mount --status</code> shows pending uploads.</p>
           </section>
         </div>
       )}
@@ -46,7 +54,7 @@ export function Connect() {
           </section>
           <section className="card stack">
             <h2>Claude Code</h2>
-            <p className="muted small">Sign in through the browser once (run <code>/mcp</code>, pick remotessd, choose Authenticate):</p>
+            <p className="muted small">Sign in through the browser once (run <code>/mcp</code>, pick <code>remotessd</code>, choose Authenticate):</p>
             <Snippet code={`claude mcp add --transport http remotessd ${mcp}`} />
             <p className="muted small">Or with an agent key (no browser, good for servers and CI):</p>
             <Snippet code={`claude mcp add --transport http remotessd ${mcp} \\\n  --header "Authorization: Bearer ${KEY}"`} />
@@ -62,9 +70,9 @@ export function Connect() {
 
       {tab === "CLI" && (
         <section className="card stack">
-          <h2>remotessd command line</h2>
+          <h2>remoteSSD command line</h2>
           <p className="muted small">Needs Node 22 or later. Commands work like their Unix namesakes; drive paths in <code>cp</code> start with <code>:</code>.</p>
-          <Snippet code={`npm install -g remotessd\nremotessd login --url ${url} --drive ${drv}   # paste ${KEY} when asked`} />
+          <Snippet code={`npm install -g remotessd\nremotessd login${login}   # paste ${KEY} when asked`} />
           <Snippet code={`remotessd ls -l /\nremotessd cp ./report.pdf :/reports/report.pdf\nremotessd cat /notes.md\nremotessd search TODO --path /src\nremotessd watch`} />
           <p className="tiny">Or set REMOTESSD_URL={url}, REMOTESSD_DRIVE={drv} and REMOTESSD_KEY in the environment.</p>
         </section>

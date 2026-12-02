@@ -1,14 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { inShell, openExternal } from "../shell";
 import { Icon, fmtNum, toast, useAsync } from "../ui";
-
-// Plans as shown to people. Limits come from the server; prices are set in Stripe (worker/billing/stripe-setup.mjs).
-const PLANS = [
-  { id: "free", name: "Free", price: "$0", per: "", ops: 1_000_000, storage: "10 GB", blurb: "Try it with one drive." },
-  { id: "personal", name: "Personal", price: "$15", per: "/ month", ops: 10_000_000, storage: "500 GB", blurb: "For one person and their agents." },
-  { id: "team", name: "Team", price: "$40", per: "/ seat / month", ops: 20_000_000, storage: "1 TB", blurb: "Per seat, for teams sharing a drive.", perSeat: true },
-];
+import { PLANS, paidPlan } from "../plans";
 
 // Checkout and the billing portal are Stripe pages. In the shells they open in the system browser; in a
 // browser they open in this tab and come back to /billing.
@@ -28,11 +22,24 @@ export function BillingPage() {
   const routesMissing = unavailable(b.error);
   const cantPay = routesMissing || payDown || cfg.data?.billing === false;
   const current = b.data?.plan || usage.data?.plan || "free";
+  // ?plan=personal|team, from the website's pricing: start that checkout, or point at the plan.
+  const [wanted, setWanted] = useState(() => paidPlan(new URLSearchParams(location.search).get("plan")));
+  const seatsRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { // back from Stripe Checkout
     const q = new URLSearchParams(location.search);
     if (q.get("ok")) { toast("Thanks! Your plan updates in a few seconds."); history.replaceState(null, "", "/billing"); setTimeout(b.reload, 4000); }
   }, []);
+
+  useEffect(() => {
+    if (!wanted || (!b.data && !b.error) || (!cfg.data && !cfg.error)) return;
+    history.replaceState(null, "", "/billing");
+    const p = PLANS.find((x) => x.id === wanted)!;
+    if (current === wanted) { toast(`You're already on ${p.name}.`); setWanted(null); }
+    else if (cantPay || current !== "free") document.getElementById("plan-" + wanted)?.scrollIntoView({ block: "center" });
+    else if (!p.perSeat) { setWanted(null); act(p.id, () => api.checkout(p.id, 1)); }
+    else { seatsRef.current?.scrollIntoView({ block: "center" }); seatsRef.current?.focus(); }
+  }, [wanted, b.data, b.error, cfg.data, cfg.error]);
 
   const act = async (what: string, f: () => Promise<{ url: string }>) => {
     setWorking(what); setErr(null);
@@ -73,15 +80,20 @@ export function BillingPage() {
         </div>
       )}
       {err && <div className="notice err">{err}</div>}
+      {wanted === "team" && current === "free" && !cantPay && <div className="notice">Choose how many seats you need, then click Upgrade to Team.</div>}
       <div className="plans">
         {PLANS.map((p) => (
-          <div key={p.id} className={"plan" + (current === p.id ? " cur" : "")}>
+          <div key={p.id} id={"plan-" + p.id} className={"plan" + (current === p.id ? " cur" : wanted === p.id ? " want" : "")}>
             <div className="row"><h2 className="grow">{p.name}</h2>{current === p.id && <span className="pill ok">Current</span>}</div>
             <div><span className="price">{p.price}</span> <span className="muted small">{p.per}</span></div>
             <div className="small muted">{p.blurb}</div>
-            <div className="small">{fmtNum(p.ops)} operations a month{p.perSeat ? " per seat" : ""}<br />{p.storage} storage{p.perSeat ? " per seat" : ""}</div>
+            <div className="plan-gets">
+              <div><b>{p.storage}</b> storage{p.perSeat ? " per seat" : ""}</div>
+              <div>About <b>{p.saves}</b> saves a month{p.perSeat ? " per seat" : ""}</div>
+            </div>
+            <div className="tiny">{fmtNum(p.ops)} operations a month{p.perSeat ? " per seat" : ""}</div>
             {p.perSeat && current !== p.id && !cantPay && (
-              <label className="field">Seats<input type="number" min={1} max={1000} value={seats} onChange={(e) => setSeats(Math.max(1, Math.round(Number(e.target.value)) || 1))} /></label>
+              <label className="field">Seats<input ref={seatsRef} type="number" min={1} max={1000} value={seats} onChange={(e) => setSeats(Math.max(1, Math.round(Number(e.target.value)) || 1))} /></label>
             )}
             {p.id !== "free" && current !== p.id && (
               b.data?.canManage && current !== "free"
@@ -93,6 +105,7 @@ export function BillingPage() {
           </div>
         ))}
       </div>
+      <p className="tiny">A save is a small change to an existing file, kept with its history; each costs about 13 operations. Stats, listings and small reads are 1 operation each, and reads answered from a mounted drive's local cache are free.</p>
     </div>
   );
 }

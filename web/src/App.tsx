@@ -9,6 +9,7 @@ import { Connect } from "./screens/Connect";
 import { UsagePage } from "./screens/Usage";
 import { BillingPage } from "./screens/Billing";
 import { Account } from "./screens/Account";
+import { takePlanIntent } from "./plans";
 
 declare const __BUILD_ID__: string;
 export const BUILD_ID = __BUILD_ID__;
@@ -69,6 +70,8 @@ export function App() {
     setSignedOutHandler(() => { setSignedIn(false); navigate("/signin", true); });
     return () => window.removeEventListener("popstate", pop);
   }, []);
+  // A plan picked on the website: once signed in, continue on Billing, which starts its checkout.
+  useEffect(() => { const p = signedIn && takePlanIntent(); if (p) navigate(`/billing?plan=${p}`, true); }, [signedIn]);
   useEffect(() => { setDrawer(false); window.scrollTo(0, 0); }, [path.split("/")[1]]);
 
   // Agent sign-up approval: opened from the emailed link, signed in or not (see screens/Join.tsx).

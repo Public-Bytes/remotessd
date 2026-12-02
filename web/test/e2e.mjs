@@ -367,12 +367,29 @@ async function run(combo) {
   check(t("billing 404 shows 'not available'"), (await page.getByRole("button", { name: /Upgrade to/ }).first().isDisabled()));
   await shot("11b-billing-404");
   await page.unroute("**/api/billing");
+  // ---- ?plan= from the website: Team points at the seats field; Personal goes straight to checkout
+  await page.goto(APP + "/?plan=team");
+  await page.getByRole("heading", { level: 1, name: "Billing" }).waitFor();
+  if (billingOn) {
+    await page.getByLabel("Seats").waitFor();
+    check(t("?plan=team opens Billing with seats focused"), await page.getByLabel("Seats").evaluate((e) => e === document.activeElement));
+    await shot("11c-billing-plan-team");
+    await page.goto(APP + "/?plan=personal");
+    await page.waitForURL(/^https:\/\/checkout\.stripe\.com\//, { timeout: 20000 }).then(() => check(t("?plan=personal starts Stripe Checkout"), true),
+      () => check(t("?plan=personal starts Stripe Checkout"), false, page.url()));
+    await page.goto(APP + "/files");
+    await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
+  } else check(t("?plan=team opens Billing"), new URL(page.url()).pathname === "/billing");
 
   // ---- connect
   await nav("Connect");
   const drv = token.split("_")[1];
-  check(t("connect snippets include the drive"), (await page.locator("pre").first().textContent()).includes(drv));
+  const mountText = await page.locator(".page").textContent();
+  check(t("connect mount tab gives the CLI flow and the Mac app"), /npm install -g remotessd/.test(mountText) && /remotessd mount --enable/.test(mountText)
+    && /remotessd\.com\/download/.test(await page.locator(".page").innerHTML()) && !/not released/.test(mountText));
   await shot("12-connect");
+  await page.getByRole("tab", { name: "CLI" }).click();
+  check(t("connect snippets include the drive"), (await page.locator(".page").textContent()).includes(drv));
   await page.getByRole("tab", { name: "MCP" }).click();
   await shot("13-connect-mcp");
 
