@@ -211,7 +211,7 @@ count; if a burst of saves fills SQLite to 9.5 GB before the hot set is packed, 
 - about 16 million files or folders of any size up to the plan's storage. At that count the plan's
   500 GB (or 1 TB per Team seat) is reached when files average about 30 KB or more; a drive of
   smaller files holds 16 million of them (for example 50 GB of 3 KB files), or
-- about 12 million kept versions (all saves of the last 30 days, about 400,000 a day), or
+- about 20 million kept versions (all saves of the last 30 days, about 650,000 a day), or
 - any mix of these in proportion. A big file adds about 90 bytes per chunk.
 
 `GET /api/usage` and the operator endpoint `/__stats` report `sqliteBytes` (in use, free pages not
