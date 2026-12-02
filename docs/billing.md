@@ -205,6 +205,8 @@ nothing; every other request costs about 1 operation unless it writes.
 | Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
 | Server-side clones of microsoft/TypeScript at depth 1 (69,719 files; 430,675 operations each, measured above) | about 2 | about 23 | about 46 |
 | Reads that miss the local cache (stat, list, small read) | about 1 million | about 10 million | about 20 million |
+| One-hour coding-agent sessions on a mounted project (searches, reads, 35 edits, test runs, a commit; about 930 each, measured in [benchmarks.md](benchmarks.md)) | about 1,100 (35 a day) | about 10,800 (350 a day) | about 21,500 (700 a day) |
+| Hours of a file watcher on a mounted project with no changes | no limit (0 operations measured) | no limit | no limit |
 | Files and folders on the drive at once (the plan's SQLite index at about 500 bytes each; not per month) | about 1 million | about 2 million | about 16 million (per drive, not per seat) |
 
 Before the row cuts above, the same install cost about 430,000 operations (23 a month on Personal) and

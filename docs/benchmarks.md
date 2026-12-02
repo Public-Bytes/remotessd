@@ -4,6 +4,10 @@ How fast the Linux mount (`remotessd-mount`) is on everyday developer work, meas
 machine with a slow upload link. The numbers come from the scripts in `mount/test/`, so you can repeat
 them against your own deployment.
 
+Later sections give latency percentiles near and far, cold start, the operations everyday workloads
+use, a 1 GiB edit and insert, pjdfstest results on Linux and macOS and the mount on a Mac, measured on
+December 2, 2026.
+
 Measured in December 2026 on the mount with its defaults: write-back on (a `close()` returns once the
 file is in the local journal, uploads follow in the background), upload priority for lock files, and
 version history with merging on the drive.
@@ -257,6 +261,215 @@ python3 mount/test/visibility.py "$MOUNT_A/vis" "$MOUNT_B/vis" 40   # with both 
 ```
 
 Results are appended to `$WORK/bench.txt`, one line per step.
+
+## Latency percentiles: a drive near the client and one on another continent
+
+1,000 of each request with nothing cached, from the Linux client described in [Setup](#setup), to a drive
+near it (its Durable Object ran in Los Angeles) and to a drive on another continent (placed with
+`locationHint: "weur"`; it ran in Marseille). Measured December 2, 2026 with `mount/test/latency.py`.
+The client VM was shared with other work during the runs (1-minute load average 3 to 10).
+
+Through the mount: a new mount with an empty cache and tree read-ahead off (`-tree-max 0`), so every
+first look at a folder is its own request. With read-ahead on (the default), a mount fetches the
+listings of a whole tree in a few large requests the first time it looks at it, and most first stats and
+listings are then answered from its cache.
+
+| Through the mount, not cached | Near: p50 | p95 | p99 | Far: p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| stat | 58 ms | 96 ms | 130 ms | 197 ms | 218 ms | 252 ms |
+| list | 55 ms | 84 ms | 116 ms | 196 ms | 216 ms | 250 ms |
+| read of a 1 KB file | 54 ms | 77 ms | 110 ms | 197 ms | 223 ms | 274 ms |
+| save of a 1 KB file that waits for the drive | 89 ms | 125 ms | 176 ms | 215 ms | 236 ms | 280 ms |
+| save of a 1 KB file, write-back | 0.2 ms | 0.2 ms | 0.3 ms | 0.2 ms | 0.2 ms | 0.3 ms |
+
+- **stat**: the first `stat` of a file in a folder not visited yet (one request: the folder's listing).
+- **list**: the first listing of a folder not visited yet.
+- **read**: the first open and read of a 1 KB file in a folder not visited yet. Small files' contents
+  come with their folder's listing, so this is one request too; reading a file in a folder already
+  listed takes about 0.1 ms.
+- **save that waits for the drive**: writing and closing a new 1 KB `*.lock` file. Lock files skip
+  write-back, so `close()` returns once the file is on the drive.
+- **save, write-back**: writing and closing a new 1 KB file. `close()` returns once the file is in the
+  local journal; the upload follows in the background.
+
+The same operations through the drive API, on one kept-alive HTTPS connection:
+
+| Through the API | Near: p50 | p95 | p99 | Far: p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| stat | 55 ms | 108 ms | 217 ms | 199 ms | 248 ms | 360 ms |
+| list (2 entries) | 55 ms | 90 ms | 157 ms | 201 ms | 250 ms | 293 ms |
+| read of a 1 KB file | 53 ms | 92 ms | 130 ms | 197 ms | 242 ms | 293 ms |
+| write of a 1 KB file | 90 ms | 145 ms | 202 ms | 217 ms | 263 ms | 318 ms |
+
+The slowest single request was about 2 s, once in each of two runs of 1,000 (a near API stat and a far API read).
+
+## Cold start
+
+The first request to a drive after an hour or more with no requests, when its Durable Object has been
+evicted from memory. Twelve drives near the client, each holding 20 small files, were left alone; then
+each got one `stat` on a new connection already open to the edge, followed by five more on the same
+connection (`mount/test/cold-start.py`). December 2, 2026.
+
+| Idle time | Samples | First stat: median | fastest | slowest | The next five stats |
+| --- | --- | --- | --- | --- | --- |
+| 61 to 70 minutes | 16 (8 drives, twice) | 265 ms | 200 ms | 415 ms | median 95 ms (45 to 331 ms over all 100) |
+| 2 hours 11 minutes | 4 | 291 ms | 166 ms | 436 ms | |
+
+So the first request after an hour or two of idling costs about 150 to 350 ms more than a request to a
+drive that is awake (55 ms at p50 from this client, see above). The individual first stats: after about
+an hour 200, 222, 228, 230, 245, 245, 261, 263, 266, 275, 276, 302, 310, 335, 347, 415 ms; after two
+hours 166, 258, 324, 436 ms.
+
+A fuller measurement would take 20 samples after 1 hour and 20 after 1 day of idling. This run had a
+three-hour window, so it has 16 samples after about an hour, 4 after about two hours, and none after a
+day.
+
+## Operations used by everyday workloads
+
+How many billed operations (as defined in [billing.md](billing.md), read from the drive's own meter)
+each workload cost on a Linux mount, next to the requests the mount sent and the file system calls it
+answered from its cache. Measured December 2, 2026 on expressjs/express (216 files in the repository,
+7,856 with `node_modules`), each workload on its own drive near the client.
+
+| Workload | Billed operations | Requests from the mount | Answered from the cache |
+| --- | --- | --- | --- |
+| File watcher, starting (initial scan of 70 folders) | 0 | 0 | 12,821 |
+| File watcher, 1 hour with no changes | 0 | 0 | 706,557 |
+| File watcher, 1 hour with one save a minute (60 saves) | 1,517 (about 25 a save) | 60 | 703,104 |
+| Coding-agent session, empty cache | 930 | 584 | 30,957 |
+| Coding-agent session, warm cache | 871 | 493 | 27,322 |
+
+- **File watcher**: two chokidar 4 watchers on the project at once (`mount/test/watch.mjs`), one using
+  the kernel's change notifications and one polling every file each second, both ignoring `.git` and
+  `node_modules` (as most dev servers and test watchers do). The save is an editor-style save of one
+  source file (write a temporary file, rename it over the original) on the same computer; both watchers
+  reported every save. Stat and listing answers stay in the mount's cache while it is connected to the
+  drive's change feed, so neither watcher made a single request while nothing changed.
+- **Coding-agent session** (`mount/test/agent-session.py`): the file activity of a one-hour session of
+  an agent such as Claude Code, replayed with no AI calls: `git status` and `git log`, reading the README
+  and `package.json`, a listing of every file, 25 searches across the repository (`grep -rn`, skipping
+  `node_modules` and `.git`), 75 file reads, 35 edits of 30 files, a focused test run and two full
+  `npm test` runs (1,290 tests each), then `git diff`, `git add -A` and `git commit`. The steps were spread
+  evenly over 40 minutes. "Empty cache" is the first session after the mount started with nothing cached
+  (the repository and its `node_modules` were already on the drive); "warm cache" is the same session
+  again on the same mount, after `git reset --hard` undid the first one.
+
+What a plan covers, at these rates (billed operations, from the measurements above):
+
+| Workload | Free (1M a month, about 33,000 a day) | Personal (10M a month, about 333,000 a day) |
+| --- | --- | --- |
+| One-hour coding-agent session, empty cache (930) | about 35 a day | about 358 a day |
+| One-hour coding-agent session, warm cache (871) | about 38 a day | about 383 a day |
+| Hour of a file watcher with nothing changing (0) | no limit | no limit |
+| Hour of editing with a watcher, one save a minute (1,517) | about 22 hours a day | about 220 hours a day |
+
+So **Personal covers about 350 one-hour coding-agent sessions a day** (358 if every session starts with
+an empty cache, 383 with a warm one), and an idle file watcher costs nothing. Nearly all of a session's
+operations are its saves (the edits, the files `npm test` and git write, and the commit); its reads are
+mostly answered from the cache. The counts include the background work the drive did for these saves
+during the session, such as moving old versions to R2. They were measured before restore points were
+added to the drive, which charge 2 more operations at most once a second while files change.
+
+## Big files: an edit and an insert in a 1 GiB file
+
+`mount/test/bigfile.sh` on two Linux mounts of one drive near the client, December 2, 2026. A 1 GiB file
+of random data is copied in through mount A and uploaded; then 1 MiB is overwritten in place at
+512 MiB + 4,097 bytes, and later 1 MiB is inserted at 300 MiB + 12,345 bytes (the program rewrites the
+rest of the file after the insert point, as editors and most programs do). After each change, mount B
+reads the whole file and its sha256 is compared with a reference copy made on the local disk.
+
+| Step | Result |
+| --- | --- |
+| Copy in and upload 1 GiB | 2,323 s (about 3.7 Mbps, this client's upload link) |
+| Edit 1 MiB in place: uploaded | 2.63 MB |
+| Edit: sha256 on mount B | matches (whole file read in 55 s) |
+| Insert 1 MiB: uploaded | 2.83 MB |
+| Insert: sha256 on mount B, after its cache was emptied | matches (whole file read in 54 s) |
+| 64 KiB read at 700 MiB on mount B with an empty cache | matches the reference |
+
+Both changes uploaded under 3 MB, against the 10 MB the test allows: the mount splits files into chunks at
+content-defined boundaries, so an insert shifts no chunk boundary beyond the chunks around it.
+
+## File system conformance (pjdfstest)
+
+[pjdfstest](https://github.com/pjd/pjdfstest) (238 test files, about 8,700 checks) run as root in a
+folder of the mount, and again in a folder on the same machine's local disk, with `mount/test/pjdfstest.sh`.
+`mount/test/pjd-compare.py` sorts the checks that fail only on the mount by cause. A failure is
+**direct** when its own step uses a behaviour the drive doesn't have (a step run as another user, a
+`chown`, a `link`, a `mknod` of a device); the later checks in the same test file that fail because of it
+are its **follow-ons** (pjdfstest reuses one set of names per file, so a refused step makes the next ones
+fail). Measured December 2, 2026 on the current mount.
+
+| | Linux (FUSE) | macOS 26 (NFS), defaults | macOS 26, `-nfs-other-perms` |
+| --- | --- | --- | --- |
+| Checks run | 8,798 | 8,686 | 8,686 |
+| Pass on the mount | 4,291 | 3,352 | 3,378 |
+| Fail on the mount | 4,507 | 5,334 | 5,308 |
+| Fail on the local disk too (not the mount's) | 1,437 | 165 | 165 |
+| Fail only on the mount | 3,070 | 5,169 | 5,143 |
+| — ownership (direct / follow-on) | 1,807 / 1,098 | 2,862 / 1,090 | 2,862 / 1,090 |
+| — hard links | 148 / 7 | 509 / 59 | 507 / 59 |
+| — device files | 0 / 2 | 300 / 22 | 300 / 22 |
+| — FIFOs and sockets | – | 25 / 162 | 26 / 199 |
+| — setuid, setgid and sticky bits | 8 / 0 | 25 / 16 | 25 / 16 |
+| — group and other permission bits | – | 9 / 61 | 3 / 5 |
+| — other | 0 | 29 | 29 |
+
+The local disk on Linux is a folder in an unprivileged container, where root can't make device nodes or
+give files to arbitrary users, so 1,437 checks (mostly ownership and device nodes) fail on both and are
+not counted against the mount. The Mac's local disk (APFS) fails 170.
+
+What fails on Linux:
+
+- **Ownership** (2,905): files belong to the user who runs the mount; `chown` to another owner is
+  refused, and steps pjdfstest runs as another user (`-u 65534`) see that user's permissions refused,
+  for example renames and deletes in sticky folders.
+- **Hard links** (155): `link()` is refused.
+- **Device files** (2): device nodes are refused (`mknod` of a block or character device); the two
+  failures are checks that expect a device made earlier in the same file to exist.
+- **Setgid on a folder and the sticky bit** (8): `chmod 02755` of a folder and `chmod 01644` / `01755`
+  read back without those bits. The mount is `nosuid`; setuid is kept, setgid on a folder and the sticky
+  bit are not.
+
+Timestamps, extended attributes and access times produced no failures only on the mount. pjdfstest's
+sub-second check (`utimensat/08.t`) sets times in tenths of a second, which the drive keeps, so it passes;
+times finer than a millisecond are not kept.
+
+What fails on the Mac, besides ownership, hard links and device files:
+
+- **Steps run as another user**: the Mac mount answers only its owner and root, so every pjdfstest step
+  run as user 65534 is refused. That is why the ownership count is higher than on Linux.
+- **FIFOs and sockets** can't be made (`mkfifo`, `mknod ... f`, `bind` give `EACCES`). Linux supports them.
+- **setuid, setgid and sticky bits** are dropped.
+- **Group and other permission bits**: by default the Mac mount reports the owner's bits only (the mount
+  point is private to its user); with `-nfs-other-perms` 8 checks remain (follow-ons and the FIFO
+  checks above).
+- **Other (29)**: paths longer than 1,024 bytes (the `*/03.t` files, 16 checks); names longer than 255
+  bytes accepted instead of refused with `ENAMETOOLONG` (4); `rmdir` or a rename onto a non-empty folder
+  returns `EIO` instead of `ENOTEMPTY` (5); `truncate` and `ftruncate` don't advance `ctime` (2); a
+  truncate to an impossible length isn't refused with `EFBIG` (2).
+
+## The mount on a Mac
+
+`remotessd-mount` built from the current source on a Mac mini (Apple silicon, macOS 26), serving the
+drive as a local NFS share (the default on macOS), with a drive near the Linux test client. December 2,
+2026, one run.
+
+| Step (expressjs/express) | Time | Result |
+| --- | --- | --- |
+| `git clone --depth 1` | 11.0 s | 216 files checked out, `git status` clean |
+| `git status` | 0.4 s | |
+| `npm install` (403 packages, install scripts on) | 98 s | 8,132 requests |
+| `npm install` again | 0.5 s | 15 requests |
+| `npm test` | 2.7 s | 1,290 passing |
+| `grep -r` across the project, twice | 3.3 s, 0.6 s | no requests (all of it written on this Mac, so cached) |
+
+Everything had reached the drive when the steps finished (`remotessd-mount -sync` returned at once).
+
+**Known problem:** with git's parallel checkout (`-c checkout.workers=32`), which the Linux benchmarks
+use, the clone failed with `Stale NFS file handle` on 1 to 6 files in 9 of 12 clones
+(`fatal: unable to checkout working tree`). A plain `git clone` (one checkout worker, git's default)
+passed both times it ran.
 
 ## Load
 
