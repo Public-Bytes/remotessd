@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, session, ApiError } from "../api";
 import { Logo } from "../ui";
+import { useTurnstile } from "../turnstile";
+
+const sentence = (m: string) => m.charAt(0).toUpperCase() + m.slice(1);
 
 // Sign in by email link: enter email -> "check your inbox" -> the emailed link opens /signin?token=...,
 // which signs in with a POST (so mail scanners that open links can't use it up) and lands in the app.
@@ -15,6 +18,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const started = useRef(false);
+  const ts = useTurnstile();
 
   useEffect(() => {
     if (!token || started.current) return;
@@ -29,9 +33,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const send = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setBusy(true); setErr(null);
-    try { await api.requestLink(email.trim()); setStep("sent"); }
-    catch (x) { setErr(x instanceof ApiError ? x.message : "Couldn't reach remoteSSD. Check your connection and try again."); }
-    finally { setBusy(false); }
+    try { await api.requestLink(email.trim(), await ts.token()); setStep("sent"); }
+    catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Couldn't reach remoteSSD. Check your connection and try again."); }
+    finally { setBusy(false); ts.reset(); }
   };
 
   return (
@@ -52,6 +56,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
             <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in link"}</button>
           </form>
         )}
+        {!token && <div ref={ts.el} className="turnstile" data-testid="turnstile" />}
         {step === "sent" && (
           <div className="stack" data-testid="check-inbox">
             <h1 style={{ fontSize: 20 }}>Check your inbox</h1>
