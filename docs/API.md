@@ -93,7 +93,10 @@ Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `b
 
 - Returns the new entry.
 - Missing parent folders are created.
-- Optional `mode=<decimal>` and `mtime=<ms>`.
+- Optional `mode=<decimal>` and `mtime=<ms>`, and `ctime=<ms>` for the change time the client showed.
+- Optional `ino=<n>` for a new file: an inode number the client already showed for it, from 2^48 + 1 up to
+  2^53 - 1. The file's `id` becomes `ino - 1` (so `id + 1`, the number a mount shows, stays the same) unless
+  another entry has that id; then it gets an ordinary id. `mkdir` and `symlink` take `ino` too.
 - Without `ifVersion`, the last save wins. The replaced version stays in the drive's history.
 - `base=<version you started from>` makes it an ordinary save that knows its starting point, as the
   mounted folder sends. If the file changed since, the drive merges the two saves when the file is text

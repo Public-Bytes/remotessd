@@ -96,7 +96,9 @@ row and its entry in the history index. A new file writes 4: its row, its entrie
 indexes, and the folder's modification time (in a `batch`, once per folder). The totals of stored bytes
 and of the hot set are kept in memory and written with the usage, ids are handed out by the drive in
 blocks rather than by SQLite's `AUTOINCREMENT` (which rewrites a counter row on every insert), and no
-index is kept that a save would have to update (such as one ordering files by last use).
+index is kept that a save would have to update (such as one ordering files by last use). The inode number a mount
+chooses for a file it creates becomes the entry's id, so keeping it stable writes no extra column or index
+entry either (a new file still writes 4 rows).
 
 Before these cuts, the same operations wrote two to three times as many rows (same method, same
 deployment):
