@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.2.2
+
+The CLI (`remotessd` on npm) is at 0.2.2; the Python SDK and the mount stay at 0.2.1.
+
+**CLI.** `remotessd login` without a key says where to create one (the web app's Agent keys page).
+`remotessd mount --status` answers "not mounted" (exit code 3) without downloading anything.
+`remotessd mount` downloads `remotessd-mount` from the service you logged in to (`<url>/releases`) unless
+`REMOTESSD_RELEASES` says otherwise. `remotessd COMMAND --help` shows that command's usage.
+
+**Service.** A new account starts at zero operations: setting it up is no longer counted against it.
+Production Checkout uses Stripe Managed Payments.
+
 ## 0.2.1
 
 The CLI (`remotessd` on npm), the Python SDK (`remotessd` on PyPI) and the mount are at 0.2.1.

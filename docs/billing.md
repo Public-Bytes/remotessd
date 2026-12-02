@@ -10,7 +10,9 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 
 The limits live in `worker/src/plans.js`. The prices live in `worker/billing/stripe-setup.mjs`. Each
 plan also limits the drive's SQLite index (file names, folders and the hot set of small files' bytes,
-held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. SQLite storage costs
+held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. At about 500 bytes
+per file or folder, that is about 1 million files and folders on Free, 2 million on Personal and 16 million
+on Team, whatever their size (file history counts too; [api.md](api.md) has the details). SQLite storage costs
 about 13 times what R2 storage does, so it has its own limit. The hot set is held to half of it (and at
 most 1 GB); colder small files move to R2 packs. Over the limit, new files and folders are refused with
 507 ENOSPC (`index: true`), as when the drive's hard SQLite limit is near.
@@ -200,6 +202,7 @@ nothing; every other request costs about 1 operation unless it writes.
 | Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
 | Server-side clones of microsoft/TypeScript at depth 1 (69,719 files; 430,675 operations each, measured above) | about 2 | about 23 | about 46 |
 | Reads that miss the local cache (stat, list, small read) | about 1 million | about 10 million | about 20 million |
+| Files and folders on the drive at once (the plan's SQLite index at about 500 bytes each; not per month) | about 1 million | about 2 million | about 16 million (per drive, not per seat) |
 
 Before the row cuts above, the same install cost about 430,000 operations (23 a month on Personal) and
 a small save with its history about 33.
@@ -277,9 +280,9 @@ Every call except the webhook needs the person's session key (`Authorization: Be
 
 Use a shell where nothing is logged, and don't paste keys into files in the repo. `$PROD_CONFIG` is the production wrangler config (`worker/wrangler.jsonc`). `$PROD_URL` is the production Worker URL, for example `https://app.remotessd.com`. `$PROD_DB` is the production D1 database name.
 
-### 1. Decide two Stripe account settings first
+### 1. Two Stripe account settings
 
-1. **Managed Payments.** Stripe turns on Managed Payments (Stripe acts as merchant of record and handles sales tax and VAT) by default for new accounts. The Worker turns it off on its Checkout sessions unless the Worker var `MANAGED_PAYMENTS` is `on`. The tested path is off. If you want Stripe as merchant of record, set `MANAGED_PAYMENTS=on` and run a live smoke test (step 7), because that path wasn't testable in the sandbox. The products already carry SaaS tax codes, which it requires.
+1. **Managed Payments: on.** Stripe acts as merchant of record and handles sales tax and VAT. Production sets the Worker var `MANAGED_PAYMENTS` to `on` (`worker/wrangler.jsonc`), so Checkout sessions use it; staging and other test deployments set it to `off`, because a sandbox Managed Payments checkout can't be completed without a browser. That makes the first live purchase and refund (step 7, and section 9 of [launch.md](launch.md)) the first end-to-end run of this path, so it is a required launch step. The products already carry the SaaS tax codes it needs, and the margins above include its 3.5% fee.
 2. **Failed payments.** In Dashboard, Settings, Billing, Subscriptions and emails, Manage failed payments, choose the retry schedule. For "if all retries fail", pick "cancel the subscription" (this was tested) or "mark the subscription as unpaid". Either one moves the account to Free. Turn on the customer emails for failed payments there too.
 
 ### 2. Create the products, prices and portal configuration
@@ -323,7 +326,7 @@ The setup script in step 2 needs the full key, or a restricted key with write ac
 
 Optional Worker vars:
 - `BILLING_RETURN_URL`: where Checkout and the portal send the person back. The default is `/api/billing/done`.
-- `MANAGED_PAYMENTS`: see step 1.
+- `MANAGED_PAYMENTS`: `on` in production, `off` elsewhere (see step 1).
 
 Production must not set `DEV`. With `DEV` unset, the test-clock option on checkout is off.
 
@@ -337,7 +340,9 @@ npx wrangler deploy -c "$PROD_CONFIG"
 
 In Settings, Billing, Customer portal, select the configuration with metadata `app=remotessd`. Add the business name, the privacy policy URL and the terms of service URL. The script sets the headline only. Leave the products as the script set them.
 
-### 7. Smoke test in live mode
+### 7. Live purchase and refund (required)
+
+Managed Payments can't be run end to end in the sandbox, so this is its first full test. Don't open sign-ups until it passes.
 
 1. Sign in, run `POST /api/billing/checkout {"plan":"personal"}`, open the URL and pay with a real card.
 2. Check that `GET /api/billing` shows `personal` and `active` within a few seconds.

@@ -201,18 +201,25 @@ Approximate SQLite cost, measured on a test drive:
 | A kept version of 256 bytes or less | the same, plus its bytes |
 | A kept version of a big file | about 630, plus about 90 per chunk (a 100 MB file has about 100 chunks) |
 
-The drive's limit is the metadata: at 8 GB of SQLite not counting the hot set (`SQLITE_SOFT_MAX`) the
-drive refuses saves, new folders, symlinks and restores with
+The drive's limit is the metadata (SQLite not counting the hot set), and each plan caps it: 0.5 GB on
+Free, 1 GB on Personal and 8 GB on Team (`SQLITE_SOFT_MAX`, 8 GB, is the most any drive gets). At the
+plan's cap the drive refuses saves, new folders, symlinks and restores with
 `507 {"errno": "ENOSPC", "index": true, "error": "This drive's file index is full ..."}`, well before
 the 10 GB hard limit. Reads, deletes, moves and renames still work. The bytes of small files don't
 count; if a burst of saves fills SQLite to 9.5 GB before the hot set is packed, saves get
-`507 ENOSPC` with `"retry": true` for the minute that takes. What one drive holds, roughly:
+`507 ENOSPC` with `"retry": true` for the minute that takes. At about 500 bytes per file or folder (the
+measurement above), what one drive holds, roughly:
 
-- about 16 million files or folders of any size up to the plan's storage. At that count the plan's
-  500 GB (or 1 TB per Team seat) is reached when files average about 30 KB or more; a drive of
-  smaller files holds 16 million of them (for example 50 GB of 3 KB files), or
-- about 20 million kept versions (all saves of the last 30 days, about 650,000 a day), or
-- any mix of these in proportion. A big file adds about 90 bytes per chunk.
+| Plan | Index cap | Files and folders | Or kept versions (saves of the last 30 days) |
+| --- | --- | --- | --- |
+| Free | 0.5 GB | about 1 million | about 1.25 million |
+| Personal | 1 GB | about 2 million | about 2.5 million |
+| Team | 8 GB | about 16 million | about 20 million (about 650,000 a day) |
+
+- These counts hold for files of any size up to the plan's storage. On Team, 16 million files fill the
+  1 TB of one seat when they average about 60 KB; a drive of smaller files holds 16 million of them
+  (for example 50 GB of 3 KB files).
+- Any mix of files and kept versions counts in proportion. A big file adds about 90 bytes per chunk.
 
 `GET /api/usage` and the operator endpoint `/__stats` report `sqliteBytes` (in use, free pages not
 counted), `sqliteLimit`, `hotBytes` and `metadataBytes` (SQLite minus the hot set).

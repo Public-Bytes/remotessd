@@ -7,17 +7,24 @@ The production stack is two Workers and their storage, all deployed by `scripts/
 | App Worker (web app, account API, drives, server-side clone, `/releases`, `/install.sh`, `/join.txt`) | `remotessd-drive` | `https://app.remotessd.com` |
 | MCP Worker (MCP over HTTP, OAuth) | `remotessd-mcp` | `https://mcp.remotessd.com/mcp` |
 | D1 database (accounts, sign-in links, billing, agent sign-ups) | `remotessd-db` | |
-| R2 bucket (file chunks, release files under `releases/`) | `remotessd-chunks` | |
+| R2 bucket (file chunks) | `remotessd-chunks` | |
+| R2 bucket (release files under `releases/`, bound as `RELEASES` and served at `/releases/` and `/install.sh`) | `remotessd-releases` | |
 | KV namespace (OAuth grants and tokens) | `remotessd-mcp-oauth` | |
 | Rate limits (`AUTH_RL`, `EMAIL_RL`) | namespace ids 7301, 7302 | |
 
 `scripts/deploy.sh staging` deploys the same code and the same config under `remotessd-staging-*`
-names on workers.dev, with request caps on and Stripe in test mode. Run it, and the end-to-end checks
+names on workers.dev (releases in `remotessd-staging-releases`), with request caps on, Stripe in test
+mode and Managed Payments off. Run it, and the end-to-end checks
 below, against staging before every production deploy. The two environments share nothing but the
 Cloudflare account and the Email Sending domain.
 
 Steps marked **(owner)** need someone with access to the Cloudflare dashboard, the Stripe account or
-the Apple developer account. Everything else is a command.
+the Apple developer account. Everything else is a command, run from the repository root.
+
+The commands below use two settings. Set them once per shell:
+
+    export RELEASE_VERSION=0.2.1     # the mount version being published (CHANGELOG.md, release/build.sh)
+    export RELEASE_SIGNING_KEY=/path/to/release-signing.key   # never in the repository; see step 0.4
 
 ## 0. Before launch day
 
@@ -29,23 +36,27 @@ the Apple developer account. Everything else is a command.
 2. Staging is green: deploy it and run the rehearsal (section 10) with test-mode Stripe keys.
 
        set -a; . ./staging.env; set +a      # ADMIN_KEY, TEST_KEY, STRIPE_SECRET_KEY=sk_test_...
-       RELEASE_VERSION=0.1.0 RELEASE_SIGNING_KEY=release-signing.key scripts/deploy.sh staging
+       scripts/deploy.sh staging         # uses RELEASE_VERSION and RELEASE_SIGNING_KEY from above
 
 3. Release files exist for the version you will publish: `release/build.sh` needs Go (the version in
-   `mount/go.mod`); the macOS DMG is built and notarized on a Mac (section 6).
+   `mount/go.mod`); the Linux desktop app is built on Linux (section 6.2) and the macOS DMG is built and
+   notarized on a Mac (section 6.1).
 4. The production release signing key exists and its public half is built into the clients
    ("Launch step: the production signing key" in [desktop.md](desktop.md)). The deploy signs
-   `SHA256SUMS` with the key file named by `RELEASE_SIGNING_KEY`; install.sh and the CLI refuse
-   unsigned releases.
+   `SHA256SUMS` with the key file named by `RELEASE_SIGNING_KEY`; install.sh, the CLI and the desktop
+   app refuse unsigned releases, and `release/publish.sh` refuses to upload a folder that isn't fully
+   signed. Keep each version's signed release folder (an archive is enough): rolling back is publishing
+   it again.
 
 ## 1. Stripe account settings (owner)
 
 In the live Stripe account:
 
-1. **Managed Payments.** Decide whether Stripe acts as merchant of record. The Worker turns Managed
-   Payments off on its Checkout sessions unless the Worker var `MANAGED_PAYMENTS` is `on`. To use it,
-   add `"MANAGED_PAYMENTS": "on"` to `vars` in `worker/wrangler.jsonc` before step 3, and do the
-   live purchase in step 9. Products already carry the SaaS tax codes it needs.
+1. **Managed Payments: decided, on.** Stripe acts as merchant of record and handles sales tax and VAT.
+   `worker/wrangler.jsonc` sets `"MANAGED_PAYMENTS": "on"` for production; staging sets it `off`, because
+   the sandbox can't complete a Managed Payments checkout without a browser. Turn Managed Payments on in
+   the live Stripe account. The products already carry the SaaS tax codes it needs. Because staging can't
+   test this path, the live purchase and refund in step 9.4 are required before launch.
 2. **Failed payments.** Settings, Billing, Subscriptions and emails: set the retry schedule, choose
    "cancel the subscription" when retries fail, and turn on the failed-payment emails.
 3. **Business details and branding** on Checkout and the customer portal (name, icon, support email,
@@ -71,7 +82,7 @@ Stripe key.
 
 ## 3. Deploy production
 
-    RELEASE_VERSION=0.1.0 RELEASE_SIGNING_KEY=/path/to/release-signing.key scripts/deploy.sh production
+    scripts/deploy.sh production      # uses RELEASE_VERSION and RELEASE_SIGNING_KEY
 
 This creates or finds the D1 database, the R2 buckets (`remotessd-chunks`, and `remotessd-releases` for
 release files only) and KV namespace; applies D1 migrations (including
@@ -88,7 +99,7 @@ Workers custom domains: Cloudflare adds the DNS records and certificates. **(own
 already exists for either name, delete it first, or the deploy stops with a conflict. A new
 certificate can take a few minutes; until then the smoke test may fail on TLS. Run it again with:
 
-    APP_URL=https://app.remotessd.com MCP_URL=https://mcp.remotessd.com RELEASE_VERSION=0.1.0 BILLING=1 scripts/smoke.sh
+    APP_URL=https://app.remotessd.com MCP_URL=https://mcp.remotessd.com BILLING=1 scripts/smoke.sh
 
 Running the deploy again is safe. If the webhook endpoint exists but its signing secret is lost,
 the script replaces the endpoint so Stripe issues a new secret.
@@ -108,7 +119,8 @@ the script replaces the endpoint so Stripe issues a new secret.
 
 3. **(owner)** Turn on the Cloudflare usage-based billing notifications and an external uptime monitor
    on `/__health` (operations.md, "Cloudflare dashboard notifications to turn on").
-4. Deploy the status page: set `TARGETS` in `status/wrangler.jsonc`, then `cd status && npx wrangler deploy`.
+4. Deploy the status page: `cd status && npx wrangler deploy`. `TARGETS` in `status/wrangler.jsonc`
+   probes `https://app.remotessd.com/__health`; change it there if the app lives elsewhere.
 5. Backups: check the chunk bucket has no expiring lifecycle rule, and schedule the daily D1 export:
 
        (cd worker && ops/r2-lifecycle-check.sh remotessd-chunks)
@@ -141,27 +153,70 @@ mode), put the site key in the web app's sign-in form, store the secret with
 the token in `/api/auth/request`. `/api/join` is called by agents, not browsers, so it keeps relying on
 the email limits.
 
-## 6. Publish the macOS app (owner, on a Mac)
+## 6. Publish the desktop apps
 
-Build, sign and notarize as described in [desktop.md](desktop.md), then add the files to a release
-folder and publish them to the production bucket:
+Release files go to the releases bucket, `remotessd-releases` (staging: `remotessd-staging-releases`),
+never to the chunk bucket. Each platform's update feed (`latest-mac.yml`, `latest-linux.yml`,
+`latest-linux-arm64.yml`) must be signed with `release/sign.mjs sign` before `release/publish.sh`, which
+refuses a folder with an unsigned or wrongly signed feed. The desktop version is the `version` in
+`desktop/package.json`:
+
+    export DESKTOP_VERSION=$(node -p "require('./desktop/package.json').version")
+
+### 6.1 macOS (owner, on a Mac)
+
+Build, sign and notarize as described in [desktop.md](desktop.md), then sign the feed and publish:
 
     cd desktop && npm ci && sh scripts/prepare-mount-mac.sh && npm run dist:mac
     # notarize and staple the DMG, update its entry in dist/latest-mac.yml (desktop.md, Notarization)
-    mkdir -p ../dist/releases/desktop/mac
-    cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
-    cd .. && release/publish.sh dist/releases remotessd-chunks
+    mkdir -p ../dist/desktop-mac/desktop/mac
+    cp dist/*.dmg dist/*.dmg.blockmap dist/*.zip dist/*.zip.blockmap dist/latest-mac.yml ../dist/desktop-mac/desktop/mac/
+    cd ..
+    node release/sign.mjs sign dist/desktop-mac        # writes desktop/mac/latest-mac.yml.sig
+    release/publish.sh dist/desktop-mac remotessd-releases
 
-`publish.sh` uploads versioned files first and the `latest` pointers last. Check:
+The signing key doesn't have to be on the Mac: copy `dist/desktop-mac` to the machine that holds it and
+run the last two commands there. Check:
 
-    curl -fsSI https://app.remotessd.com/releases/desktop/mac/latest-mac.yml
-    spctl -a -t open --context context:primary-signature -v remoteSSD-<version>-universal.dmg   # on a Mac, after download
+    curl -fsS https://app.remotessd.com/releases/desktop/mac/latest-mac.yml
+    curl -fsSI https://app.remotessd.com/releases/desktop/mac/remoteSSD-$DESKTOP_VERSION-universal.dmg | head -1
+    spctl -a -t open --context context:primary-signature -v remoteSSD-$DESKTOP_VERSION-universal.dmg   # on a Mac, after download
 
-## 7. Publish the CLI and the Python SDK
+### 6.2 Linux (AppImage and .deb, x64 and arm64)
 
-The CLI and the SDK in this repository are newer than what the package registries may hold (file
-history, server-side clone and `remotessd mount` came after 0.1.0). `install.sh`, `join.txt` and the
-docs tell people to run `npm install -g remotessd` and `pip install remotessd`, so publish first:
+On Linux (x64; electron-builder cross-builds arm64), with the mount binaries of the release from
+step 3 (or `release/build.sh $RELEASE_VERSION`):
+
+    (cd desktop && npm ci && sh scripts/prepare-mount.sh ../dist/releases && npm run dist:x64 && npm run dist:arm64)
+    mkdir -p dist/desktop-linux/desktop/linux
+    cp desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/latest-linux*.yml dist/desktop-linux/desktop/linux/
+    node release/sign.mjs sign dist/desktop-linux      # latest-linux.yml.sig and latest-linux-arm64.yml.sig
+    release/publish.sh dist/desktop-linux remotessd-releases
+
+`prepare-mount.sh` takes the release folder that holds `mount/latest` and the binaries; with the
+production release already published, download `mount/$RELEASE_VERSION/*` and `mount/latest` into a
+folder and check it with `node release/sign.mjs verify <folder>` first. Linux builds are not code-signed;
+the signed feed carries the sha512 of each file, which the updater checks. Check:
+
+    for f in latest-linux.yml latest-linux-arm64.yml; do curl -fsS https://app.remotessd.com/releases/desktop/linux/$f | head -3; done
+    curl -fsSI https://app.remotessd.com/releases/desktop/linux/remoteSSD-$DESKTOP_VERSION-x86_64.AppImage | head -1
+    curl -fsSI https://app.remotessd.com/releases/desktop/linux/remoteSSD-$DESKTOP_VERSION-amd64.deb | head -1
+
+### 6.3 Check the signatures as a client does
+
+    node release/check-feeds.mjs https://app.remotessd.com/releases
+
+It fetches each feed with its `.sig`, checks the signature with the key the clients carry, and downloads
+every file the feeds name, comparing its sha512 and size with the feed. Do this before the website links
+to the downloads.
+
+## 7. Publish the CLI and the Python SDK (every release)
+
+This is a step of every release, not only the first: `install.sh`, `join.txt` and the docs tell people
+to run `npm install -g remotessd` and `pip install remotessd`, so a release isn't out until the
+registries hold it. Publish a package whenever its folder changed since its last published version
+(bump `version` in `cli/package.json` and `VERSION` in `cli/remotessd.mjs`, or the version in
+`python/`, and add a CHANGELOG.md entry):
 
     npm view remotessd version; grep '"version"' cli/package.json        # registry vs repository
     (cd cli && npm publish --access public)
@@ -182,8 +237,9 @@ The marketing site is deployed from its own repository. Before deploying it:
        grep -c 'https://app.remotessd.com' join.txt
 
 2. Point the site's links at `https://app.remotessd.com` (sign in, pricing checkout),
-   `https://mcp.remotessd.com/mcp` (connector URL), `https://app.remotessd.com/install.sh` (Linux) and
-   the DMG URL from step 6.
+   `https://mcp.remotessd.com/mcp` (connector URL) and the desktop downloads from step 6. The one public
+   install URL is `https://remotessd.com/install.sh`: the site proxies it to
+   `https://app.remotessd.com/install.sh`, so give that address everywhere.
 3. Deploy the site and open each of those links from it.
 
 ## 9. Live checks
@@ -192,12 +248,16 @@ The marketing site is deployed from its own repository. Before deploying it:
    domain and the link signs you in.
 2. Create a key, then from a Linux machine:
 
-       curl -fsSL https://app.remotessd.com/install.sh | sh && remotessd-mount -version
+       curl -fsSL https://remotessd.com/install.sh | sh && remotessd-mount -version
        REMOTESSD_URL=https://app.remotessd.com REMOTESSD_KEY=rssd_... npx -y remotessd ls /
 
 3. Add the MCP connector `https://mcp.remotessd.com/mcp` in an MCP client and sign in by email.
-4. Buy Personal with a real card from the Billing page, check the plan changes within a minute,
-   open the portal, cancel, and refund the charge in the Stripe dashboard.
+4. **Required: live purchase and refund.** Buy Personal with a real card from the Billing page. This
+   is the first end-to-end run of Managed Payments (staging can't run it), so don't announce the launch
+   until it passes: the plan changes within a minute, the payment in the Stripe dashboard shows Managed
+   Payments with tax handled, and the webhook shows successful deliveries. Then open the portal, cancel,
+   and refund the charge in the Stripe dashboard ([billing.md](billing.md), step 7). If it fails, set
+   `MANAGED_PAYMENTS` to `off` in `worker/wrangler.jsonc`, deploy, and buy again.
 5. Watch the Workers' logs for errors for the first hour:
 
        npx wrangler tail remotessd-drive --format pretty --status error
@@ -218,12 +278,18 @@ The marketing site is deployed from its own repository. Before deploying it:
       npx wrangler d1 time-travel info remotessd-db --timestamp <unix-time-before-the-change>
       npx wrangler d1 time-travel restore remotessd-db --bookmark <bookmark>
 
-- **A bad mount release:** point `latest` back at the previous version:
+- **A bad mount or desktop release:** publish the previous version's signed release folder again (the
+  one kept in step 0.4). Its versioned files are already there, and its `latest` pointer and feeds go up
+  with their own signatures:
 
-      printf '0.1.0\n' > latest && npx wrangler r2 object put remotessd-chunks/releases/mount/latest --file latest --remote
+      release/publish.sh /path/to/previous/releases remotessd-releases
 
-- **A bad desktop release:** upload the previous `latest-mac.yml` (and `latest-linux.yml`) to
-  `releases/desktop/...` the same way.
+  Without the whole folder, upload the previous `latest` (or `latest-*.yml`) and its matching `.sig`,
+  the `.sig` first. A pointer without its own signature, or with another's, is refused by every client:
+
+      npx wrangler r2 object put remotessd-releases/releases/mount/latest.sig --file latest.sig --remote
+      npx wrangler r2 object put remotessd-releases/releases/mount/latest --file latest --remote
+
 - **Billing:** to stop new purchases without a deploy, disable the webhook endpoint and the prices'
   lookup keys in the Stripe dashboard; existing subscriptions keep their plan. Removing the
   `STRIPE_SECRET_KEY` secret makes checkout and portal answer 503 ("billing isn't set up").
