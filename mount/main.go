@@ -3311,7 +3311,7 @@ func main() {
 	ttl := flag.Duration("ttl", time.Second, "kernel attribute and entry cache time")
 	debug := flag.Bool("debug", false, "log every FUSE request")
 	allowOther := flag.Bool("allow-other", false, "let other local users use the mount (permission bits are still checked)")
-	symlinks := flag.String("symlinks", "inside", "inside: show links whose target stays inside the drive as links, and any other as a read-only file holding its text; all: show every link as a link (only for a drive no one else writes to)")
+	symlinks := flag.String("symlinks", "inside", "inside: show links whose target stays inside the drive, or that were made with this key, as links, and any other as a read-only file holding its text; all: show every link as a link (only for a drive no one else writes to)")
 	allowDev := flag.Bool("allow-devices", false, "let programs make device nodes on the drive (never usable on this computer: the mount is nodev)")
 	otherPerms := flag.Bool("nfs-other-perms", false, "NFS: report group and other permission bits as stored (default: owner bits only)")
 	batchMax := flag.Int("batch-inflight", 8, "most batch requests in flight")
