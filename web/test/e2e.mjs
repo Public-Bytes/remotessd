@@ -103,7 +103,13 @@ async function run(combo) {
   await page.goto(testLink);
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   check(t("link lands signed in on Files"), new URL(page.url()).pathname === "/files");
-  await page.getByText("This folder is empty").waitFor();
+  await page.getByTestId("get-started").waitFor();
+  {
+    const gs = page.getByTestId("get-started");
+    const hrefs = await gs.locator("a").evaluateAll((as) => as.map((a) => a.getAttribute("href")));
+    check(t("empty drive shows Get started with mount, agent and upload steps"), hrefs.includes("/connect?tab=mount") && hrefs.includes("/connect?tab=mcp")
+      && hrefs.includes("/keys") && await gs.getByRole("button", { name: "Upload" }).isVisible() && !(await page.getByText("This folder is empty").count()), hrefs.join(" "));
+  }
   await page.locator(".pill", { hasText: "Live" }).waitFor({ timeout: 15000 });
   check(t("change feed connected"), true);
   await shot("03-files-empty");
@@ -267,6 +273,7 @@ async function run(combo) {
   await row("/docs").locator(".name").click();
   await page.waitForURL("**/files/docs");
   await page.getByText("This folder is empty").waitFor();
+  check(t("empty subfolder keeps the plain empty message"), !(await page.getByTestId("get-started").count()));
   await page.getByTestId("file-input").setInputFiles([{ name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("# Notes\n\nplan for the launch\n") }]);
   await row("/docs/notes.md").waitFor();
   check(t("new folder, open it, upload inside"), true);
@@ -438,8 +445,14 @@ async function run(combo) {
   await shot("12-connect");
   await page.getByRole("tab", { name: "CLI" }).click();
   check(t("connect snippets include the drive"), (await page.locator(".page").textContent()).includes(drv));
+  await page.getByRole("tab", { name: "Python" }).click();
+  const py = await page.locator(".page").textContent();
+  check(t("connect python reads the key from REMOTESSD_KEY"), /export REMOTESSD_KEY=/.test(py) && /d = Drive\(\)/.test(py) && !/key="/.test(py));
   await page.getByRole("tab", { name: "MCP" }).click();
   await shot("13-connect-mcp");
+  await page.goto(APP + "/connect?tab=mcp");
+  await page.getByRole("tab", { name: "MCP", selected: true }).waitFor();
+  check(t("?tab=mcp opens the MCP tab"), true);
 
   // ---- auto-reload when the API reports a new build
   await page.route("**/api/version", (r) => r.fulfill({ json: { build: "newer-build", apiVersion: 1 } }));

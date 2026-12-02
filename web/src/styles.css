@@ -120,6 +120,20 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .files tr.flash td { animation: flash 1.6s ease; }
 @keyframes flash { from { background: rgba(242, 177, 59, .25); } to { background: transparent; } }
 .empty { padding: 48px 20px; text-align: center; color: var(--ink-2); display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.getstart { padding: 24px; display: flex; flex-direction: column; gap: 18px; }
+.getstart ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; }
+.getstart li { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.getstart li:last-child { border-bottom: 0; }
+.getstart li p { margin-top: 2px; }
+.getstart li a:not(.btn) { color: var(--ink); }
+.getstart .n { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 600; background: var(--surface-2); color: var(--accent-ink); }
+.getstart li .btn, .getstart li button { flex: none; min-width: 112px; }
+@media (max-width: 760px) {
+  .getstart { padding: 18px 16px; }
+  .getstart li { flex-wrap: wrap; align-items: flex-start; padding: 14px; }
+  .getstart li .grow { flex-basis: calc(100% - 40px); }
+  .getstart li .btn, .getstart li button { margin-left: 40px; }
+}
 .drop { position: fixed; inset: 0; z-index: 50; background: rgba(14, 16, 24, .55); display: grid; place-items: center; pointer-events: none; }
 .drop div { border: 2px dashed var(--accent); border-radius: 16px; padding: 40px 56px; background: var(--surface); font-weight: 600; font-size: 18px; }
 .uploads { position: fixed; right: calc(20px + var(--sar)); bottom: calc(20px + var(--sab)); z-index: 45; width: min(360px, calc(100vw - 32px)); }
