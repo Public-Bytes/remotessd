@@ -48,14 +48,19 @@ remoteSSD is open source under the Apache License 2.0. See [License](#license).
 
 ## Quick start
 
-With the hosted service and a key from the [web app](https://app.remotessd.com):
+With the hosted service and a key from **Agent keys** in the [web app](https://app.remotessd.com).
+On Linux, one command installs the mount program and the CLI (the CLI needs Node 20+; without it the
+script says how to get it):
 
 ```sh
-npm install -g remotessd                       # CLI, Node 20+
+curl -fsSL https://remotessd.com/install.sh | sh
 remotessd login --key rssd_...
 remotessd ls /
-remotessd mount                                # Linux: the drive as ~/remoteSSD
+remotessd mount                                # the drive as ~/remoteSSD
+remotessd mount --enable                       # and again at every login
 ```
+
+Elsewhere, or for the CLI alone: `npm install -g remotessd` (Node 20+).
 
 ```sh
 pip install remotessd                          # Python SDK

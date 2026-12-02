@@ -122,16 +122,35 @@ The key in the repository today is a pre-launch key. Before the first public rel
 
 ## install.sh
 
+The complete Linux install: the `remotessd-mount` program and the `remotessd` command-line tool.
+
 ```sh
 curl -fsSL https://remotessd.com/install.sh | sh
+remotessd login            # paste a key from Agent keys in the web app
+remotessd mount            # the drive appears at ~/remoteSSD
+remotessd mount --enable   # optional: mount it again at every login
 ```
 
-It detects the architecture (x86_64 or aarch64), downloads the newest `remotessd-mount` (or
-`REMOTESSD_VERSION`) over https, checks the signature of `SHA256SUMS` and the binary against it, and
-installs it in `REMOTESSD_INSTALL_DIR` (default `/usr/local/bin` as root, `~/.local/bin` otherwise). A
-bad signature or a checksum mismatch installs nothing. It
-then checks for `fusermount3` and `/dev/fuse` and, if either is missing, says how to install FUSE 3 with
-the system's package manager.
+1. It detects the architecture (x86_64 or aarch64), downloads the newest `remotessd-mount` (or
+   `REMOTESSD_VERSION`) over https, checks the signature of `SHA256SUMS` and the binary against it, and
+   installs it in `REMOTESSD_INSTALL_DIR` (default `/usr/local/bin` as root, `~/.local/bin` otherwise). A
+   bad signature or a checksum mismatch installs nothing.
+2. It checks for `fusermount3` and `/dev/fuse` and, if either is missing, says how to install FUSE 3 with
+   the system's package manager.
+3. If Node.js 20 or later and npm are present, it runs `npm install -g remotessd`. When npm's global
+   folder needs root and the script isn't running as root, it installs into `~/.local` instead (the
+   command lands in `~/.local/bin`) and says how to add that folder to `PATH` if it isn't there. It never
+   installs Node.js or calls `sudo`: without Node.js 20+, it says how to get it and what to run after.
+   If npm fails, `remotessd-mount` stays installed and the script exits with status 1.
+4. It ends with the next steps: create a key under Agent keys, `remotessd login` (with `--url` when the
+   script was served by a deployment other than `app.remotessd.com`), `remotessd mount` and
+   `remotessd mount --enable`.
+
+On a server that only needs the mount program, skip the npm step with `--no-cli` or `REMOTESSD_NO_CLI=1`:
+
+```sh
+curl -fsSL https://remotessd.com/install.sh | sh -s -- --no-cli
+```
 
 ## remotessd mount
 

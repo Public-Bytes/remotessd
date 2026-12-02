@@ -50,6 +50,7 @@ Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: rel
 | `DRIVE`, `MOUNTPOINT`, `CACHE_DIR`, `MOUNT_BIN`, `MOUNT_LOG` | `mount/mount.sh` | Drive name, mount point, cache directory, binary and log file. |
 | `REMOTESSD_RELEASES` | install.sh, CLI `mount`, desktop app | Release base URL (default `https://app.remotessd.com/releases`). |
 | `REMOTESSD_INSTALL_DIR`, `REMOTESSD_VERSION` | install.sh, CLI `mount` | Where to install `remotessd-mount` and which version. |
+| `REMOTESSD_NO_CLI` | install.sh | `1` skips the `npm install -g remotessd` step (same as `--no-cli`). |
 | `REMOTESSD_MOUNT_BIN` | CLI `mount`, desktop app | Use this `remotessd-mount` binary. |
 | `REMOTESSD_APP_ORIGIN`, `REMOTESSD_MOUNT_DIR` | desktop app | The one origin its window shows (default `https://app.remotessd.com`) and the mount folder (default `~/remoteSSD`). |
 

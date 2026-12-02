@@ -39,7 +39,7 @@ export function Connect() {
             <Snippet code={`npm install -g remotessd\nremotessd login${login}   # paste ${KEY} when asked\nremotessd mount`} />
             <p className="muted small">Create the key in <Link to="/keys">Agent keys</Link>; <code>remotessd login</code> also reads it from stdin. <code>remotessd mount</code> installs the mount program the first time. To mount the drive again at every login:</p>
             <Snippet code="remotessd mount --enable" />
-            <p className="tiny">Or install the mount program on its own with <code>curl -fsSL https://remotessd.com/install.sh | sh</code>. Unmount with <code>remotessd unmount</code>; <code>remotessd mount --status</code> shows pending uploads.</p>
+            <p className="tiny">Or install everything at once with <code>curl -fsSL https://remotessd.com/install.sh | sh</code>: the mount program and, if Node 20 or later is there, the <code>remotessd</code> command; it then lists the steps above. Unmount with <code>remotessd unmount</code>; <code>remotessd mount --status</code> shows pending uploads.</p>
           </section>
         </div>
       )}
