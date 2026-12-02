@@ -31,6 +31,17 @@ const HELLO = "The quick brown fox jumps over the lazy dog.\nremoteSSD web test\
 
 const results = [];
 const check = (name, ok, extra = "") => { results.push({ name, ok: !!ok, extra }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? " — " + extra : ""}`); };
+// Polls a condition in the page from here. page.waitForFunction can't be used: after its first try it polls with
+// eval, which the app's Content-Security-Policy (no 'unsafe-eval') refuses, so it fails whenever the condition
+// isn't already true. page.evaluate goes through the debugger protocol, which CSP doesn't apply to.
+const pollPage = async (p, f, ms = 10000) => {
+  for (const end = Date.now() + ms; ;) {
+    if (await p.evaluate(f).catch(() => false)) return true;
+    if (Date.now() > end) return false;
+    await p.waitForTimeout(100);
+  }
+};
+const seatsFocused = () => document.activeElement?.closest("label")?.textContent?.startsWith("Seats");
 
 async function run(combo) {
   const { name, width, height, scheme, mobileShell } = combo;
@@ -405,7 +416,7 @@ async function run(combo) {
   await page.getByRole("heading", { level: 1, name: "Billing" }).waitFor();
   if (billingOn) {
     await page.getByText("Current plan").waitFor();
-    const focused = await page.waitForFunction(() => document.activeElement?.closest("label")?.textContent?.startsWith("Seats"), null, { timeout: 10000 }).then(() => true, () => false);
+    const focused = await pollPage(page, seatsFocused);
     check(t("?plan=team opens Billing with seats focused"), focused);
     await shot("11c-billing-plan-team");
     await page.goto(APP + "/?plan=personal");
@@ -458,7 +469,7 @@ async function run(combo) {
   await tab.getByRole("heading", { level: 1, name: "Billing" }).waitFor({ timeout: 15000 }).catch(() => {});
   check(t("?plan=team survives the email link (new tab) and lands on Billing"), new URL(tab.url()).pathname === "/billing", tab.url());
   if (billingOn) {
-    const focused = await tab.waitForFunction(() => document.activeElement?.closest("label")?.textContent?.startsWith("Seats"), null, { timeout: 10000 }).then(() => true, () => false);
+    const focused = await pollPage(tab, seatsFocused);
     check(t("…with the Team seats field focused"), focused);
   }
   await tab.screenshot({ path: `${SHOTS}/${name}-15-signin-plan-team.png` });
