@@ -129,10 +129,12 @@ serves the drive as an NFS version 3 server on `127.0.0.1` and mounts it with th
 client (`-nfs`, the default on macOS). Nothing is installed in the system and no administrator
 password is needed. The journal, write-back, caches and change feed are the same code as on Linux.
 
-- Other users of the Mac can't use the server: it answers NFS calls only from a reserved port (which
-  only the system's NFS client can use) with the credentials of the user who started the mount (or
-  root), mounts only a random export path made for each session, and signs every file handle with a
-  per-session secret, so a handle can't be guessed or forged. The mounted folder is mode 0700 and the
+- Other users of the Mac can't use the server. It accepts a connection only when the socket at the
+  other end belongs to the user who started the mount or to root (looked up in the kernel's table of
+  TCP connections; the system's NFS client opens its socket for the mounting user), answers NFS calls
+  only with that user's (or root's) credentials, mounts only a random export path made for each
+  session, and signs every file handle with a per-session secret, so a handle can't be guessed or
+  forged. The mounted folder is mode 0700 and the
   mount reports owner permission bits only (`-nfs-other-perms` reports them all).
 - `close()` and `fsync()`: the server answers writes as unstable and the NFS client sends a commit on
   `close()` and `fsync()`; the commit puts the file in the journal and flushes it, so the guarantees in
