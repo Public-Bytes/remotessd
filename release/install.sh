@@ -8,7 +8,7 @@
 #   REMOTESSD_VERSION      version to install (default: the newest)
 #   REMOTESSD_INSTALL_DIR  where to put the binary (default /usr/local/bin as root, else ~/.local/bin)
 #
-# The release's SHA256SUMS must carry a valid signature by the release key below (checked with OpenSSL 3,
+# mount/latest (when no version is named) and the release's SHA256SUMS must carry a valid signature by the release key below (checked with OpenSSL 3,
 # or Node.js if OpenSSL can't), and the download must match it, before anything is installed.
 set -eu
 
@@ -57,6 +57,9 @@ main() {
   version=${REMOTESSD_VERSION:-}
   if [ -z "$version" ]; then
     get "$base/mount/latest" "$tmp/latest" || fail "can't reach $base/mount/latest"
+    get "$base/mount/latest.sig" "$tmp/latest.sig" || fail "download of mount/latest.sig failed"
+    { printf 'remotessd-release mount/latest\n'; cat "$tmp/latest"; } > "$tmp/signed-latest"
+    verify_sig "$tmp/signed-latest" "$tmp/latest.sig" || fail "mount/latest is not signed by the remoteSSD release key; not installed"
     version=$(tr -d ' \r\n' < "$tmp/latest")
   fi
   case $version in

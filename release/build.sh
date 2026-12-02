@@ -3,6 +3,7 @@
 # release host:
 #   <out>/install.sh
 #   <out>/mount/latest                       the newest version, e.g. "0.1.0"
+#   <out>/mount/latest.sig                   with RELEASE_SIGNING_KEY set
 #   <out>/mount/<version>/remotessd-mount-linux-<arch>
 #   <out>/mount/<version>/SHA256SUMS
 #   <out>/mount/<version>/SHA256SUMS.sig       with RELEASE_SIGNING_KEY set (see release/sign.mjs)
@@ -34,7 +35,7 @@ done
 if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
   node "$ROOT/release/sign.mjs" sign "$OUT"
 else
-  echo "RELEASE_SIGNING_KEY not set: SHA256SUMS is unsigned; sign the folder with release/sign.mjs before publishing" >&2
+  echo "RELEASE_SIGNING_KEY not set: SHA256SUMS and mount/latest are unsigned; sign the folder with release/sign.mjs before publishing" >&2
 fi
 cat "$DIR/SHA256SUMS"
 echo "release files in $OUT"

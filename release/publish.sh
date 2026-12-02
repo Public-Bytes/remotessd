@@ -4,7 +4,7 @@
 # usage: release/publish.sh <folder> <bucket> [prefix]    (prefix default "releases/")
 # Versioned files are uploaded first and the "latest" pointers last, so clients never see a pointer to a
 # version that isn't there yet. Needs wrangler logged in (npx wrangler login).
-# Refuses a folder whose SHA256SUMS and update feeds aren't all signed (release/sign.mjs).
+# Refuses a folder whose mount/latest, SHA256SUMS and update feeds aren't all signed (release/sign.mjs).
 set -euo pipefail
 SRC=$(cd "${1:?usage: release/publish.sh <folder> <bucket> [prefix]}" && pwd)
 BUCKET=${2:?bucket name}
@@ -16,10 +16,10 @@ put() { $WRANGLER r2 object put "$BUCKET/$PREFIX$1" --file "$SRC/$1" --remote >/
 cd "$SRC"
 mapfile -t files < <(find . -type f ! -name '.*' | sed 's|^\./||' | sort)
 for f in "${files[@]}"; do
-  case $f in install.sh | */latest | */latest*.yml | */latest*.yml.sig | */latest*.json) ;; *) put "$f" ;; esac
+  case $f in install.sh | */latest | */latest.sig | */latest*.yml | */latest*.yml.sig | */latest*.json) ;; *) put "$f" ;; esac
 done
-# A feed's signature goes up just before the feed: a client that reads the new feed with the old
+# A pointer's or feed's signature goes up just before it: a client that reads the new feed with the old
 # signature (or the reverse) refuses that update check and tries again later.
 for f in "${files[@]}"; do
-  case $f in install.sh | */latest | */latest*.json) put "$f" ;; */latest*.yml) put "$f.sig"; put "$f" ;; esac
+  case $f in install.sh | */latest*.json) put "$f" ;; */latest | */latest*.yml) put "$f.sig"; put "$f" ;; esac
 done

@@ -3,11 +3,12 @@
 //   "remotessd-release <path>\n" + <contents of f>
 // where <path> is the file's path under the release base (e.g. mount/0.1.0/SHA256SUMS). Naming the path
 // in the signed text binds a file to its version and channel, so an old SHA256SUMS can't be served as a
-// newer version's, and a feed for one platform can't be served as another's.
+// newer version's, and a feed for one platform can't be served as another's. The mount/latest pointer is
+// signed too, so a host can't steer clients to a version it picks; clients check it before following it.
 //
 // usage:
 //   node release/sign.mjs keygen <private-key-file>   new key pair; prints the public key (base64 SPKI)
-//   node release/sign.mjs sign <release-folder>       signs every mount/*/SHA256SUMS and desktop/*/latest*.yml
+//   node release/sign.mjs sign <release-folder>       signs mount/latest, every mount/*/SHA256SUMS and desktop/*/latest*.yml
 //   node release/sign.mjs verify <release-folder>     checks every signature against the public key
 // The private key comes from RELEASE_SIGNING_KEY (path of a PEM file). The public key is
 // release/release-key.pub, or RELEASE_PUBLIC_KEY (base64 SPKI) to check against another key.
@@ -30,7 +31,7 @@ function signedFiles(root) {
       if (statSync(p).isDirectory()) walk(p);
       else {
         const rel = relative(root, p).split(sep).join("/");
-        if (/^mount\/[^/]+\/SHA256SUMS$/.test(rel) || /^desktop\/[^/]+\/latest[^/]*\.yml$/.test(rel)) out.push(rel);
+        if (rel === "mount/latest" || /^mount\/[^/]+\/SHA256SUMS$/.test(rel) || /^desktop\/[^/]+\/latest[^/]*\.yml$/.test(rel)) out.push(rel);
       }
     }
   };

@@ -39,7 +39,7 @@ export async function releases(req, env, u) {
 }
 
 const typeOf = (rel) => /(^|\/)(latest|SHA256SUMS)$/.test(rel) || rel.endsWith(".sig") ? TYPES.txt : TYPES[rel.split(".").pop()] || "application/octet-stream";
-const cacheOf = (rel) => rel === "install.sh" || /(^|\/)latest$/.test(rel) || /latest[^/]*\.(yml|json)(\.sig)?$/.test(rel)
+const cacheOf = (rel) => rel === "install.sh" || /(^|\/)latest(\.sig)?$/.test(rel) || /latest[^/]*\.(yml|json)(\.sig)?$/.test(rel)
   ? "public, max-age=60" : "public, max-age=31536000, immutable";
 
 // install.sh downloads from the production release host unless told otherwise. Served by another

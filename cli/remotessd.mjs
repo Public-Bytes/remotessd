@@ -15,7 +15,7 @@ const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one re
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
 const DEFAULT_RELEASES = "https://app.remotessd.com/releases";
-// Public half of the release signing key (ed25519, base64 SPKI; release/release-key.pub). SHA256SUMS is
+// Public half of the release signing key (ed25519, base64 SPKI; release/release-key.pub). mount/latest and SHA256SUMS are
 // trusted only with a valid signature by it (release/sign.mjs).
 const RELEASE_KEY = "MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=";
 
@@ -491,19 +491,20 @@ async function mountBin() {
     if (!r.ok) throw new Fail(EXIT.NETWORK, `${u}: HTTP ${r.status}`);
     return Buffer.from(await r.arrayBuffer());
   };
-  const version = process.env.REMOTESSD_VERSION || (await get(`${base}/mount/latest`)).toString().trim();
+  const key = { key: Buffer.from(process.env.REMOTESSD_RELEASE_KEY || RELEASE_KEY, "base64"), format: "der", type: "spki" };
+  const signedBy = (rel, data, sig) => { try { return verifySig(null, Buffer.concat([Buffer.from(`remotessd-release ${rel}\n`), data]), key, Buffer.from(sig.toString().trim(), "base64")); } catch { return false; } };
+  let version = process.env.REMOTESSD_VERSION;
+  if (!version) {
+    const [latest, lsig] = await Promise.all([get(`${base}/mount/latest`), get(`${base}/mount/latest.sig`)]);
+    if (!signedBy("mount/latest", latest, lsig)) throw new Fail(EXIT.ERROR, "mount/latest is not signed by the remoteSSD release key; not installed");
+    version = latest.toString().trim();
+  }
   if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Fail(EXIT.ERROR, `bad version "${version}" from ${base}`);
   const file = `remotessd-mount-linux-${arch}`;
   process.stderr.write(`installing remotessd-mount ${version} from ${base}\n`);
   const [bin, sums, sig] = await Promise.all([get(`${base}/mount/${version}/${file}`), get(`${base}/mount/${version}/SHA256SUMS`),
     get(`${base}/mount/${version}/SHA256SUMS.sig`)]);
-  let signed = false;
-  try {
-    signed = verifySig(null, Buffer.concat([Buffer.from(`remotessd-release mount/${version}/SHA256SUMS\n`), sums]),
-      { key: Buffer.from(process.env.REMOTESSD_RELEASE_KEY || RELEASE_KEY, "base64"), format: "der", type: "spki" },
-      Buffer.from(sig.toString().trim(), "base64"));
-  } catch {}
-  if (!signed) throw new Fail(EXIT.ERROR, `SHA256SUMS for ${version} is not signed by the remoteSSD release key; not installed`);
+  if (!signedBy(`mount/${version}/SHA256SUMS`, sums, sig)) throw new Fail(EXIT.ERROR, `SHA256SUMS for ${version} is not signed by the remoteSSD release key; not installed`);
   const want = sums.toString().split("\n").map((l) => l.trim().split(/\s+\*?/)).find((x) => x[1] === file)?.[0];
   const got = createHash("sha256").update(bin).digest("hex");
   if (!want || want !== got) throw new Fail(EXIT.ERROR, `checksum mismatch for ${file}; not installed`);

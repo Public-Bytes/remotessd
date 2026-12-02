@@ -19,6 +19,7 @@ Layout under the release base:
 ```
 install.sh
 mount/latest                                   newest version, e.g. "0.1.0"
+mount/latest.sig                               its signature
 mount/<version>/remotessd-mount-linux-amd64
 mount/<version>/remotessd-mount-linux-arm64
 mount/<version>/SHA256SUMS
@@ -67,27 +68,28 @@ RELEASE_SIGNING_KEY=/path/to/release-signing.key node release/sign.mjs sign dist
   `-trimpath`, `-buildvcs=false` and an empty build id, and stamps the version
   (`remotessd-mount -version`). The same source and Go version produce byte-identical binaries, so anyone
   can rebuild a release and compare it with `SHA256SUMS`.
-- `release/sign.mjs sign` signs every `mount/<version>/SHA256SUMS` and `desktop/*/latest*.yml` in the
-  folder (`build.sh` does it for `SHA256SUMS` when `RELEASE_SIGNING_KEY` is set).
+- `release/sign.mjs sign` signs `mount/latest`, every `mount/<version>/SHA256SUMS` and every
+  `desktop/*/latest*.yml` in the folder (`build.sh` does it for `mount/` when `RELEASE_SIGNING_KEY` is set).
 - `release/publish.sh` uploads a release folder with wrangler, and refuses one whose sums and feeds
   aren't all signed by the key in `release/release-key.pub`. Versioned files go first and the pointers
   (`mount/latest`, the feeds, `install.sh`) last, so a client never sees a pointer to files that aren't
-  there yet; each feed's signature goes up just before the feed.
+  there yet; each pointer's and feed's signature goes up just before it.
 
 ## Release signing
 
-`SHA256SUMS` and the update feeds are signed with an ed25519 key. `<file>.sig` holds the base64 signature
+`mount/latest`, `SHA256SUMS` and the update feeds are signed with an ed25519 key. `<file>.sig` holds the base64 signature
 of the text `remotessd-release <path>\n` followed by the file, where `<path>` is the file's path under the
 release base (`mount/0.1.0/SHA256SUMS`, `desktop/linux/latest-linux.yml`). Naming the path binds a file
-to its version and platform: an older release's signed sums can't be served as a newer version's.
+to its version and platform: an older release's signed sums can't be served as a newer version's, and
+a release host can't point `mount/latest` at a version of its choosing.
 
 The public key (base64 SPKI) is in `release/release-key.pub` and built into each client, which checks
 the signature before trusting anything the file says:
 
 | Client | Where the key is | What it checks |
 | --- | --- | --- |
-| `install.sh` | `RELEASE_KEY` | `SHA256SUMS.sig`, with OpenSSL 3 (`openssl pkeyutl`) or, if the system's `openssl` can't do ed25519, Node.js; with neither it stops and says what to install |
-| CLI (`remotessd mount`) | `RELEASE_KEY` in `cli/remotessd.mjs` | `SHA256SUMS.sig`, before installing the binary |
+| `install.sh` | `RELEASE_KEY` | `mount/latest.sig` (unless `REMOTESSD_VERSION` names a version) and `SHA256SUMS.sig`, with OpenSSL 3 (`openssl pkeyutl`) or, if the system's `openssl` can't do ed25519, Node.js; with neither it stops and says what to install |
+| CLI (`remotessd mount`) | `RELEASE_KEY` in `cli/remotessd.mjs` | `mount/latest.sig` and `SHA256SUMS.sig`, before installing the binary |
 | Desktop app | `desktop/src/update-check.js` | the feed's `.sig`; the update electron-updater found (version and sha512 hashes, which it checks the download against) must be the one in the signed feed, or nothing is downloaded |
 
 `release/build.sh` stops if any of the three copies differs from `release/release-key.pub`.

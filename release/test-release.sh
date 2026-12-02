@@ -32,12 +32,14 @@ printf 'version: 9.9.9\nfiles:\n  - url: remoteSSD-9.9.9.AppImage\n    sha512: c
 (unset RELEASE_PUBLIC_KEY; node "$ROOT/release/sign.mjs" sign "$R" >/dev/null 2>&1); ok $(( $? == 0 )) "sign refuses a key that doesn't match release/release-key.pub"
 node "$ROOT/release/sign.mjs" sign "$R" >/dev/null; ok $? "sign the release folder"
 node "$ROOT/release/sign.mjs" verify "$R" >/dev/null; ok $? "verify the signed folder"
-ok $([ -s "$R/mount/9.9.9/SHA256SUMS.sig" ] && [ -s "$R/desktop/linux/latest-linux.yml.sig" ]; echo $?) "SHA256SUMS and the feed have .sig files"
+ok $([ -s "$R/mount/9.9.9/SHA256SUMS.sig" ] && [ -s "$R/mount/latest.sig" ] && [ -s "$R/desktop/linux/latest-linux.yml.sig" ]; echo $?) "SHA256SUMS, mount/latest and the feed have .sig files"
 
 node -e 'const { verifyFeed } = require(process.argv[1]), f = require("fs"), d = process.argv[2];
   verifyFeed({ feed: f.readFileSync(d + "/latest-linux.yml"), sig: f.readFileSync(d + "/latest-linux.yml.sig"), rel: "desktop/linux/latest-linux.yml",
     info: { version: "9.9.9", files: [{ sha512: "c2hhNTEy" }] }, key: process.argv[3] });' "$ROOT/desktop/src/update-check.js" "$R/desktop/linux" "$PUB"
 ok $? "the desktop app accepts the feed sign.mjs signed"
+cp -r "$R" "$T/nolatestsig"; rm "$T/nolatestsig/mount/latest.sig"
+WRANGLER=true bash "$ROOT/release/publish.sh" "$T/nolatestsig" bucket >/dev/null 2>&1; ok $(( $? == 0 )) "publish refuses a folder with an unsigned mount/latest"
 cp -r "$R" "$T/unsigned"; rm "$T/unsigned/desktop/linux/latest-linux.yml.sig"
 WRANGLER=true bash "$ROOT/release/publish.sh" "$T/unsigned" bucket >/dev/null 2>&1; ok $(( $? == 0 )) "publish refuses a folder with an unsigned feed"
 WRANGLER=true bash "$ROOT/release/publish.sh" "$R" bucket "" >/dev/null 2>&1; ok $(( $? == 0 )) "publish refuses an empty prefix"
@@ -70,6 +72,15 @@ inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses a replace
 cp -r "$R" "$T/old"; cp "$R/mount/9.9.8/"* "$T/old/mount/9.9.9/"
 serve "$T/old"
 inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses an older release's signed sums served as a newer version"
+# A host that points mount/latest at a version of its choosing: the old pointer's signature doesn't match.
+cp -r "$R" "$T/steer"; echo 9.9.8 > "$T/steer/mount/latest"
+serve "$T/steer"
+inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses a mount/latest changed after signing"
+grep -q "mount/latest is not signed" "$T/inst.log"; ok $? "the refusal names mount/latest"
+inst REMOTESSD_RELEASE_KEY=$PUB REMOTESSD_VERSION=9.9.8; ok $? "install.sh installs a named version without reading mount/latest"
+cp -r "$R" "$T/nolatest"; rm "$T/nolatest/mount/latest.sig"
+serve "$T/nolatest"
+inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses an unsigned mount/latest"
 serve "$R"
 env REMOTESSD_RELEASES=http://example.com REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1
 ok $(( $? == 0 )) "install.sh refuses a plain-http release host"
@@ -83,6 +94,9 @@ if command -v fusermount3 >/dev/null && [ -e /dev/fuse ]; then
   grep -q "not signed by the remoteSSD release key" "$T/cli.log" && [ ! -e "$T/bin/remotessd-mount" ]; ok $? "CLI says why and installs nothing"
   serve "$T/evil"
   cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "CLI refuses a replaced binary with an unsigned SHA256SUMS"
+  serve "$T/steer"
+  cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "CLI refuses a mount/latest changed after signing"
+  grep -q "mount/latest is not signed" "$T/cli.log" && [ ! -e "$T/bin/remotessd-mount" ]; ok $? "CLI says why and installs nothing"
   serve "$R"
   cli REMOTESSD_RELEASES=http://example.com REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "CLI refuses a plain-http release host"
   ls "$T/bin" 2>/dev/null | grep -q '\.new$'; ok $(( $? == 0 )) "CLI leaves no temporary file"
