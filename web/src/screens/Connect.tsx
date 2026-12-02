@@ -35,7 +35,7 @@ export function Connect() {
           </section>
           <section className="card stack">
             <h2>Linux</h2>
-            <p className="muted small">The drive appears as a normal folder at <code>~/remoteSSD</code>. Reads are cached on your disk, and changes from others show up live. Needs Node 22 or later and FUSE 3 (<code>sudo apt install fuse3</code>).</p>
+            <p className="muted small">The drive appears as a normal folder at <code>~/remoteSSD</code>. Reads are cached on your disk, and changes from others show up live. Needs Node 20 or later and FUSE 3 (<code>sudo apt install fuse3</code>).</p>
             <Snippet code={`npm install -g remotessd\nremotessd login${login}   # paste ${KEY} when asked\nremotessd mount`} />
             <p className="muted small">Create the key in <Link to="/keys">Agent keys</Link>; <code>remotessd login</code> also reads it from stdin. <code>remotessd mount</code> installs the mount program the first time. To mount the drive again at every login:</p>
             <Snippet code="remotessd mount --enable" />
@@ -71,7 +71,7 @@ export function Connect() {
       {tab === "CLI" && (
         <section className="card stack">
           <h2>remoteSSD command line</h2>
-          <p className="muted small">Needs Node 22 or later. Commands work like their Unix namesakes; drive paths in <code>cp</code> start with <code>:</code>.</p>
+          <p className="muted small">Needs Node 20 or later (22 for <code>watch</code>). Commands work like their Unix namesakes; drive paths in <code>cp</code> start with <code>:</code>.</p>
           <Snippet code={`npm install -g remotessd\nremotessd login${login}   # paste ${KEY} when asked`} />
           <Snippet code={`remotessd ls -l /\nremotessd cp ./report.pdf :/reports/report.pdf\nremotessd cat /notes.md\nremotessd search TODO --path /src\nremotessd watch`} />
           <p className="tiny">Or set REMOTESSD_URL={url}, REMOTESSD_DRIVE={drv} and REMOTESSD_KEY in the environment.</p>
