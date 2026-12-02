@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in remoteSSD doesn't work or looks wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please don't include keys (`rssd_...`), sign-in links, file contents or other private data. Use sample files and redact URLs that name your drive.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Mounted folder (Linux)
+        - Mounted folder (macOS)
+        - Desktop app
+        - Web app
+        - CLI
+        - Python SDK
+        - MCP server
+        - HTTP API
+        - Sign-in, keys or billing
+        - Self-hosted deployment
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The first line of `remotessd --help`, `remotessd-mount -version`, `pip show remotessd` or the desktop app's file name (`remoteSSD-0.1.0-...`).
+      placeholder: "0.1.0"
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: Ubuntu 24.04, macOS 15, ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional. For mount problems, the mount log helps most.
+      render: text

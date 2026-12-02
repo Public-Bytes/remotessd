@@ -1,14 +1,82 @@
-# remoteSSD
+<p align="center">
+  <img src="web/public/icon.svg" alt="remoteSSD icon" width="88" height="88">
+</p>
 
-remoteSSD is a shared drive for people and AI agents, built on Cloudflare Workers, Durable Objects, R2 and D1.
-The same files are reachable from a Linux folder (FUSE mount), a web app, a CLI, a Python SDK, an MCP server
-and plain HTTPS, with versioned safe writes so several people and agents can edit the same files without
-losing each other's changes.
+<h1 align="center">remoteSSD</h1>
+
+<p align="center">
+  <strong>A shared drive for people and AI agents.</strong><br>
+  One set of files as a local folder, a web app, a CLI, a Python SDK, an MCP server and plain HTTPS.
+</p>
+
+<p align="center">
+  <a href="https://remotessd.com"><strong>remotessd.com</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="docs/API.md">HTTP API</a> ·
+  <a href="#source-map">Source map</a> ·
+  <a href="CHANGELOG.md">Release notes</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
+
+remoteSSD is a shared drive built on Cloudflare Workers, Durable Objects, R2 and D1. The same files are
+reachable from a mounted folder on Linux and macOS, a web app, a CLI, a Python SDK, an MCP server and
+plain HTTPS. Versioned safe writes let several people and agents edit the same files without losing
+each other's changes.
 
 The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotessd.com` for the app and API,
-`mcp.remotessd.com` for MCP). This repository contains everything needed to run it in your own Cloudflare account.
+`mcp.remotessd.com` for MCP). This repository contains the service, every client, and everything needed
+to run it in your own Cloudflare account.
+
+remoteSSD is proprietary software. See [License](#license).
+
+## Highlights
+
+- **A real folder.** `remotessd-mount` shows the drive as a folder (FUSE on Linux, a local NFS server on
+  macOS) with an on-disk cache and a write-back journal, so `git`, `npm` and editors work at local speed.
+- **Safe concurrent edits.** Every file has a version, and writes can be conditional on it. Two saves of
+  one text file that change different lines are merged; otherwise the last save wins and the other stays
+  in history.
+- **30 days of history.** List, read and restore any earlier version of a file, or undelete it.
+- **Live change feed.** Every client hears about every change over a WebSocket and drops exactly what changed.
+- **Built for agents.** Agent keys can be limited to one folder, made read-only and set to expire. Agents
+  can sign a person up by following [`join.txt`](https://remotessd.com/join.txt), and connect over MCP.
+- **Server-side Git clone.** The drive clones a repository on Cloudflare's side; the files and a real
+  `.git` folder appear at once.
+
+## Quick start
+
+With the hosted service and a key from the [web app](https://app.remotessd.com):
+
+```sh
+npm install -g remotessd                       # CLI, Node 20+
+remotessd login --key rssd_...
+remotessd ls /
+remotessd mount                                # Linux: the drive as ~/remoteSSD
+```
+
+```sh
+pip install remotessd                          # Python SDK
+```
+
+MCP clients connect to `https://mcp.remotessd.com/mcp` and sign in with OAuth. The desktop app for Linux
+and macOS is described in [docs/DESKTOP.md](docs/DESKTOP.md).
 
 ## How it works
+
+```mermaid
+flowchart LR
+    M[Mounted folder] --> W
+    D[Desktop app] --> W
+    B[Web app] --> W
+    C[CLI and Python SDK] --> W
+    P[MCP server] -->|service binding| W
+    W[Drive Worker] --> O[(Drive Durable Object<br>SQLite file tree)]
+    W --> A[(D1<br>accounts, keys, usage)]
+    O --> R[(R2<br>content chunks)]
+```
 
 - **One Durable Object per drive** holds the file tree in SQLite. Small files live in the SQLite row itself.
   Larger files are split by content-defined chunking (FastCDC, about 1 MB per chunk) into immutable chunks in
@@ -25,19 +93,21 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
 - **Accounts** (sign-in by email link, session and agent keys, plans, usage) live in D1 and in each drive's
   Durable Object. Agent keys can be limited to one folder, made read-only and set to expire.
 
-## Repository layout
+See [docs/API.md](docs/API.md) for the storage model and every operation, and [docs/MOUNT.md](docs/MOUNT.md)
+for what the mounted folder guarantees.
 
-| Path | What it is |
+## Source map
+
+| Area | Start here |
 | --- | --- |
-| `do-proto/` | The main Cloudflare Worker and the drive Durable Object. `src/drive.js` is the drive (file tree, chunks, change feed); `src/app.js` wraps it with accounts, keys, metering (`account-drive.js`), billing (`billing.js`, Stripe), agent sign-up (`join.js`, `join.txt`) and serves the web app as static assets. D1 migrations are in `migrations-accounts/`. Tests: `test-accounts.mjs`, `test-ops.mjs`, `test-versions.mjs`, `test-billing.mjs`, `test-merge.mjs` (no network). |
-| `mount/` | `remotessd-mount`, a Linux FUSE client in Go: on-disk content cache, write-back journal, the same chunking as the Worker (`cdc.go`). `mount.sh` starts and stops a mount; `test/` has smoke tests. |
-| `cli/` | `remotessd`, a dependency-free Node CLI (`ls`, `cat`, `cp`, `put`, `mv`, `rm`, `search`, `watch`, ...). |
-| `python/` | `remotessd`, a Python SDK (`Drive`, safe writes with retries, uploads and downloads). |
-| `mcp/` | A remote MCP server (Streamable HTTP) as a separate Worker, with OAuth 2.1 sign-in, reaching the drive Worker through a service binding. |
-| `web/` | The web app (React + Vite): files, agent keys, usage, billing, connection instructions. |
-| `desktop/` | The Electron desktop app for Linux: the web app in a sandboxed window, plus the native mount, a tray icon with the drive's state, and updates. See [`docs/DESKTOP.md`](docs/DESKTOP.md). |
-| `release/` | Reproducible release builds of `remotessd-mount` (`build.sh`), the installer (`install.sh`) and upload to R2 (`publish.sh`). |
-| `docs/` | [`API.md`](docs/API.md) (HTTP API, MCP, CLI, SDK, agent sign-up), [`MOUNT.md`](docs/MOUNT.md) (mount guarantees), [`DESKTOP.md`](docs/DESKTOP.md) (Linux releases, installer, desktop app) and [`BILLING.md`](docs/BILLING.md) (Stripe setup). |
+| Drive Worker and Durable Object | [`do-proto/src/drive.js`](do-proto/src/drive.js) is the drive (file tree, chunks, history, change feed); [`do-proto/src/app.js`](do-proto/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app. D1 migrations are in [`do-proto/migrations-accounts/`](do-proto/migrations-accounts/). |
+| Mount | [`mount/`](mount/): `remotessd-mount` in Go, with the on-disk cache, write-back journal and the same chunking as the Worker (`cdc.go`). [`mount/test/`](mount/test/README.md) has the integration suite and benchmarks. |
+| CLI | [`cli/remotessd.mjs`](cli/remotessd.mjs): a dependency-free Node CLI. See [`cli/README.md`](cli/README.md). |
+| Python SDK | [`python/remotessd/`](python/remotessd/). See [`python/README.md`](python/README.md). |
+| MCP server | [`mcp/src/`](mcp/src/): a separate Worker (Streamable HTTP, OAuth 2.1) that reaches the drive through a service binding. |
+| Web app | [`web/src/`](web/src/): React + Vite; `npm run build` writes `web/dist`, which the drive Worker serves. |
+| Desktop app | [`desktop/src/`](desktop/src/): Electron for Linux and macOS, with the mount, a tray or menu-bar item and updates. |
+| Releases | [`release/`](release/): reproducible `remotessd-mount` builds, the installer (`install.sh`) and upload to R2. |
 
 ## Requirements
 
@@ -49,9 +119,12 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
 
 ## Build and test locally
 
+[CI](.github/workflows/ci.yml) runs the checks that need no deployment on every push and pull request.
+
 ```sh
-# Worker syntax check
+# Worker syntax check and the merge unit test
 for f in do-proto/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f"; done
+node do-proto/test-merge.mjs
 
 # Web app
 (cd web && npm ci && npm run build)          # output in web/dist, served by the drive Worker
@@ -68,23 +141,25 @@ for f in do-proto/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f";
 # CLI
 node cli/remotessd.mjs --help
 
-# Python SDK
-pip install -e python
+# Python SDK and its offline tests
+pip install -e python pytest && pytest -q python/tests/test_offline.py
 ```
 
-The remaining tests run against a deployed drive (see below) and are configured with environment variables;
+The other tests run against a deployed drive (see below) and are configured with environment variables;
 `.env.example` lists them.
 
 | Test | Needs |
 | --- | --- |
 | `cli/test/cli-test.sh`, `cli/test/concurrent-append.sh` | `REMOTESSD_URL`, `REMOTESSD_KEY` |
-| `pytest -q python/tests` | `REMOTESSD_URL`, `REMOTESSD_KEY` |
+| `pytest -q python/tests/test_sdk.py` | `REMOTESSD_URL`, `REMOTESSD_KEY` |
 | `node mcp/test/mcp-test.mjs` | `MCP_URL`, `REMOTESSD_URL`, `REMOTESSD_KEY` |
 | `node mcp/test/oauth-test.mjs` | `MCP_URL`, `DRIVE_URL`, `DRIVE_WORKER` (a dev-mode drive) |
 | `node do-proto/test-accounts.mjs` | `BASE`, `TAIL`, `ADMIN_KEY`, `DRIVE_KEY` (dev mode) |
 | `node do-proto/test-ops.mjs` | `BASE`, `TEST_KEY` |
 | `node do-proto/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment |
-| `node do-proto/test-merge.mjs` | nothing (unit test of the merge) |
+| `node do-proto/test-metering.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), `ADMIN_KEY`, `TEST_KEY` |
+| `node do-proto/test-capacity.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), with a small `HOT_BYTES` and `OFFLOAD_DELAY_MS` on the deployment |
+| `node do-proto/test-clone.mjs` | `DRIVE_URL`, `DRIVE_KEY`; optionally `REPO` |
 | `node do-proto/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
 | `node web/test/e2e.mjs`, `node web/test/join-e2e.mjs` | `APP` or `BASE`, `TEST_KEY` (and Playwright) |
 | `xvfb-run -a node desktop/test/e2e.mjs` | `APP`, `TEST_KEY` (dev mode), Playwright from `web/`, FUSE |
@@ -200,3 +275,17 @@ Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: rel
 
 Keys and secrets belong in `wrangler secret put`, your shell environment or a git-ignored `.env`; never in
 config files.
+
+## Documentation
+
+- [HTTP API](docs/API.md): every operation, safe writes, history, the storage model, clone, the change feed, MCP, CLI and SDK.
+- [The mounted folder](docs/MOUNT.md): when a change is safe, when others see it, lock files, options and macOS.
+- [Releases and the desktop app](docs/DESKTOP.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
+- [Benchmarks](docs/BENCHMARKS.md): the Linux mount on everyday developer work, and how to repeat the runs.
+- [Billing](docs/BILLING.md): plans, what counts as an operation, and the Stripe setup.
+
+## License
+
+Copyright (c) 2026 remoteSSD. All rights reserved. This repository is proprietary; see [LICENSE](LICENSE).
+The npm and PyPI packages are published under the same terms. Third-party dependencies and the vendored
+NFS server in `mount/third_party/go-nfs` keep their own licenses.

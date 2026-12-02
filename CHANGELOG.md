@@ -1,0 +1,38 @@
+# Release notes
+
+## 0.1.0
+
+The first release of remoteSSD. The CLI (`remotessd` on npm), the Python SDK (`remotessd` on PyPI), the
+mount and the desktop app are all at 0.1.0.
+
+**The drive.** One Durable Object per drive keeps the file tree in SQLite. Small files live in the tree;
+larger ones are split by content-defined chunking into immutable chunks in R2, so an edit in the middle
+of a big file uploads only the chunks that changed. Cold small files move to packs in R2 while a hot set
+stays in SQLite, and the drive refuses writes before SQLite reaches its size limit. Every file has a
+version, writes can be conditional on it, and a WebSocket change feed reports every change.
+
+**History.** Every version of every file is kept for 30 days after it is replaced or deleted. Any client
+can list versions, read an old one, restore it or undelete a file. Two saves of one text file that
+change different lines are merged; otherwise the last save wins and the other stays in history.
+
+**Server-side Git clone.** The drive can clone a Git repository on Cloudflare's side. The files and a
+real `.git` folder appear at once, and their contents download when something opens them. Clone jobs
+resume where they stopped and keep their memory bounded.
+
+**Mounted folder.** `remotessd-mount` shows the drive as a folder: FUSE on Linux and a local NFS server
+on macOS, with no system extension or administrator password. It has an on-disk cache and a write-back
+journal; small saves and lock-file renames go ahead of large uploads. `install.sh` installs a released
+binary, and `remotessd mount` starts it with the CLI's saved login. Release files are served from R2,
+with multi-range requests so AppImage updates download only the blocks that changed.
+
+**Desktop app.** An Electron app for Linux (AppImage and .deb) and macOS (a universal, signed and
+notarized DMG) shows the web app in a sandboxed window and runs the mount, with a tray or menu-bar
+item that shows the drive's state, Login Items on macOS and automatic updates.
+
+**Clients.** A dependency-free Node CLI, a Python SDK with safe writes and retries, a remote MCP server
+with OAuth 2.1 sign-in, and a web app with a Versions panel and a Recently deleted view. All of them
+support history and clone.
+
+**Accounts and billing.** Sign-in by email link, session keys and agent keys that can be limited to one
+folder, made read-only and set to expire. Agents can sign a person up with `join.txt`. Plans meter
+operations by what they cost to serve, and paid plans use Stripe.

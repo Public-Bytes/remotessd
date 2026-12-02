@@ -1,0 +1,6 @@
+* text=auto
+*.sh text eol=lf
+*.png binary
+
+# Vendored upstream source; keep it byte-for-byte.
+mount/third_party/** -whitespace

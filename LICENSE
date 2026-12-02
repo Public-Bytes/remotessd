@@ -1,0 +1,15 @@
+Copyright (c) 2026 remoteSSD. All rights reserved.
+
+This repository and everything in it, including source code, documentation,
+images and other files, is proprietary and confidential. No license is granted
+to use, copy, modify, merge, publish, distribute, sublicense or sell any part of
+it, except under a separate written agreement with remoteSSD.
+
+Third-party components keep their own licenses. The vendored NFS server in
+mount/third_party/go-nfs is distributed under its own license, included in that
+directory, and the dependencies listed in the package manifests (package.json,
+go.mod, pyproject.toml) are distributed under their respective licenses.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
