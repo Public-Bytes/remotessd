@@ -22,7 +22,7 @@ https://<drive service>/d/<drive>/<operation>?path=/some/file
 Authorization: Bearer <key>
 ```
 
-A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a missing or wrong key or token with `401 invalid_token` instead, as the OAuth spec requires.) The key is a session key (from signing in) or an agent key (`POST /api/keys`), which can be limited to one folder, made read-only and set to expire. Browsers can't set headers on a WebSocket, so the change feed also takes a one-time ticket from `POST /api/watch-ticket` as `?ticket=` (see [watch](#watch-the-change-feed)). A dev-mode deployment (`DEV=1`) also accepts its shared `KEY` secret as `x-key: <key>`.
+A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a missing or wrong key or token with `401` and a `WWW-Authenticate: Bearer error="invalid_token"` challenge, as the OAuth spec requires, plus a JSON-RPC error body; see [Connect a generic MCP client](#connect-a-generic-mcp-client).) The key is a session key (from signing in) or an agent key (`POST /api/keys`), which can be limited to one folder, made read-only and set to expire. Browsers can't set headers on a WebSocket, so the change feed also takes a one-time ticket from `POST /api/watch-ticket` as `?ticket=` (see [watch](#watch-the-change-feed)). A dev-mode deployment (`DEV=1`) also accepts its shared `KEY` secret as `x-key: <key>`.
 
 **Methods.** The drive reads the operation from the URL. The method isn't checked today, but please use the ones listed here (GET to read, POST to change, PUT to upload a chunk), because a later version may enforce them.
 
@@ -50,7 +50,8 @@ A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a 
 | HTTP | errno | Meaning |
 | --- | --- | --- |
 | 400 | `EINVAL`, `EISDIR`, `ENOTDIR` | Bad request, a file operation on a folder, or a folder operation on a file. |
-| 401 | `EACCES` | Missing or wrong key. |
+| 401 | `EAUTH` | Missing, wrong, turned-off or expired key. |
+| 403 | `EACCES`, `EROFS` | Outside the key's folder, or a write with a read-only key. |
 | 404 | `ENOENT` | The path, or a folder it needs, doesn't exist. |
 | 409 | `ECONFLICT` | Safe write or safe delete refused: the file is at another version. The body has `"version": <current>`. |
 | 409 | `EEXIST` | It already exists. This covers a safe write with `ifVersion=0` and mkdir. The body has `"version"` for files. |
@@ -413,6 +414,80 @@ There are two ways to sign in, and both reach the same drive with the same tools
 - **OAuth sign-in**, for claude.ai connectors and any MCP client that supports MCP authorization. You add the URL, the client opens a remoteSSD page in your browser, you sign in with the email link, and you choose what the app may reach.
 - **An agent key** in the `Authorization: Bearer rssd_...` header, for Claude Code, Cursor, scripts and anything that can't open a browser. Make the key with `POST /api/keys`.
 
+#### Connect a generic MCP client
+
+Everything a client needs, in one place:
+
+| | |
+| --- | --- |
+| Endpoint | `https://mcp.remotessd.com/mcp` |
+| Transport | Streamable HTTP, stateless (no session id). `POST` JSON-RPC with `Accept: application/json, text/event-stream`; answers are plain JSON. |
+| Auth, option 1 | OAuth 2.1 with discovery: the first request without a token gets `401` and `WWW-Authenticate: Bearer resource_metadata="…"`. Follow it (see "Endpoints and standards" below). The person signs in by email in a browser and chooses the folder and read-only setting. |
+| Auth, option 2 | `Authorization: Bearer rssd_...` with an agent key made in the web app (Agent keys, New key) or with `POST /api/keys`. |
+| Where the credential may be sent | An agent key only to `mcp.remotessd.com` (MCP) and `app.remotessd.com` (HTTP API). OAuth tokens only to `mcp.remotessd.com`. No other host ever asks for them. |
+| Tools | The 16 tools listed under [Tools](#tools). `whoami` checks the credential without touching files. |
+
+**Checking a connection.** Call `initialize`, then `tools/list`, then the `whoami` tool. `whoami` answers with the drive and what the key allows, and nothing else:
+
+```json
+{"drive":"3f9a1c0b7e5d2a4c6b8e","folder":"/","read_only":false,"expires":null}
+```
+
+`folder` is `"/"` for the whole drive, `read_only` is `true` when writes are refused, and `expires` is an ISO 8601 time or `null`. If `whoami` works but a file tool fails, the credential is fine and the problem is the path, the key's folder or read-only setting, or the drive's limits. The HTTP API has the same check, `GET https://app.remotessd.com/api/me`, which answers `{"drive": "...", "key": {"id", "kind", "name", "folder", "readOnly", "expires", "revoked", "created", "active"}}` (`expires` in milliseconds since 1970 or `null`).
+
+With curl, the whole check (an agent key in `$REMOTESSD_KEY`):
+
+```sh
+H=(-H "Authorization: Bearer $REMOTESSD_KEY" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream')
+curl -sS https://mcp.remotessd.com/mcp "${H[@]}" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}'
+curl -sS https://mcp.remotessd.com/mcp "${H[@]}" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}'
+```
+
+The second answer is `{"result":{"content":[{"type":"text","text":"{\"drive\":\"…\",\"folder\":\"/\",\"read_only\":false,\"expires\":null}"}]},"jsonrpc":"2.0","id":2}`.
+
+**Errors.** When the endpoint refuses a request (before any tool runs, so `initialize` and `tools/list` too), the body is a JSON-RPC error whose `data` says why:
+
+```json
+{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"remoteSSD key refused: key expired",
+ "data":{"reason":"expired_key","status":401,"request_id":"8f1c2a9b7d3e4f50-SJC","docs":"https://remotessd.com/agents/connect#troubleshooting"}}}
+```
+
+| HTTP | `reason` | Meaning and what to do |
+| --- | --- | --- |
+| 401 | `missing_credentials` | No `Authorization` header. Sign in with OAuth or send an agent key. |
+| 401 | `invalid_key` | The token or key is wrong, unknown or malformed. Check it was copied whole. |
+| 401 | `revoked_key` | The key was turned off. Ask the person for a new one, or connect again with OAuth. |
+| 401 | `expired_key` | The key's expiry passed. Ask the person for a new one. |
+| 403 | `insufficient_scope` | The token doesn't allow this. |
+| 429 | `rate_limited` | Too many requests. Wait for `Retry-After` seconds when present, then retry once. |
+| 429 | `quota_exceeded` | The drive's monthly operation limit (`EQUOTA`) is used up. Retrying won't help; the owner can upgrade. |
+| 503 | `unavailable` | The drive could not be reached. Retry with backoff. |
+
+Every 401 keeps the `WWW-Authenticate` challenge OAuth clients use for discovery. `request_id` is also sent as the `X-Request-Id` header; quote it when you contact support. File-level refusals (a path outside the key's folder, a write with a read-only key, `EQUOTA` during a call) come back as tool results with `isError: true` and a sentence that names the errno.
+
+#### Tested clients
+
+Run from a Linux host on 2026-12-02: `initialize`, `tools/list` and `whoami` with a valid agent key, then the same with an unknown, a turned-off and no key (each must answer `401` with the `reason` above). Also `initialize` against `https://mcp.remotessd.com/mcp` with an unknown key, which must answer `401`.
+
+| Client | Full check | mcp.remotessd.com |
+| --- | --- | --- |
+| curl 7.81 | Passes | `401` |
+| Node 22 `fetch` | Passes | `401` |
+| MCP TypeScript SDK 1.32 (`StreamableHTTPClientTransport`) | Passes | `401` |
+| Python 3.12 `requests` 2.34 | Passes | `401` |
+| Python `mcp` SDK 2.3 (`streamable_http_client`) | Passes | `401` |
+| Python 3.12 `urllib` | Passes | `401` |
+
+#### Troubleshooting
+
+- **`403` with `error code: 1010`.** The response comes from Cloudflare, the network edge, not from remoteSSD: the edge refused the HTTP client before the request reached the drive. It shouldn't happen, since no client signature is blocked on purpose. Contact support@remotessd.com with the time, the client and the Cloudflare Ray ID.
+- **`401`.** Read `error.data.reason`: `missing_credentials`, `invalid_key`, `revoked_key` or `expired_key` (see the table above). OAuth clients sign in again on their own.
+- **`429`.** `rate_limited`: wait `Retry-After` seconds, then retry once. `quota_exceeded` (`EQUOTA`): the monthly operation limit is used up; retrying won't help until the next month or an upgrade.
+- **A file tool fails but `whoami` works.** The path is outside the key's folder (`EACCES`), the key is read-only (`EROFS`), or the drive is over its limit (`EQUOTA`).
+- Service status: https://status.remotessd.com. Support: support@remotessd.com, with the `request_id`.
+
 #### Add remoteSSD to claude.ai (custom connector)
 
 1. In claude.ai, open Settings, then Connectors, and choose "Add custom connector". On a Team or Enterprise plan an owner adds it under the organization's connector settings first.
@@ -493,6 +568,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 
 | Tool | What it does |
 | --- | --- |
+| `whoami` | Reports the drive id, the key's folder, read-only flag and expiry. Touches no files. Read-only. |
 | `list_files` | Lists a folder. |
 | `read_file` | Returns the text with its version. Binary comes back as base64. Takes `offset`/`length` and returns up to 256 KB per call. |
 | `write_file` | Saves; the last save wins. |

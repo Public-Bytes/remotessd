@@ -42,7 +42,8 @@ remoteSSD is open source under the Apache License 2.0. See [License](#license).
 - **30 days of history.** List, read and restore any earlier version of a file, or undelete it.
 - **Live change feed.** Every client hears about every change over a WebSocket and drops exactly what changed.
 - **Built for agents.** Agent keys can be limited to one folder, made read-only and set to expire. Agents
-  can sign a person up by following [`join.txt`](https://remotessd.com/join.txt), and connect over MCP.
+  connect over MCP with OAuth sign-in or an agent key, check their access with the `whoami` tool, and,
+  with the person's go-ahead, sign them up through [`join.txt`](https://remotessd.com/join.txt).
 - **Server-side Git clone.** The drive clones a repository on Cloudflare's side; the files and a real
   `.git` folder appear at once.
 
@@ -66,7 +67,10 @@ Elsewhere, or for the CLI alone: `npm install -g remotessd` (Node 20+).
 pip install remotessd                          # Python SDK
 ```
 
-MCP clients connect to `https://mcp.remotessd.com/mcp` and sign in with OAuth. The desktop app for Linux
+MCP clients connect to `https://mcp.remotessd.com/mcp` and sign in with OAuth or an agent key. Everything a
+generic MCP client needs (transport, auth, a test call, error reasons, tested clients and troubleshooting)
+is in [Connect a generic MCP client](docs/api.md#connect-a-generic-mcp-client), and for people handing it
+to their agent at [remotessd.com/agents/connect](https://remotessd.com/agents/connect). The desktop app for Linux
 and macOS is described in [docs/desktop.md](docs/desktop.md).
 
 ## How it works
