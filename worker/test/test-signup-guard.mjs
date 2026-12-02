@@ -220,6 +220,14 @@ reset();
   okq(v.status === 503 && v.j.errno === "EBUSY", "D1 overloaded on verify: 503 busy");
 }
 
+// ---- per-address hourly limit says how long to wait
+reset();
+{
+  let r;
+  for (let i = 0; i < 6; i++) r = await signin("old@example.com", undefined, { ip: `192.0.2.${100 + i}` });
+  okq(r.status === 429 && /about (59|60) minutes/.test(r.j.error) && Number(r.h.get("retry-after")) > 3500, `6th link for one address in an hour: 429 with the wait (${r.j.error})`);
+}
+
 // ---- no cleanup on the hot path
 {
   seen.length = 0;

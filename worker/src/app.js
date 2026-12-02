@@ -54,8 +54,11 @@ const keyStub = async (env, token) => {
 // web app's delete dialog, since deleting needs a recent sign-in (DELETE /api/account in src/ops.js).
 async function emailLink(env, req, u, email, { next = null, then = null, captcha = null } = {}) {
   const db = env.DB, now = Date.now();
-  const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
-  if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
+  const recent = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
+  if (recent.n >= 5) {
+    const wait = Math.max(60, Math.ceil((recent.first + 3600_000 - now) / 1000));
+    return refusal({ status: 429, errno: "ERATE", error: `too many sign-in links for this address; try again in about ${Math.ceil(wait / 60)} minutes`, retry_after: wait });
+  }
   const g = await emailGuard(env, req, email, "links", { captcha, needCaptcha: true });
   if (g.status) return refusal(g);
   const token = b64url(rand(32)), hash = await sha(token);
