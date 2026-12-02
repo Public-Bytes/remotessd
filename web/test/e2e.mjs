@@ -5,7 +5,9 @@
 // ONLY=delete runs just sign-in and account deletion on all four; ONLY=restore just sign-in and the
 // whole-drive restore and its undo (COMBO=<combo name> picks one).
 // TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
-// emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts.
+// emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts, so a
+// deployment with Turnstile on needs Cloudflare's always-pass test pair (sitekey 1x00000000000000000000AA
+// or ...BB, secret 1x0000000000000000000000000000000AA) and NEW_EMAIL_PER_IP_HOURLY of 0 or above 10.
 import { chromium } from "playwright";
 import { deflateSync } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -63,7 +65,7 @@ async function run(combo) {
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
-  page.on("console", (m) => m.type() === "error" && !/status of 404|status of 401/.test(m.text()) && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && !/status of 404|status of 401|status of 503/.test(m.text()) && errors.push(m.text()));
   const shot = (s) => page.screenshot({ path: `${SHOTS}/${name}-${s}.png`, fullPage: false });
   const phone = width < 760;
   const nav = async (label) => {
@@ -83,21 +85,36 @@ async function run(combo) {
   const email = `webapp-${name}-${Date.now().toString(36)}@example.com`;
 
   // ---- sign in: email -> check inbox -> link lands signed in
-  let testLink = null;
+  let testLink = null, captcha = null, failNext = null;
   await page.route("**/api/auth/request", async (route) => {
+    captcha = (route.request().postDataJSON() || {}).captcha || null;
+    if (failNext) { const f = failNext; failNext = null; return route.fulfill(f); }
     const r = await route.fetch({ headers: { ...route.request().headers(), "x-test-key": TEST_KEY } });
     const body = await r.json(); testLink = body.testLink;
-    await route.fulfill({ response: r, json: { ok: body.ok, expiresIn: body.expiresIn } });
+    await route.fulfill({ response: r, json: body.ok ? { ok: body.ok, expiresIn: body.expiresIn } : body });
   });
+  const cfg = await (await fetch(APP + "/api/config")).json();
   await page.goto(APP + "/");
   await page.getByRole("heading", { name: /Sign in/ }).waitFor();
   const dark = await page.evaluate(() => document.documentElement.dataset.theme);
   check(t("theme follows system"), dark === (scheme === "dark" ? "dark" : "light"), dark);
+  if (cfg.turnstileSiteKey) {
+    // Turnstile: the widget loads (in an iframe from challenges.cloudflare.com) and its token goes with the request.
+    const loaded = await page.locator('[data-testid="turnstile"] iframe, [data-testid="turnstile"] input[name="cf-turnstile-response"]').first()
+      .waitFor({ state: "attached", timeout: 15000 }).then(() => true, () => false);
+    check(t("Turnstile widget loads on the sign-in page"), loaded);
+  }
   await shot("01-signin");
   await page.getByLabel("Email").fill(email);
+  // What people see when the service can't send email (Email Sending quota): the server's plain message.
+  failNext = { status: 503, headers: { "retry-after": "3600" }, json: { errno: "EUNAVAIL", error: "We can't send sign-in emails right now; please try again later.", retry_after: 3600 } };
+  await page.getByRole("button", { name: /Email me/ }).click();
+  const quotaMsg = await page.getByRole("alert").filter({ hasText: "We can't send sign-in emails right now" }).waitFor({ timeout: 10000 }).then(() => true, () => false);
+  check(t("email quota refusal shows a plain message"), quotaMsg);
   await page.getByRole("button", { name: /Email me/ }).click();
   await page.getByTestId("check-inbox").waitFor();
   check(t("check-your-inbox screen"), true);
+  if (cfg.turnstileSiteKey) check(t("sign-in request carries the Turnstile token"), typeof captcha === "string" && captcha.length > 10, String(captcha).slice(0, 24));
   await shot("02-check-inbox");
   check(t("dev-mode sign-in link returned"), !!testLink && testLink.startsWith(APP + "/signin?token="));
   await page.goto(testLink);
