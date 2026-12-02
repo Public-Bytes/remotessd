@@ -43,6 +43,13 @@ const w = await d("write", { path: P + "/a.txt" }, { method: "POST", body: "hell
 ok(w.status === 200 && w.cost.rowsWritten > 0 && near(w.cost.ops, expected(w.cost)), "a small save counts 1 + 2 per row written + 1 per 500 rows read", w.cost);
 const w2 = await d("write", { path: P + "/a.txt" }, { method: "POST", body: "hello again" });
 ok(w2.cost.ops > 5 && near(w2.cost.ops, expected(w2.cost)), "an overwrite (which keeps history) counts more than 5", w2.cost);
+// A client's inode number costs no extra row: the new entry's id becomes ino - 1.
+const ino = 2 ** 52 + Math.floor(Math.random() * 2 ** 40);
+const w3 = await d("write", { path: P + "/b.txt" }, { method: "POST", body: "hello" });
+const w4 = await d("write", { path: P + "/c.txt", ino }, { method: "POST", body: "hello" });
+ok(w4.status === 200 && w4.j.id + 1 === ino && w4.cost.rowsWritten === w3.cost.rowsWritten, "a new file with the client's inode number keeps it and writes no extra row", { plain: w3.cost.rowsWritten, ino: w4.cost.rowsWritten });
+const w5 = await d("write", { path: P + "/d.txt", ino }, { method: "POST", body: "hello" });
+ok(w5.status === 200 && w5.j.id + 1 !== ino, "an inode number already taken is not given twice", w5.j.id);
 
 // 2. A big file read counts one operation per R2 object it streams.
 const big = randomBytes(3 * 1024 * 1024);
