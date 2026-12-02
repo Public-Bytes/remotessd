@@ -1,11 +1,13 @@
 # Production launch checklist
 
-The production stack is two Workers and their storage, all deployed by `scripts/deploy.sh`:
+The production stack is two Workers and their storage, deployed by `scripts/deploy.sh`, plus the status page and the uptime monitor, each deployed from its own folder:
 
 | Piece | Production name | Address |
 | --- | --- | --- |
 | App Worker (web app, account API, drives, server-side clone, `/releases`, `/install.sh`, `/join.txt`) | `remotessd-drive` | `https://app.remotessd.com` |
 | MCP Worker (MCP over HTTP, OAuth) | `remotessd-mcp` | `https://mcp.remotessd.com/mcp` |
+| Status page Worker (`status/`) | `remotessd-status` | `https://status.remotessd.com` |
+| Uptime monitor Worker (`uptime/`, cron every 2 minutes, emails `ALERT_EMAIL`) | `remotessd-uptime` | none (cron only) |
 | D1 database (accounts, sign-in links, billing, agent sign-ups) | `remotessd-db` | |
 | R2 bucket (file chunks) | `remotessd-chunks` | |
 | R2 bucket (release files under `releases/`, bound as `RELEASES` and served at `/releases/` and `/install.sh`) | `remotessd-releases` | |
