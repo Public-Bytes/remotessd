@@ -1,0 +1,195 @@
+# Production launch checklist
+
+The production stack is two Workers and their storage, all deployed by `scripts/deploy.sh`:
+
+| Piece | Production name | Address |
+| --- | --- | --- |
+| App Worker (web app, account API, drives, server-side clone, `/releases`, `/install.sh`, `/join.txt`) | `remotessd-drive` | `https://app.remotessd.com` |
+| MCP Worker (MCP over HTTP, OAuth) | `remotessd-mcp` | `https://mcp.remotessd.com/mcp` |
+| D1 database (accounts, sign-in links, billing, agent sign-ups) | `remotessd-db` | |
+| R2 bucket (file chunks, release files under `releases/`) | `remotessd-chunks` | |
+| KV namespace (OAuth grants and tokens) | `remotessd-mcp-oauth` | |
+| Rate limits (`AUTH_RL`, `EMAIL_RL`) | namespace ids 7301, 7302 | |
+
+`scripts/deploy.sh staging` deploys the same code and the same config under `remotessd-staging-*`
+names on workers.dev, with request caps on and Stripe in test mode. Run it, and the end-to-end checks
+below, against staging before every production deploy. The two environments share nothing but the
+Cloudflare account and the Email Sending domain.
+
+Steps marked **(owner)** need someone with access to the Cloudflare dashboard, the Stripe account or
+the Apple developer account. Everything else is a command.
+
+## 0. Before launch day
+
+1. **(owner)** Email Sending is enabled for the sending domain, and the sender address in
+   `do-proto/wrangler.jsonc` (`EMAIL_FROM`, `send_email.allowed_sender_addresses`) is on it:
+
+       npx wrangler email sending list remotessd.com
+
+2. Staging is green: deploy it and run the rehearsal (section 9) with test-mode Stripe keys.
+
+       set -a; . ./staging.env; set +a      # ADMIN_KEY, TEST_KEY, STRIPE_SECRET_KEY=sk_test_...
+       RELEASE_VERSION=0.1.0 scripts/deploy.sh staging
+
+3. Release files exist for the version you will publish: `release/build.sh` needs Go (the version in
+   `mount/go.mod`); the macOS DMG is built and notarized on a Mac (section 6).
+
+## 1. Stripe account settings (owner)
+
+In the live Stripe account:
+
+1. **Managed Payments.** Decide whether Stripe acts as merchant of record. The Worker turns Managed
+   Payments off on its Checkout sessions unless the Worker var `MANAGED_PAYMENTS` is `on`. To use it,
+   add `"MANAGED_PAYMENTS": "on"` to `vars` in `do-proto/wrangler.jsonc` before step 3, and do the
+   live purchase in step 8. Products already carry the SaaS tax codes it needs.
+2. **Failed payments.** Settings, Billing, Subscriptions and emails: set the retry schedule, choose
+   "cancel the subscription" when retries fail, and turn on the failed-payment emails.
+3. **Business details and branding** on Checkout and the customer portal (name, icon, support email,
+   terms and privacy URLs).
+4. Create a restricted key (`rk_live_...`) with the permissions listed in [BILLING.md](BILLING.md),
+   or use the secret key. Keep it out of files and shell history.
+
+## 2. Production secrets
+
+Prepare them in a shell that keeps no history. Nothing here is written to disk by the deploy script;
+it passes secrets to Wrangler in a temporary file readable only by you and removes it.
+
+    set +o history
+    export ADMIN_KEY=$(openssl rand -hex 32)       # store it in your password manager
+    read -rs STRIPE_SECRET_KEY && export STRIPE_SECRET_KEY   # sk_live_... or rk_live_...
+
+Never set `TEST_KEY` or `DEV` in production; the script refuses `TEST_KEY` there, and a test-mode
+Stripe key.
+
+## 3. Deploy production
+
+    RELEASE_VERSION=0.1.0 scripts/deploy.sh production
+
+This creates or finds the D1 database, R2 bucket and KV namespace; applies D1 migrations; creates the
+Stripe products, prices, portal configuration and webhook endpoint (and stores the webhook's signing
+secret on the Worker); builds the web app; deploys both Workers with their custom domains; builds the
+mount binaries and publishes them and `install.sh` to R2; and smoke-tests both addresses.
+
+The custom domains (`app.remotessd.com`, `mcp.remotessd.com`) are created by the deploy itself, as
+Workers custom domains: Cloudflare adds the DNS records and certificates. **(owner)** If a DNS record
+already exists for either name, delete it first, or the deploy stops with a conflict. A new
+certificate can take a few minutes; until then the smoke test may fail on TLS. Run it again with:
+
+    APP_URL=https://app.remotessd.com MCP_URL=https://mcp.remotessd.com RELEASE_VERSION=0.1.0 BILLING=1 scripts/smoke.sh
+
+Running the deploy again is safe. If the webhook endpoint exists but its signing secret is lost,
+the script replaces the endpoint so Stripe issues a new secret.
+
+## 4. WAF rate-limiting rule (owner)
+
+Requests blocked in front of the Worker are not billed. In the Cloudflare dashboard, zone
+remotessd.com, Security, WAF, Rate limiting rules, create:
+
+- **Name:** remotessd app flood
+- **If incoming requests match:** `(http.host eq "app.remotessd.com" and (starts_with(http.request.uri.path, "/d/") or starts_with(http.request.uri.path, "/api/")))`
+- **With the same characteristics:** IP
+- **When rate exceeds:** 600 requests per 10 seconds
+- **Then:** Block, for 10 seconds
+
+Add a second rule with `http.host eq "mcp.remotessd.com"` and 300 requests per 10 seconds. Check from a
+shell that normal use passes: `scripts/smoke.sh` as above.
+
+## 5. Turnstile (owner, when sign-up spam appears)
+
+Sign-in and agent sign-up emails are already limited per network (`EMAIL_RL`), per address (5 a day)
+and for new addresses over the whole deployment (`NEW_EMAIL_HOURLY`). If spam gets past those, add
+Turnstile: create a widget for `app.remotessd.com` in the dashboard (Turnstile, Add widget, managed
+mode), put the site key in the web app's sign-in form, store the secret with
+`npx wrangler secret put TURNSTILE_SECRET -c do-proto/wrangler.production.generated.json`, and verify
+the token in `/api/auth/request`. `/api/join` is called by agents, not browsers, so it keeps relying on
+the email limits.
+
+## 6. Publish the macOS app (owner, on a Mac)
+
+Build, sign and notarize as described in [DESKTOP.md](DESKTOP.md), then add the files to a release
+folder and publish them to the production bucket:
+
+    cd desktop && npm ci && sh scripts/prepare-mount-mac.sh && npm run dist:mac
+    # notarize and staple the DMG, update its entry in dist/latest-mac.yml (DESKTOP.md, Notarization)
+    mkdir -p ../dist/releases/desktop/mac
+    cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
+    cd .. && release/publish.sh dist/releases remotessd-chunks
+
+`publish.sh` uploads versioned files first and the `latest` pointers last. Check:
+
+    curl -fsSI https://app.remotessd.com/releases/desktop/mac/latest-mac.yml
+    spctl -a -t open --context context:primary-signature -v remoteSSD-<version>-universal.dmg   # on a Mac, after download
+
+## 7. Website
+
+The marketing site is deployed from its own repository. Before deploying it:
+
+1. Render `join.txt` with the production addresses and publish it on the site as `/join.txt`:
+
+       sh do-proto/render-join-txt.sh > join.txt
+       grep -c 'https://app.remotessd.com' join.txt
+
+2. Point the site's links at `https://app.remotessd.com` (sign in, pricing checkout),
+   `https://mcp.remotessd.com/mcp` (connector URL), `https://app.remotessd.com/install.sh` (Linux) and
+   the DMG URL from step 6.
+3. Deploy the site and open each of those links from it.
+
+## 8. Live checks
+
+1. Sign up at `https://app.remotessd.com` with a real address; the email arrives from the sending
+   domain and the link signs you in.
+2. Create a key, then from a Linux machine:
+
+       curl -fsSL https://app.remotessd.com/install.sh | sh && remotessd-mount -version
+       REMOTESSD_URL=https://app.remotessd.com REMOTESSD_KEY=rssd_... npx -y remotessd ls /
+
+3. Add the MCP connector `https://mcp.remotessd.com/mcp` in an MCP client and sign in by email.
+4. Buy Personal with a real card from the Billing page, check the plan changes within a minute,
+   open the portal, cancel, and refund the charge in the Stripe dashboard.
+5. Watch the Workers' logs for errors for the first hour:
+
+       npx wrangler tail remotessd-drive --format pretty --status error
+
+## Rollback
+
+- **Worker code:** list versions and roll back to the previous one. Bindings, D1 and R2 data are
+  untouched.
+
+      npx wrangler deployments list --name remotessd-drive
+      npx wrangler rollback <version-id> --name remotessd-drive
+      npx wrangler rollback <version-id> --name remotessd-mcp
+
+- **D1 migrations** only add tables and columns, so older code runs on a newer schema. To restore data,
+  use Time Travel:
+
+      npx wrangler d1 time-travel info remotessd-db --timestamp <unix-time-before-the-change>
+      npx wrangler d1 time-travel restore remotessd-db --bookmark <bookmark>
+
+- **A bad mount release:** point `latest` back at the previous version:
+
+      printf '0.1.0\n' > latest && npx wrangler r2 object put remotessd-chunks/releases/mount/latest --file latest --remote
+
+- **A bad desktop release:** upload the previous `latest-mac.yml` (and `latest-linux.yml`) to
+  `releases/desktop/...` the same way.
+- **Billing:** to stop new purchases without a deploy, disable the webhook endpoint and the prices'
+  lookup keys in the Stripe dashboard; existing subscriptions keep their plan. Removing the
+  `STRIPE_SECRET_KEY` secret makes checkout and portal answer 503 ("billing isn't set up").
+- **Custom domains:** removing a domain from the Worker (dashboard, Workers, Settings, Domains)
+  takes the service offline at that address; the website and data are unaffected.
+
+## 9. Rehearsal on staging
+
+What to check on staging before each launch-day deploy (all with test-mode Stripe; `TEST_KEY` returns
+sign-in links in the API answer instead of emailing them):
+
+| Check | How |
+| --- | --- |
+| Web sign-up, files, keys, usage, versions | `APP=<staging app> TEST_KEY=... node web/test/e2e.mjs` |
+| Agent sign-up from `join.txt` | follow `<staging app>/join.txt` as an agent, with `x-test-key` on `/api/join` |
+| CLI from npm | `REMOTESSD_URL=<staging app> REMOTESSD_KEY=... npx -y remotessd ls /` |
+| Python SDK from PyPI | `pip install remotessd`, then `remotessd.Drive(url=..., key=...)` |
+| MCP with OAuth | `node mcp/test/oauth-test.mjs` |
+| Server-side clone | `node do-proto/test-clone.mjs` |
+| install.sh | `REMOTESSD_RELEASES=<staging app>/releases REMOTESSD_INSTALL_DIR=$(mktemp -d) sh -c "$(curl -fsSL <staging app>/install.sh)"` |
+| Checkout and portal | Billing page with card 4242 4242 4242 4242 |
+| Request meter | `curl -H "x-admin-key: $ADMIN_KEY" <staging app>/__stats` |
