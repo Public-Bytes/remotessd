@@ -16,7 +16,7 @@
   "name": "remotessd-drive",
   "main": "src/app.js",
   "compatibility_date": "2025-11-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"], // a clone's fetch reaches hosts as from the internet, never this zone's origins
   "workers_dev": false,
   // Replace with your own hostname. The routes and the URL vars below must agree.
   "routes": [{ "pattern": "app.remotessd.com", "custom_domain": true }],

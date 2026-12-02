@@ -28,6 +28,7 @@ import { Buffer } from "node:buffer";
 import zlib from "node:zlib";
 import { createHash } from "node:crypto";
 import { chunks as cdcChunks } from "./cdc.js";
+import { badName, goodBranch, OID } from "./gitnames.js";
 
 const INLINE = 64 * 1024; // as in drive.js: files up to this size are stored as small files
 const PIECE = 4 * 1024 * 1024; // pack pieces in R2 (the chunks of the .pack file)
@@ -99,8 +100,21 @@ export class GitRemote {
     this.headers = { "user-agent": "git/2.47.0 (remotessd)" };
     if (token) this.headers.authorization = "Basic " + Buffer.from("x-access-token:" + token).toString("base64");
   }
+  // Redirects are followed here, not by fetch: only to https hosts checkUrl accepts, and the token is
+  // sent only to the host it was given for.
   async get(u) {
-    const r = await fetch(u, { headers: { ...this.headers, "git-protocol": "version=2" }, redirect: "follow" });
+    let r, headers = { ...this.headers, "git-protocol": "version=2" };
+    const host = new URL(u).host;
+    for (let i = 0; ; i++) {
+      r = await fetch(u, { headers, redirect: "manual" });
+      if (![301, 302, 303, 307, 308].includes(r.status)) break;
+      const to = r.headers.get("location");
+      const next = to ? new URL(to, u).href : null;
+      if (i >= 5 || !next || checkUrl(next)) throw new GitError("the git server redirected to an address the drive won't follow");
+      if (new URL(next).host !== host) { const { authorization, ...h } = headers; headers = h; }
+      u = next;
+    }
+    Object.defineProperty(r, "finalUrl", { value: u });
     if (r.status === 401 || r.status === 403) throw new GitError(`the repository needs a token (HTTP ${r.status})`);
     return r;
   }
@@ -110,7 +124,8 @@ export class GitRemote {
     if (r.status === 404 && !this.url.endsWith(".git")) { const u2 = this.url + ".git"; const r2 = await this.get(u2 + "/info/refs?service=git-upload-pack"); if (r2.ok) { this.url = u2; r = r2; } }
     if (r.status === 404) throw new GitError("repository not found (or private: pass a token)");
     // Hosts that redirect to the canonical address (GitLab adds .git) expect the POST there too.
-    if (r.ok && r.url && r.url.startsWith("https://")) this.url = r.url.replace(/\/info\/refs\?.*$/, "");
+    // The POST goes with the token only to the host the token was given for.
+    if (r.ok && r.finalUrl && new URL(r.finalUrl).host === new URL(this.url).host) this.url = r.finalUrl.replace(/\/info\/refs\?.*$/, "");
     if (!r.ok) throw new GitError(`git server answered HTTP ${r.status}`);
     if (!/x-git-upload-pack-advertisement/.test(r.headers.get("content-type") || "")) throw new GitError("not a Git smart-HTTP server");
     const p = new PktReader(r.body);
@@ -138,6 +153,12 @@ export class GitRemote {
   }
   // Resolves ref (a branch, a tag, a commit id, or the default branch) to { oid, branch, name }.
   async resolve(ref) {
+    const r = await this.resolveRef(ref);
+    if (!OID.test(r.oid || "")) throw new GitError("the git server sent a bad commit id");
+    if (r.branch != null && !goodBranch(r.branch)) r.branch = null; // detached HEAD instead of an unsafe name
+    return r;
+  }
+  async resolveRef(ref) {
     if (ref && /^[0-9a-f]{40}$/.test(ref)) return { oid: ref, branch: null, name: ref };
     const want = ref ? [`refs/heads/${ref}`, `refs/tags/${ref}`, ref] : null;
     let refs = this.refs, head = this.symHead;
@@ -176,7 +197,7 @@ export class GitRemote {
         const x = await p.read();
         if (x.kind !== "data") { if (x.kind === "end") throw new GitError("no pack in the answer"); continue; }
         const s = line(x.data);
-        if (s.startsWith("shallow ")) shallow.push(s.slice(8));
+        if (s.startsWith("shallow ")) { if (OID.test(s.slice(8))) shallow.push(s.slice(8)); }
         else if (s.startsWith("ERR ")) throw new GitError(s.slice(4));
         else if (s === "packfile") break;
       }
@@ -188,7 +209,7 @@ export class GitRemote {
         if (x.kind === "end") throw new GitError("no pack in the answer");
         if (x.kind !== "data") continue;
         const s = line(x.data);
-        if (s.startsWith("shallow ")) shallow.push(s.slice(8));
+        if (s.startsWith("shallow ")) { if (OID.test(s.slice(8))) shallow.push(s.slice(8)); }
         else if (s.startsWith("ERR ")) throw new GitError(s.slice(4));
         else if (s === "NAK" || s.startsWith("ACK")) break;
       }
@@ -596,6 +617,7 @@ export class CloneJob extends DurableObject {
         const mode = parseInt(d.subarray(p, sp).toString(), 8), name = d.subarray(sp + 1, z).toString();
         const id = d.subarray(z + 1, z + 21).toString("hex");
         p = z + 21;
+        if (badName(name)) throw new GitError(`the repository has a file named ${JSON.stringify(name.slice(0, 100))}, which git refuses`);
         const path = dir ? dir + "/" + name : name;
         if (mode === 0o40000) { entries.push({ path, mode, sha: id, dir: true }); walk(id, path); }
         else entries.push({ path, mode, sha: id });
@@ -775,6 +797,7 @@ function checkUrl(s) {
   if (u.protocol !== "https:") return "only https:// Git URLs are supported";
   if (u.username || u.password) return "put credentials in token, not in the URL";
   if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(u.hostname) || !u.hostname.includes(".")) return "that host can't be reached from the drive";
+  if (/^[\d.]+$/.test(u.hostname) || /\.(local|internal|localhost)$/i.test(u.hostname)) return "that host can't be reached from the drive";
   return null;
 }
 
@@ -796,6 +819,9 @@ export async function cloneOp(d, name, a, k) {
   const path = norm(a.path);
   const bad = checkUrl(a.url);
   if (bad) return err(400, "EINVAL", bad);
+  const url = new URL(String(a.url)).href; // parsed: no line breaks or other raw input reach .git/config
+  if (/[\s"\\]/.test(url)) return err(400, "EINVAL", "url has characters a Git URL can't have");
+  if (path.split("/").some((s) => s === "." || s === "..")) return err(400, "EINVAL", "a path may not contain . or .. as a name");
   if (path === "/") return err(400, "EINVAL", "path must be a new or empty folder, not the drive's top");
   const depth = a.depth == null || a.depth === "" ? 1 : Number(a.depth);
   if (!Number.isInteger(depth) || depth < 0 || depth > 100000) return err(400, "EINVAL", "depth must be a whole number (0 = full history)");
@@ -815,10 +841,10 @@ export async function cloneOp(d, name, a, k) {
   const lim0 = d.limits();
   if (d.bytes >= lim0.storage) return err(507, "ENOSPC", `storage limit reached on the ${lim0.planName} plan`);
   const job = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
-  d.q("INSERT INTO clone_jobs(id,path,url,state,created) VALUES(?,?,?,'running',?)", job, path, String(a.url), now);
+  d.q("INSERT INTO clone_jobs(id,path,url,state,created) VALUES(?,?,?,'running',?)", job, path, url, now);
   const drive = a.drive || d.name;
   d.used.alarms++; // a Durable Object request to the job
-  const s = await jobStub(d, job).start({ job, drive, prefix: (d.acct && d.acct.drive) || drive, path, url: String(a.url), ref: a.ref || null, depth, token: a.token || null, by: k.id || k.kind });
+  const s = await jobStub(d, job).start({ job, drive, prefix: (d.acct && d.acct.drive) || drive, path, url, ref: a.ref || null, depth, token: a.token || null, by: k.id || k.kind });
   return { ...s, status: 202 };
 }
 

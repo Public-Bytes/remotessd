@@ -19,7 +19,7 @@
   "name": "remotessd-test-drive",
   "main": "src/app.js",
   "compatibility_date": "2025-11-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"], // a clone's fetch reaches hosts as from the internet, never this zone's origins
   "workers_dev": true,
   "limits": { "cpu_ms": 300000 },
   "observability": { "enabled": true },
