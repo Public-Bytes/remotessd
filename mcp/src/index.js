@@ -53,12 +53,18 @@ function explain(status, b, path) {
   return `Error ${status}${e ? " " + e : ""}: ${m || b.error || "request failed"}`;
 }
 
-function buildServer(call, limits = "") {
+function buildServer(call, limits = "", identity = null) {
   const server = new McpServer({ name: "remotessd", version: "0.1.0" }, {
     instructions: "remoteSSD is a shared drive that people and other agents use at the same time. Paths start with / (for example /notes.md). " + limits +
       "Use safe_write_file whenever you change a file someone else may also change, and follow its retry loop on a conflict. " + SAFE_WRITE_HELP,
   });
   const P = z.string().describe("Path on the drive, starting with /, for example /reports/q3.md");
+
+  server.registerTool("whoami", {
+    title: "Check this connection",
+    description: "Shows what this connection's key reaches, without touching any file: the drive id, the folder the key is limited to (\"/\" is the whole drive), whether it is read-only, and when it expires (null: never). Use it to check that the credential works before file operations.",
+    annotations: { readOnlyHint: true },
+  }, async () => text(JSON.stringify(identity)));
 
   server.registerTool("list_files", {
     title: "List a folder",
@@ -336,6 +342,29 @@ function buildServer(call, limits = "") {
   return server;
 }
 
+// MCP clients that fail at initialize or tools/list usually show only the HTTP status, so every refusal of
+// the /mcp endpoint carries a JSON-RPC error whose data says why, what to quote to support and where to read.
+const DOCS = "https://remotessd.com/agents/connect#troubleshooting";
+const requestId = (request) => request.headers.get("cf-ray") || crypto.randomUUID();
+function mcpError(request, status, reason, message, headers = {}) {
+  const id = requestId(request);
+  const h = new Headers(headers);
+  h.set("content-type", "application/json");
+  h.set("x-request-id", id);
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id: null,
+    error: { code: status === 401 ? -32001 : -32000, message, data: { reason, status, request_id: id, docs: DOCS } } }), { status, headers: h });
+}
+// The drive's answer to /api/me, as a reason an agent can act on.
+function refusal(me) {
+  if (me.status === 401) {
+    const e = String(me.error || "");
+    return /expired/.test(e) ? "expired_key" : /turned off/.test(e) ? "revoked_key" : "invalid_key";
+  }
+  if (me.status === 403) return "insufficient_scope";
+  if (me.status === 429) return me.errno === "EQUOTA" ? "quota_exceeded" : "rate_limited";
+  return "unavailable";
+}
+
 const TOKEN_RE = /^rssd_[0-9a-f]{20}_[A-Za-z0-9_-]{43}$/;
 const resourceOf = (env, origin) => `${env.PUBLIC_URL || origin}/mcp`;
 
@@ -349,16 +378,20 @@ const mcpHandler = {
     const me = await driveApi(env)("GET", "/api/me", { key });
     if (me.status === 401) {
       const md = `${env.PUBLIC_URL || u.origin}/.well-known/oauth-protected-resource/mcp`;
-      return Response.json({ jsonrpc: "2.0", error: { code: -32001, message: `remoteSSD key refused: ${me.error || "unauthorized"}` }, id: null },
-        { status: 401, headers: { "www-authenticate": `Bearer error="invalid_token", error_description="the remoteSSD key for this connection is turned off or expired", resource_metadata="${md}"` } });
+      return mcpError(request, 401, refusal(me), `remoteSSD key refused: ${me.error || "unauthorized"}`,
+        { "www-authenticate": `Bearer error="invalid_token", error_description="the remoteSSD key for this connection is turned off or expired", resource_metadata="${md}"` });
     }
-    if (!me.ok) return Response.json({ jsonrpc: "2.0", error: { code: -32000, message: me.error || "drive unavailable" }, id: null }, { status: me.status >= 500 ? 503 : me.status });
+    if (!me.ok) {
+      const status = me.status >= 500 ? 503 : me.status;
+      return mcpError(request, status, refusal(me), me.error || "drive unavailable", me.retry_after ? { "retry-after": String(me.retry_after) } : {});
+    }
     const m = u.pathname.match(/^\/mcp(?:\/([\w-]+))?\/?$/);
-    if (!m) return new Response("not found", { status: 404 });
+    if (!m) return mcpError(request, 404, "not_found", "no MCP endpoint here; use /mcp");
     const drive = (ctx.props.raw && m[1]) || env.DEFAULT_DRIVE || "-";
     const k = me.key || {};
     const limits = [k.folder && k.folder !== "/" ? `only the folder ${k.folder} and what is inside it` : "", k.readOnly ? "read-only (writes are refused)" : ""].filter(Boolean);
-    const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "");
+    const who = { drive: me.drive, folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
+    const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "", who);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     return transport.handleRequest(request);
@@ -411,6 +444,24 @@ export default {
     const origin = new URL(request.url).origin;
     const want = resourceOf(env, origin);
     if (!provider || providerFor !== want) { provider = makeProvider(env, origin); providerFor = want; }
-    return provider.fetch(request, env, ctx);
+    return withErrorBody(request, provider.fetch(request, env, ctx));
   },
 };
+
+// The OAuth provider answers a missing or unknown token with an empty 401 (or its own OAuth JSON). Keep its
+// status and WWW-Authenticate challenge, which clients use for discovery, and give the body the same
+// envelope as the other /mcp refusals.
+async function withErrorBody(request, pending) {
+  const r = await pending;
+  if (!/^\/mcp(\/|$)/.test(new URL(request.url).pathname) || (r.status !== 401 && r.status !== 403)) return r;
+  const type = r.headers.get("content-type") || "";
+  if (type.includes("json")) {
+    const b = await r.clone().json().catch(() => null);
+    if (b && b.jsonrpc) return r;
+  }
+  const auth = request.headers.get("authorization") || "";
+  const reason = r.status === 403 ? "insufficient_scope" : !auth ? "missing_credentials" : "invalid_key";
+  const message = { missing_credentials: "no credential: sign in with OAuth or send Authorization: Bearer <agent key>",
+    invalid_key: "the token or agent key is not valid for this server", insufficient_scope: "the token does not allow this" }[reason];
+  return mcpError(request, r.status, reason, message, r.headers);
+}

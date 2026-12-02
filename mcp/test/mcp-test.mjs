@@ -23,9 +23,16 @@ const call = async (name, args) => {
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
 ok(JSON.stringify(tools) === JSON.stringify(["clone_repository", "clone_status", "delete", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
-  "restore_version", "safe_write_file", "search", "undelete_file", "write_file"]), "tools/list has the 15 tools", tools.join(","));
+  "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 16 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
+
+// ---- whoami: the drive and what the key allows, and nothing else.
+const me = await call("whoami", {});
+const who = JSON.parse(me.text);
+ok(!me.isError && JSON.stringify(Object.keys(who).sort()) === '["drive","expires","folder","read_only"]' && who.folder === "/" && who.read_only === false,
+  "whoami reports drive, folder, read_only and expires only", me.text);
+ok(listed.find((t) => t.name === "whoami").annotations?.readOnlyHint, "whoami is read-only");
 
 // ---- The person writes notes.md (here through the CLI); an agent reads it over MCP and adds a line.
 const dir = "/mcptest-" + Date.now();
@@ -123,6 +130,19 @@ try {
   await bad.connect(new StreamableHTTPClientTransport(new URL(MCP_URL), { requestInit: { headers: { Authorization: "Bearer wrong" } } }));
   ok(false, "a wrong key is refused", "connected");
 } catch (e) { ok(/invalid_token|401/.test(String(e)), "a wrong key is refused with 401 invalid_token", String(e).slice(0, 120)); }
+
+// ---- Refusals carry a JSON-RPC error with a reason, a request id and a docs link; the OAuth challenge stays.
+const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } };
+async function refused(auth) {
+  const r = await fetch(MCP_URL, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...(auth ? { authorization: auth } : {}) }, body: JSON.stringify(init) });
+  return { status: r.status, wa: r.headers.get("www-authenticate") || "", b: await r.json().catch(() => null) };
+}
+for (const [auth, reason] of [[null, "missing_credentials"], ["Bearer wrong", "invalid_key"], ["Bearer rssd_00000000000000000000_" + "A".repeat(43), "invalid_key"]]) {
+  const r = await refused(auth);
+  const d = r.b?.error?.data || {};
+  ok(r.status === 401 && /resource_metadata="/.test(r.wa) && d.reason === reason && d.request_id && /^https:\/\//.test(d.docs),
+    `${auth ? auth.slice(0, 16) : "no credential"}: 401 with WWW-Authenticate and JSON reason ${reason}`, JSON.stringify(r.b));
+}
 
 await client.close();
 console.log(failed ? `${failed} FAILED` : "ALL PASSED");
