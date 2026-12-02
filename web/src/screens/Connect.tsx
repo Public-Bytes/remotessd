@@ -8,7 +8,9 @@ type Tab = (typeof TABS)[number];
 
 export function Connect() {
   const cfg = useAsync(() => api.config(), []);
-  const [tab, setTab] = useState<Tab>("Mount");
+  // ?tab=mcp (any case) opens that tab, for links from elsewhere in the app.
+  const asked = new URLSearchParams(location.search).get("tab")?.toLowerCase();
+  const [tab, setTab] = useState<Tab>(TABS.find((t) => t.toLowerCase() === asked) || "Mount");
   const drv = session.drive || "<drive>";
   const url = cfg.data?.apiUrl || location.origin;
   const mcp = cfg.data?.mcpUrl || "https://mcp.remotessd.com/mcp";
@@ -81,8 +83,9 @@ export function Connect() {
       {tab === "Python" && (
         <section className="card stack">
           <h2>Python SDK</h2>
-          <Snippet code={`pip install remotessd`} />
-          <Snippet code={`from remotessd import Drive, Conflict\n\nd = Drive(url="${url}", drive="${drv}", key="${KEY}")\nd.write("/notes.md", "hello\\n")\ntext, v = d.read_text("/notes.md", with_version=True)\nd.safe_write("/notes.md", text + "more\\n", v)   # raises Conflict if someone saved first\nd.append("/log.md", "one line\\n")                 # retries safely on conflict`} />
+          <p className="muted small">The SDK reads your agent key from <code>REMOTESSD_KEY</code>, so keep it out of your code.</p>
+          <Snippet code={`pip install remotessd\nexport REMOTESSD_KEY=${KEY}${login ? `\nexport REMOTESSD_URL=${url}` : ""}`} />
+          <Snippet code={`from remotessd import Drive, Conflict\n\nd = Drive()                                     # reads REMOTESSD_KEY\nd.write("/notes.md", "hello\\n")\ntext, v = d.read_text("/notes.md", with_version=True)\nd.safe_write("/notes.md", text + "more\\n", v)   # raises Conflict if someone saved first\nd.append("/log.md", "one line\\n")               # retries safely on conflict`} />
         </section>
       )}
 

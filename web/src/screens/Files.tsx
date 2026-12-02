@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
-import { navigate, busy } from "../App";
+import { navigate, busy, Link } from "../App";
 import { startDownload } from "../shell";
 import { Icon, Modal, fmtBytes, fmtDate, fmtWhen, toast } from "../ui";
 
@@ -195,7 +195,9 @@ export function Files({ path }: { path: string }) {
         </div>
       ) : (
         <div className="card flush">
-          {entries === null ? <div className="empty">Loading…</div> : sorted.length === 0 ? (
+          {entries === null ? <div className="empty">Loading…</div> : sorted.length === 0 && path === "/" ? (
+            <GetStarted upload={() => fileInput.current?.click()} />
+          ) : sorted.length === 0 ? (
             <div className="empty">
               <Icon n="upload" /><b style={{ color: "var(--ink)" }}>This folder is empty</b>
               <span>Drop files here, or use Upload.</span>
@@ -531,5 +533,43 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
           ))}
       </div>
     </Modal>
+  );
+}
+
+// Shown only when the whole drive is empty, so a new account sees what to do next.
+function GetStarted({ upload }: { upload: () => void }) {
+  return (
+    <div className="getstart" data-testid="get-started">
+      <div className="stack" style={{ gap: 4 }}>
+        <h2>Get started</h2>
+        <p className="muted small">Your drive is empty. Mount it, connect an agent, or add a few files.</p>
+      </div>
+      <ol>
+        <li>
+          <span className="n" aria-hidden="true">1</span>
+          <div className="grow">
+            <b>Mount it on your computer</b>
+            <p className="muted small">It appears as a normal folder at <code>~/remoteSSD</code> on Mac and Linux.</p>
+          </div>
+          <Link to="/connect?tab=mount" className="btn"><Icon n="files" />Mount</Link>
+        </li>
+        <li>
+          <span className="n" aria-hidden="true">2</span>
+          <div className="grow">
+            <b>Connect an agent</b>
+            <p className="muted small">Claude, Cursor and other MCP apps sign in with your email. For servers and scripts, make an <Link to="/keys">agent key</Link>.</p>
+          </div>
+          <Link to="/connect?tab=mcp" className="btn"><Icon n="plug" />Connect</Link>
+        </li>
+        <li>
+          <span className="n" aria-hidden="true">3</span>
+          <div className="grow">
+            <b>Or drop files here</b>
+            <p className="muted small">Drag files onto this page, or use Upload.</p>
+          </div>
+          <button onClick={upload}><Icon n="upload" />Upload</button>
+        </li>
+      </ol>
+    </div>
   );
 }
