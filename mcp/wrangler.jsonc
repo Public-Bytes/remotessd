@@ -15,7 +15,8 @@
   "workers_dev": false,
   // Replace with your own hostname; PUBLIC_URL must match it.
   "routes": [{ "pattern": "mcp.remotessd.com", "custom_domain": true }],
-  "observability": { "enabled": true },
+  // Invocation logs (each request's full URL) are off: sign-in links carry a one-time token in the query.
+  "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": { "DEFAULT_DRIVE": "-", "PUBLIC_URL": "https://mcp.remotessd.com" },
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
   "services": [{ "binding": "DRIVE", "service": "remotessd-drive" }]

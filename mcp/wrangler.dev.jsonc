@@ -9,7 +9,8 @@
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "workers_dev": true,
-  "observability": { "enabled": true },
+  // Invocation logs (each request's full URL) are off: sign-in links carry a one-time token in the query.
+  "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": { "DEFAULT_DRIVE": "-" },
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
   "services": [{ "binding": "DRIVE", "service": "remotessd-test-drive" }]

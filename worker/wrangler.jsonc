@@ -23,7 +23,10 @@
   "routes": [{ "pattern": "app.remotessd.com", "custom_domain": true }],
   "limits": { "cpu_ms": 300000 },
   // Workers Logs: structured JSON logs (src/obs.js), 7 days. head_sampling_rate lowers volume if needed.
-  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // Invocation logs are off: they record each request's full URL, and older clients still send ?key= on
+  // the change feed and download links. The Worker's own logs carry what operators need (docs/operations.md).
+  // redact_query_string also keeps query strings out of anything else Cloudflare records (traces).
+  "observability": { "enabled": true, "head_sampling_rate": 1, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } },
   // The alert check (src/ops.js, docs/operations.md), every 10 minutes.
   "triggers": { "crons": ["*/10 * * * *"] },
   "assets": {
