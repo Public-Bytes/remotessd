@@ -234,8 +234,13 @@ What the model leaves out, and why that is safe:
 ## Abuse
 
 - **Wrong keys.** A malformed key is refused by the Worker. A well-formed key that the drive doesn't know
-  costs a Worker request and a Durable Object request. With the rate-limit binding `AUTH_RL`, a network
-  that sends 20 of those in a minute is refused at the Worker for a minute.
+  costs a Worker request and a Durable Object request. A key with a made-up drive id costs the same and
+  stores nothing: a drive's Durable Object creates its tables only when its account signs in for the first
+  time. With the rate-limit binding `AUTH_RL`, a network that sends 20 wrong keys in a minute for one drive
+  is refused that drive at the Worker for a minute (429 `ERATE` with `Retry-After`); other drives from the
+  same network keep working, so one client with a revoked key doesn't lock out an office behind one
+  address. With `AUTH_IP_RL`, a network that sends wrong keys for 60 different drives in a minute is
+  refused every drive for a minute.
 - **Sign-in and agent sign-up emails.** Per address: 5 an hour and 5 a day of each kind. Per network:
   `EMAIL_RL` (5 a minute). Addresses without an account: at most `NEW_EMAIL_HOURLY` emails an hour over the
   whole deployment (default 100), so a flood of sign-ups for made-up addresses costs at most about $25 a

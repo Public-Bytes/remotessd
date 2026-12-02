@@ -1,5 +1,12 @@
 # Release notes
 
+## Service: wrong-key limits per drive
+
+- Too many wrong keys from one network now block only the drive they are for, from that network, for a
+  minute (429 `ERATE` with `Retry-After`); other drives behind the same address keep working. Wrong keys
+  for many different drives from one network still block the network for a minute.
+- A key with a made-up drive id is refused with 401 and leaves nothing stored on the service.
+
 ## Mount 0.2.2 and desktop 0.1.2
 
 The mount (`remotessd-mount`, from `install.sh`) is at 0.2.2 and the desktop app, which bundles it, at

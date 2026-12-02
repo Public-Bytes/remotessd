@@ -191,6 +191,27 @@ The threshold is set far above what clients do, because a mount on a fast link i
 
 A blocked client gets HTTP 429 from Cloudflare (not JSON) for 10 seconds. The mount, the CLI and the SDKs treat a 429 as a refusal, not something to retry, so the operation fails; that is why the limit sits so far above normal use. Check Security → Events in the dashboard for the rule's hits, and raise the limit if a real client ever shows up there.
 
+### Wrong keys
+
+The app Worker refuses clients that keep sending wrong keys before they wake a drive (`src/badkey.js`),
+with two optional rate-limit bindings in `wrangler.jsonc`:
+
+| binding | counts | over the limit |
+|---|---|---|
+| `AUTH_RL` (20 a minute) | wrong-key answers per network (client IP) and drive | that drive is refused to that network for a minute |
+| `AUTH_IP_RL` (60 a minute) | different drives a network sends wrong keys for, each counted once a minute | every drive is refused to that network for a minute |
+
+Refusals are `429 {"errno":"ERATE","retry_after":<s>}` with a `Retry-After` header, logged as `refusal`
+events. A person locked out by `AUTH_RL` usually has a client with a revoked or expired key on that drive;
+other drives on the same network are unaffected. Rate-limit bindings count per Cloudflare location and
+are approximate, and the block lists are kept per Worker isolate, so a few more requests may reach a drive
+before every isolate refuses them. Each binding needs a `namespace_id` that is unique on the account.
+
+A key with a well-formed but made-up drive id reaches a Durable Object that has never been created. It
+answers `401 EAUTH` ("unknown key", the same as a wrong key for a real drive) and stores nothing: a drive's
+tables are created only by its first sign-in (or, on a dev deployment, by the dev key). Durable Objects
+that earlier versions created this way hold only empty tables; they cost a few KB each and can be left.
+
 ## Backups
 
 What holds data, and how it is protected:
