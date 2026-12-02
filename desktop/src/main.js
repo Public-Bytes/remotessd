@@ -315,8 +315,9 @@ Object.assign(updater, {
   // Reads the signed feed; throws unless the update electron-updater found is the one it lists.
   async verifyFeed(info) {
     const name = this.feedName(), get = async (u) => {
-      const r = await net.fetch(u, { cache: "no-store" });
-      if (!r.ok || new URL(r.url).protocol !== new URL(RELEASES).protocol) throw new Error(`${u}: HTTP ${r.status}`);
+      // No redirects: Electron's net.fetch leaves Response.url empty, so where one led couldn't be checked.
+      const r = await net.fetch(u, { cache: "no-store", redirect: "error" });
+      if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`);
       return Buffer.from(await r.arrayBuffer());
     };
     const [feed, sig] = await Promise.all([get(`${this.feedBase()}/${name}`), get(`${this.feedBase()}/${name}.sig`)]);
