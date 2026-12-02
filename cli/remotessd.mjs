@@ -119,13 +119,13 @@ function client(cfg) {
     if (r.status === 404) throw new Fail(EXIT.NOTFOUND, `${what}: not found`);
     if (r.status === 409) {
       const err = new Fail(EXIT.CONFLICT, e === "ECONFLICT" ? `${what}: changed since version given (now version ${b.version})`
-        : e === "EEXIST" ? `${what}: already exists${b.version != null ? ` (version ${b.version})` : ""}` : `${what}: ${e || "conflict"}`);
+        : e === "EEXIST" ? `${what}: already exists${b.version != null ? ` (version ${b.version})` : ""}` : `${what}: ${b.error || e || "conflict"}`);
       err.version = b.version; err.errno = e; throw err;
     }
     if (r.status >= 500) throw new Fail(EXIT.NETWORK, `${what}: server error ${r.status} ${b.error || ""}`.trim());
     throw new Fail(EXIT.ERROR, `${what}: ${e || r.status} ${b.error || ""}`.trim());
   };
-  const json = async (op, q, init, what = q?.path) => (await check(await call(op, q, init), what)).json();
+  const json = async (op, q, init, what = q?.path ?? op) => (await check(await call(op, q, init), what)).json();
   return { call, check, json };
 }
 
