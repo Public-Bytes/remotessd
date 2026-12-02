@@ -1,7 +1,7 @@
 import { api } from "../api";
 import { Link } from "../App";
 import { fmtBytes, fmtNum, useAsync } from "../ui";
-import { aboutSaves } from "../plans";
+import { OPS_PER_SAVE, aboutSaves } from "../plans";
 
 const monthName = (m: string) => new Date(m + "-01T00:00:00Z").toLocaleDateString([], { month: "long", year: "numeric", timeZone: "UTC" });
 const dayName = (d: string) => new Date(d + "T00:00:00Z").toLocaleDateString([], { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
@@ -45,7 +45,7 @@ export function UsagePage() {
           </div>
           <section className="card stack">
             <h2>What counts</h2>
-            <p className="muted small">A save is a small change to an existing file, kept with its history, and costs about 13 operations. Each request that reaches your drive counts one, plus what it takes to serve: a stat, a listing or a small read is 1, a big file read 1 plus 1 per MB or so, an upload about 20 per MB. Cache hits on your computer and change-feed messages are free. Calls through MCP, the CLI, the Python SDK and the API always reach the drive, so each one counts.</p>
+            <p className="muted small">A save is a small change to an existing file, kept with its history, and costs about {OPS_PER_SAVE} operations. Each request that reaches your drive counts one, plus what it takes to serve: a stat, a listing or a small read is 1, a big file read 1 plus 1 per MB or so, an upload about 20 per MB. Cache hits on your computer and change-feed messages are free. Calls through MCP, the CLI, the Python SDK and the API always reach the drive, so each one counts.</p>
           </section>
           <div className="row wrap"><Link to="/billing" className="btn">See plans</Link><button className="ghost" onClick={u.reload}>Refresh</button></div>
         </>

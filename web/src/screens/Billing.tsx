@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { inShell, openExternal } from "../shell";
 import { Icon, fmtNum, toast, useAsync } from "../ui";
-import { PLANS, paidPlan } from "../plans";
+import { OPS_PER_SAVE, PLANS, paidPlan } from "../plans";
 
 // Checkout and the billing portal are Stripe pages. In the shells they open in the system browser; in a
 // browser they open in this tab and come back to /billing.
@@ -106,7 +106,7 @@ export function BillingPage() {
           </div>
         ))}
       </div>
-      <p className="tiny">A save is a small change to an existing file, kept with its history; each costs about 13 operations. Stats, listings and small reads are 1 operation each, and reads answered from a mounted drive's local cache are free.</p>
+      <p className="tiny">A save is a small change to an existing file, kept with its history; each costs about {OPS_PER_SAVE} operations. Stats, listings and small reads are 1 operation each, and reads answered from a mounted drive's local cache are free.</p>
     </div>
   );
 }
