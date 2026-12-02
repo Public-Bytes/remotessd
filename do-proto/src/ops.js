@@ -3,10 +3,11 @@
 // - /api/admin/metrics            hourly counters, storage totals and busiest drives (x-admin-key)
 // - /api/admin/alerts/check       evaluates the alert rules now, optionally sending the alert email
 // - /api/admin/accounts/...       lookup, suspend, unsuspend, revoke-keys, session, delete (erasure)
+// - DELETE /api/account           the same erasure, asked for by the person with a fresh session
 // - scheduled()                   the alert check, on the cron in wrangler.jsonc
 // - structured logs and counters (src/obs.js) for every answer: errors, refusals, quota, webhooks, clones
-import app from "./app.js";
-import { AccountDrive } from "./account-drive.js";
+import app, { harden } from "./app.js";
+import { AccountDrive, sha } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
 import { stripe } from "./billing.js";
@@ -284,31 +285,70 @@ async function adminApi(req, env, u, ctx) {
     }
     case "delete": {
       if (b.confirm !== acct.drive) return J({ errno: "EINVAL", error: "confirm must equal the account's drive id", drive: acct.drive }, 400);
-      // Stripe first: if the customer can't be deleted, nothing is deleted and the request can be repeated.
-      const bill = await env.DB.prepare("SELECT customer FROM billing WHERE account=?").bind(acct.id).first();
-      let stripeCustomer = "none";
-      if (bill && bill.customer) {
-        if (!env.STRIPE_SECRET_KEY) return J({ errno: "EUNAVAIL", error: "this account has a Stripe customer but STRIPE_SECRET_KEY is not set" }, 503);
-        try { await stripe(env, "DELETE", `customers/${bill.customer}`); stripeCustomer = "deleted"; } catch (e) {
-          if (e.status !== 404) return J({ errno: "EIO", error: "deleting the Stripe customer failed: " + String(e.message).slice(0, 200) }, 502);
-          stripeCustomer = "already gone";
-        }
-      }
-      const eid = await emailId(env, acct.email);
-      await env.DB.prepare("INSERT INTO deletions(drive,account,email_id,requested) VALUES(?,?,?,?) ON CONFLICT(drive) DO NOTHING").bind(acct.drive, acct.id, eid, Date.now()).run();
-      const w = await stub.op("admin_wipe", {}, { internal: true });
-      if (w.status !== 202) return out(w);
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM billing WHERE account=?").bind(acct.id),
-        env.DB.prepare("DELETE FROM links WHERE email=?").bind(acct.email),
-        env.DB.prepare("DELETE FROM joins WHERE email=? OR drive=?").bind(acct.email, acct.drive),
-        env.DB.prepare("DELETE FROM accounts WHERE id=?").bind(acct.id),
-      ]);
-      audit({ emailId: eid, stripeCustomer });
-      return J({ drive: acct.drive, account: acct.id, state: "deleting", stripeCustomer }, 202);
+      const r = await eraseAccount(env, acct);
+      const { emailId: eid, ...rest } = r;
+      if (r.status === 202) audit({ emailId: eid, stripeCustomer: r.stripeCustomer });
+      return out(rest);
     }
   }
   return J({ errno: "ENOENT", error: "no such admin API" }, 404);
+}
+
+// ---------- account erasure ----------
+
+// Deletes an account and all its data; used by the admin API and by the person's own DELETE /api/account.
+// Stripe first: if the customer can't be deleted, nothing is deleted and the request can be repeated.
+// Deleting the customer also cancels its subscriptions at once. Then every key is turned off, the D1 rows
+// go, and the drive erases its R2 objects and storage in the background (RemotessdDrive.wipeStep).
+export async function eraseAccount(env, acct) {
+  const bill = await env.DB.prepare("SELECT customer FROM billing WHERE account=?").bind(acct.id).first();
+  let stripeCustomer = "none";
+  if (bill && bill.customer) {
+    if (!env.STRIPE_SECRET_KEY) return err(503, "EUNAVAIL", "this account has a Stripe customer but STRIPE_SECRET_KEY is not set");
+    try { await stripe(env, "DELETE", `customers/${bill.customer}`); stripeCustomer = "deleted"; } catch (e) {
+      if (e.status !== 404) return err(502, "EIO", "deleting the Stripe customer failed: " + String(e.message).slice(0, 200));
+      stripeCustomer = "already gone";
+    }
+  }
+  const eid = await emailId(env, acct.email);
+  await env.DB.prepare("INSERT INTO deletions(drive,account,email_id,requested) VALUES(?,?,?,?) ON CONFLICT(drive) DO NOTHING").bind(acct.drive, acct.id, eid, Date.now()).run();
+  const w = await stubOf(env, acct.drive).op("admin_wipe", {}, { internal: true });
+  if (w.status !== 202) return w;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM billing WHERE account=?").bind(acct.id),
+    env.DB.prepare("DELETE FROM links WHERE email=?").bind(acct.email),
+    env.DB.prepare("DELETE FROM joins WHERE email=? OR drive=?").bind(acct.email, acct.drive),
+    env.DB.prepare("DELETE FROM accounts WHERE id=?").bind(acct.id),
+  ]);
+  return { status: 202, drive: acct.drive, account: acct.id, state: "deleting", stripeCustomer, emailId: eid };
+}
+
+// How recent a sign-in must be to delete the account. An older session asks for a confirmation link by
+// email (POST /api/account/delete-link), which signs in afresh.
+const FRESH_MS = 10 * 60_000;
+
+// DELETE /api/account {confirm: "<the account's email>"}, with a session signed in within FRESH_MS.
+async function deleteOwnAccount(req, env) {
+  const tok = ((req.headers.get("authorization") || "").match(/^Bearer\s+(rssd_([0-9a-f]{20})_[A-Za-z0-9_-]{43})$/i) || []);
+  if (!tok[1]) return J({ errno: "EAUTH", error: "missing or malformed key (Authorization: Bearer rssd_...)" }, 401);
+  const drive = tok[2];
+  const who = await stubOf(env, drive).op("whoami", {}, { h: await sha(tok[1]) });
+  if (who.status !== 200) return out(who);
+  if (who.key.kind !== "session") return J({ errno: "EACCES", error: "deleting the account needs a signed-in session, not an agent key" }, 403);
+  const acct = await env.DB.prepare("SELECT * FROM accounts WHERE drive=?").bind(drive).first();
+  if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
+  const b = await req.json().catch(() => ({}));
+  if (String(b.confirm || "").trim().toLowerCase() !== acct.email) return J({ errno: "EINVAL", error: "confirm must be the account's email address" }, 400);
+  // Tests (TEST_KEY deployments only) can shorten the window to see the refusal without waiting.
+  const fresh = env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY && req.headers.get("x-test-fresh-ms")
+    ? Number(req.headers.get("x-test-fresh-ms")) : FRESH_MS;
+  if (!(Date.now() - who.key.created < fresh)) {
+    return J({ errno: "ESTALE", error: "sign in again first: deleting the account needs a sign-in from the last 10 minutes (POST /api/account/delete-link emails a link)" }, 403);
+  }
+  const r = await eraseAccount(env, acct);
+  if (r.status === 202) log("warn", "account_self_delete", { account: acct.id, drive, emailId: r.emailId, stripeCustomer: r.stripeCustomer });
+  const { emailId: _, ...rest } = r;
+  return out(rest);
 }
 
 // ---------- alerts ----------
@@ -385,11 +425,14 @@ export default {
     let res;
     try {
       if (u.pathname.startsWith("/api/admin/") && u.pathname !== "/api/admin/plan") res = await adminApi(req, env, u, ctx);
+      else if (u.pathname.replace(/\/+$/, "") === "/api/account" && req.method === "DELETE") res = await deleteOwnAccount(req, env);
       if (!res) res = await app.fetch(req, env, ctx);
     } catch (e) {
       log("error", "uncaught", { where: u.pathname.slice(0, 60), error: String(e && e.stack || e) });
       res = J({ errno: "EIO", error: "internal error" }, 500);
     }
+    // Every drive answer is inert content, including refusals made before the drive (see harden in app.js).
+    if (u.pathname.startsWith("/d/") && res.status !== 101 && !res.headers.has("content-security-policy")) res = harden(res);
     try { await observe(req, u, res, Date.now() - t0); } catch {}
     maybeFlush(env, ctx);
     return res;

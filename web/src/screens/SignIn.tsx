@@ -4,8 +4,12 @@ import { Logo } from "../ui";
 
 // Sign in by email link: enter email -> "check your inbox" -> the emailed link opens /signin?token=...,
 // which signs in with a POST (so mail scanners that open links can't use it up) and lands in the app.
-export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
-  const token = new URLSearchParams(location.search).get("token");
+export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
+  const qs = new URLSearchParams(location.search);
+  const token = qs.get("token");
+  // then=delete: the link confirms deleting the account, so it lands on the delete dialog.
+  const then = qs.get("then") === "delete" ? "/account?delete=1" : undefined;
+  const [deleted] = useState(qs.get("deleted") === "1");
   const [step, setStep] = useState<"email" | "sent" | "verifying" | "failed">(token ? "verifying" : "email");
   const [email, setEmail] = useState(session.email || "");
   const [err, setErr] = useState<string | null>(null);
@@ -17,7 +21,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     started.current = true;
     history.replaceState(null, "", "/signin"); // the token is single-use; keep it out of history
     api.verify(token).then(
-      (r) => { session.save(r.session, r.account.email); onSignedIn(); },
+      (r) => { session.save(r.session, r.account.email); onSignedIn(then); },
       (e) => { setErr(e instanceof ApiError ? e.message : "Couldn't reach remoteSSD. Check your connection and try again."); setStep("failed"); },
     );
   }, []);
@@ -36,6 +40,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         <div className="logo"><Logo height={30} /></div>
         {step === "email" && (
           <form className="stack" onSubmit={send}>
+            {deleted && <div className="notice ok" role="status" data-testid="account-deleted">Your account was deleted. Your files are being erased now.</div>}
             <div className="stack" style={{ gap: 6 }}>
               <h1 style={{ fontSize: 20 }}>Sign in or create an account</h1>
               <p className="muted small">We'll email you a link. No password needed.</p>

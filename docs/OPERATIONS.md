@@ -41,6 +41,7 @@ The Worker writes one JSON object per line, with `level` (`info`, `warn` or `err
 | `clone_started`, `clone_failed` | info, warn | server-side clone jobs |
 | `alarm_failed` | error | a drive's background alarm (history moves, cleanup) threw; the runtime retries it |
 | `account_created`, `account_erased` | info | sign-ups and finished account deletions |
+| `account_self_delete` | warn | a person deleted their own account (`DELETE /api/account`) |
 | `admin_action` | warn | every admin action on an account (an audit trail) |
 | `email_sent`, `email_failed` | info, error | Cloudflare Email Sending results |
 | `alert`, `alert_email_failed` | warn, error | alert rules that fired |
@@ -56,6 +57,8 @@ One exception is on purpose: with `EMAIL_MODE` set to `log` (test deployments on
 - **Logpush** (optional, for longer retention or your own log store): Workers Trace Events can be pushed to R2, S3 or another destination. Turn on `"logpush": true` in `wrangler.jsonc`, then create a job in the dashboard under Analytics & Logs → Logpush → Workers trace events. To keep logs on Cloudflare, push to an R2 bucket of its own (for example `remotessd-logs`) with a lifecycle rule that deletes objects after 30 days, so logs never outlive the deletion promise below.
 
 ## Metrics
+
+`GET /__stats` (admin key) is the quick request meter: `requests` is the larger of `driveRequests` (operations the drives served, kept in each drive) and `workerRequests` (every request the Worker answered, from `ops_hourly` below, including account API calls and the MCP server's calls through its service binding), with `cap` when `DRIVE_CAP` is set. Requests the MCP Worker answers on its own (OAuth and discovery) are not in it; see that Worker's dashboard.
 
 `GET /api/admin/metrics?hours=24` (up to 2,160 hours) returns:
 
@@ -247,7 +250,9 @@ Every action is logged as `admin_action`. If the abuse is sign-up spam rather th
 
 ### Deletion requests (erasure)
 
-To delete an account and all its data, confirm with the account's drive id (from `lookup`) so a typo can't delete the wrong account:
+People can delete their own account: Account → Delete account in the web app, or `DELETE /api/account` with a session signed in within the last 10 minutes and the account's email as confirmation (docs/API.md, "Deleting an account"). It runs the same steps as the admin delete below, is logged as `account_self_delete` (with the salted email hash, never the address) and its progress shows in `GET /api/admin/accounts/delete?drive=`. Use the admin delete for requests that reach you by email or support.
+
+To delete an account and all its data for someone, confirm with the account's drive id (from `lookup`) so a typo can't delete the wrong account:
 
 ```
 curl -s -X POST "$APP/api/admin/accounts/delete" -H "x-admin-key: $ADMIN" -H "content-type: application/json" \
@@ -285,5 +290,7 @@ Signing up again with the same address afterwards creates a new, empty account.
 | `ALERT_EMAIL` | var | where alert emails go; empty = alerts are only logged |
 | `ALERT_*` | var | thresholds and rate limits (table under "Alerts") |
 | `EMAIL_MODE`, `EMAIL_FROM` | var | the sender used for sign-in and alert emails |
+
+`scripts/deploy.sh` applies the D1 migrations, deploys with `src/ops.js` as the entry and the alert cron, sets `ALERT_EMAIL` from the environment, and creates a random `LOG_SALT` on the first deploy (keeping it afterwards) unless one is given.
 
 D1 tables used by operations (migration `0004_ops.sql`): `ops_hourly`, `drive_usage`, `ops_alerts` and `deletions`. Apply it with `npx wrangler d1 migrations apply remotessd-db --remote` before deploying this version.

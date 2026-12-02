@@ -75,7 +75,7 @@ export function App() {
   if (path === "/join") return <><Join onSignedIn={() => setSignedIn(true)} /><Toaster /></>;
 
   if (path === "/signin" || !signedIn) {
-    return <><SignIn onSignedIn={() => { setSignedIn(true); navigate("/files", true); }} /><Toaster /></>;
+    return <><SignIn onSignedIn={(to = "/files") => { setSignedIn(true); navigate(to, true); }} /><Toaster /></>;
   }
 
   const top = "/" + path.split("/")[1];
@@ -86,7 +86,8 @@ export function App() {
     case "/connect": page = <Connect />; break;
     case "/usage": page = <UsagePage />; break;
     case "/billing": page = <BillingPage />; break;
-    case "/account": page = <Account onSignedOut={() => { setSignedIn(false); navigate("/signin", true); }} />; break;
+    case "/account": page = <Account onSignedOut={() => { setSignedIn(false); navigate("/signin", true); }}
+      onDeleted={() => { setSignedIn(false); navigate("/signin?deleted=1", true); }} />; break;
     default: page = <div className="page"><h1>Not found</h1><p className="muted">There's no page here. <Link to="/files">Go to your files</Link>.</p></div>;
   }
 

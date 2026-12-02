@@ -6,6 +6,8 @@
 // page does (payment page API, test card token tok_visa), waits for the real webhook to move the account to
 // Personal, opens a portal session, cancels at the period end (the change the portal makes) and checks the
 // account keeps Personal until then. Finally cancels the subscription at once, so nothing is left running.
+// With SELF_DELETE=1 it ends instead by deleting the account with DELETE /api/account, and checks that the
+// Stripe customer is deleted and its subscription cancelled.
 const { BASE, TEST_KEY, EMAIL, STRIPE_SECRET_KEY: SK, STRIPE_PUB_KEY: PK } = process.env;
 if (!BASE || !TEST_KEY || !EMAIL) { console.error("set BASE, TEST_KEY and EMAIL"); process.exit(2); }
 if (!/^(sk|rk)_test_/.test(SK || "") || !/^pk_test_/.test(PK || "")) { console.error("test-mode Stripe keys only"); process.exit(2); }
@@ -73,12 +75,21 @@ try {
 } catch (e) {
   ok(false, "flow finished", String(e.message || e));
 } finally {
-  if (sub) {
+  if (sub && process.env.SELF_DELETE === "1") {
+    const d = await api("DELETE", "/api/account", session, { confirm: EMAIL.toUpperCase() });
+    ok(d.status === 202 && d.j.stripeCustomer === "deleted", "DELETE /api/account deleted the Stripe customer first", JSON.stringify(d.j));
+    const cust = await S("GET", `customers/${sub.customer}`).catch((e) => ({ error: String(e.message) }));
+    ok(cust.deleted === true, "the Stripe customer is gone", JSON.stringify(cust).slice(0, 120));
+    const s2 = await S("GET", `subscriptions/${sub.id}`).catch(() => null);
+    ok(s2 && s2.status === "canceled", "its subscription is cancelled", s2 && s2.status);
+    ok((await api("GET", "/api/me", session)).status >= 401, "the session stops working");
+    sub = null;
+  } else if (sub) {
     await S("DELETE", `subscriptions/${sub.id}`).catch(() => {});
     const f = await until("plan free", async () => { const v = (await api("GET", "/api/billing", session)).j; return { done: v.plan === "free", v }; });
     ok(f && f.plan === "free", "subscription ended: back on Free", f && f.plan);
   }
-  await api("POST", "/api/auth/logout", session);
+  if (process.env.SELF_DELETE !== "1") await api("POST", "/api/auth/logout", session);
 }
 console.log(fails ? `${fails} FAILED` : "all passed");
 process.exit(fails ? 1 : 0);

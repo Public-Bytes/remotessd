@@ -1,7 +1,8 @@
 // Headless browser test of the deployed web app's main flows, at desktop and phone widths, light and dark.
 //   APP=https://... TEST_KEY=... SHOTS=/path/to/screens node test/e2e.mjs
 // WEB_DIST=dist tests a local build against the deployed API: pages and assets come from it, /api and /d stay live.
-// ONLY=<combo name> runs one width/theme; ONLY=versions runs just sign-in and the file-history section on all four.
+// ONLY=<combo name> runs one width/theme; ONLY=versions runs just sign-in and the file-history section on all four;
+// ONLY=delete runs just sign-in and account deletion on all four.
 // TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
 // emailing it, so sign-in runs end to end without an inbox. Every run signs up fresh test accounts.
 import { chromium } from "playwright";
@@ -94,6 +95,59 @@ async function run(combo) {
   await shot("03-files-empty");
   const token = await page.evaluate(() => localStorage.getItem("remotessd_session"));
   const H = { authorization: "Bearer " + token, "x-client": "e2e-other" };
+
+  // ---- account deletion: an old sign-in asks for a confirmation link, which signs in again and opens the
+  // dialog; typing the email deletes the account and lands on sign-in. The old sign-in is simulated by
+  // shortening the freshness window (x-test-fresh-ms, honoured only with TEST_KEY).
+  const deleteFlow = async () => {
+    const S = await page.evaluate(() => localStorage.getItem("remotessd_session"));
+    let delLink = null;
+    await page.route("**/api/account", (r) => r.request().method() === "DELETE"
+      ? r.continue({ headers: { ...r.request().headers(), "x-test-key": TEST_KEY, "x-test-fresh-ms": "1" } }) : r.continue());
+    await page.route("**/api/account/delete-link", async (route) => {
+      const r = await route.fetch({ headers: { ...route.request().headers(), "x-test-key": TEST_KEY } });
+      const body = await r.json(); delLink = body.testLink;
+      await route.fulfill({ response: r, json: { ok: body.ok, expiresIn: body.expiresIn } });
+    });
+    await nav("Account");
+    await page.getByRole("button", { name: "Delete account…" }).scrollIntoViewIfNeeded();
+    await shot("18-account-delete-zone");
+    await page.getByRole("button", { name: "Delete account…" }).click();
+    const box = page.getByTestId("delete-confirm");
+    await box.fill("not-" + email);
+    const btn = page.locator(".modal").getByRole("button", { name: "Delete account" });
+    check(t("delete stays off until the email is typed"), await btn.isDisabled());
+    await box.fill(email.toUpperCase());
+    check(t("typing the email turns delete on"), await btn.isEnabled());
+    await shot("19-delete-dialog");
+    await btn.click();
+    await page.getByRole("heading", { name: "Confirm it's you" }).waitFor();
+    check(t("an old sign-in asks for a confirmation link"), true);
+    await page.getByRole("button", { name: "Email me a link" }).click();
+    await page.getByTestId("delete-link-sent").waitFor();
+    check(t("confirmation link sent"), !!delLink && new URL(delLink).searchParams.get("then") === "delete", delLink ? "" : "no link");
+    await shot("20-delete-link-sent");
+    check(t("still signed in before confirming"), (await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + S } })).status() === 200);
+    await page.unroute("**/api/account");
+    await page.goto(delLink);
+    await page.getByRole("heading", { name: "Delete your account?" }).waitFor();
+    check(t("the link signs in and opens the delete dialog"), new URL(page.url()).pathname === "/account");
+    await page.getByTestId("delete-confirm").fill(email);
+    await shot("21-delete-confirm");
+    await page.locator(".modal").getByRole("button", { name: "Delete account" }).click();
+    await page.getByTestId("account-deleted").waitFor();
+    check(t("deleting lands on sign-in with a notice"), new URL(page.url()).pathname === "/signin");
+    await shot("22-account-deleted");
+    const me = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + S } });
+    check(t("the deleted account's sessions stop working"), me.status() >= 401, String(me.status()));
+    await page.unroute("**/api/account/delete-link");
+  };
+  if (ONLY === "delete") {
+    await deleteFlow();
+    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await browser.close();
+    return;
+  }
 
   // ---- file history: two saves -> both listed, preview the old one, restore it; delete -> recently deleted -> undelete
   {
@@ -333,6 +387,15 @@ async function run(combo) {
   const after = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + token } });
   check(t("sign out ends the session"), after.status() === 401);
 
+  // ---- sign in again, then delete the account
+  testLink = null;
+  await page.getByLabel("Email").fill(email);
+  await page.getByRole("button", { name: /Email me/ }).click();
+  await page.getByTestId("check-inbox").waitFor();
+  await page.goto(testLink);
+  await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
+  await deleteFlow();
+
   check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
   await browser.close();
 }
@@ -344,7 +407,7 @@ const COMBOS = [
   { name: "phone-dark", width: 390, height: 844, scheme: "dark", mobileShell: true },
 ];
 for (const c of COMBOS) {
-  if (ONLY && ONLY !== "versions" && c.name !== ONLY) continue;
+  if (ONLY && ONLY !== "versions" && ONLY !== "delete" && c.name !== ONLY) continue;
   try { await run(c); } catch (e) { check(`[${c.name}] flow finished`, false, String(e.message || e).split("\n")[0]); }
 }
 const failed = results.filter((r) => !r.ok);

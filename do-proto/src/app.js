@@ -49,6 +49,35 @@ const keyStub = async (env, token) => {
   return m ? { drive: m[1], stub: stubFor(env, m[1]), auth: { h: await sha(token) } } : null;
 };
 
+// Emails a one-time sign-in link (15 minutes). next: another service's sign-in page to open instead.
+// then "delete": a confirmation for deleting the account; the link signs in afresh and opens the
+// web app's delete dialog, since deleting needs a recent sign-in (DELETE /api/account in src/ops.js).
+async function emailLink(env, req, u, email, { next = null, then = null } = {}) {
+  const db = env.DB, now = Date.now();
+  const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
+  if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
+  const busy = await emailGuard(env, req, email, "links");
+  if (busy) return J({ errno: "ERATE", error: busy }, 429);
+  const token = b64url(rand(32));
+  await db.prepare("INSERT INTO links(hash,email,expires,used,created) VALUES(?,?,?,0,?)").bind(await sha(token), email, now + LINK_TTL, now).run();
+  await db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000).run();
+  if (next) next.searchParams.set("token", token);
+  const link = next ? next.toString() : `${env.LINK_BASE || u.origin + "/signin"}?token=${token}${then ? "&then=" + then : ""}`;
+  const what = next ? "Sign in to remoteSSD to finish connecting an app to your drive"
+    : then === "delete" ? "Confirm that you want to delete your remoteSSD account" : "Sign in to remoteSSD";
+  // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back in the answer and no email is sent.
+  if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
+  const del = then === "delete";
+  await sendEmail(env, {
+    to: email, subject: del ? "Confirm deleting your remoteSSD account" : "Your remoteSSD sign-in link",
+    text: `${what}:\n\n${link}\n\nThis link works once and expires in 15 minutes. ${del ? "It signs you in and asks once more before anything is deleted. If you didn't ask for it, ignore this email and consider signing out other sessions." : "If you didn't ask for it, ignore this email."}\n`,
+    html: brandEmail({ intro: del ? `${what}. The link signs you in as <b>${email}</b> and asks once more before anything is deleted.` : `${what}. You are signing in as <b>${email}</b>.`,
+      button: del ? "Sign in to confirm" : "Sign in", link,
+      foot: "This link works once and expires in 15 minutes. If you didn't ask for it, you can ignore this email." }),
+  });
+  return J({ ok: true, expiresIn: LINK_TTL / 1000 });
+}
+
 async function api(req, env, u) {
   const path = u.pathname.replace(/\/+$/, "");
   const body = async () => { try { return await req.json(); } catch { return {}; } };
@@ -76,26 +105,7 @@ async function api(req, env, u) {
       if (!next || !allowed.includes(next.origin)) return J({ errno: "EINVAL", error: "next is not an allowed sign-in page" }, 400);
     }
     if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
-    const now = Date.now();
-    const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
-    if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
-    const busy = await emailGuard(env, req, email, "links");
-    if (busy) return J({ errno: "ERATE", error: busy }, 429);
-    const token = b64url(rand(32));
-    await db.prepare("INSERT INTO links(hash,email,expires,used,created) VALUES(?,?,?,0,?)").bind(await sha(token), email, now + LINK_TTL, now).run();
-    await db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000).run();
-    if (next) next.searchParams.set("token", token);
-    const link = next ? next.toString() : `${env.LINK_BASE || u.origin + "/signin"}?token=${token}`;
-    const what = next ? "Sign in to remoteSSD to finish connecting an app to your drive" : "Sign in to remoteSSD";
-    // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back in the answer and no email is sent.
-    if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
-    await sendEmail(env, {
-      to: email, subject: "Your remoteSSD sign-in link",
-      text: `${what}:\n\n${link}\n\nThis link works once and expires in 15 minutes. If you didn't ask for it, ignore this email.\n`,
-      html: brandEmail({ intro: `${what}. You are signing in as <b>${email}</b>.`, button: "Sign in", link,
-        foot: "This link works once and expires in 15 minutes. If you didn't ask for it, you can ignore this email." }),
-    });
-    return J({ ok: true, expiresIn: LINK_TTL / 1000 });
+    return emailLink(env, req, u, email, { next });
   }
 
   // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
@@ -165,6 +175,15 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   const rm = path.match(/^\/api\/keys\/([0-9a-f]{12})(\/revoke)?$/);
   if (rm && (req.method === "DELETE" || (req.method === "POST" && rm[2]))) return call("keys_revoke", { id: rm[1] });
   if (path === "/api/auth/logout" && req.method === "POST") return call("logout");
+  // Deleting the account needs a sign-in from the last 10 minutes; this emails a link that gives one.
+  if (path === "/api/account/delete-link" && req.method === "POST") {
+    const who = await k.stub.op("whoami", {}, k.auth);
+    if (who.status !== 200) return out(who);
+    if (who.key.kind !== "session") return J({ errno: "EACCES", error: "this needs a signed-in session, not an agent key" }, 403);
+    const acct = await db.prepare("SELECT email FROM accounts WHERE drive=?").bind(k.drive).first();
+    if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
+    return emailLink(env, req, u, acct.email, { then: "delete" });
+  }
   // A download link: a read-only key for one file that expires in 5 minutes. The native shells open it in
   // the system browser; the browser app uses it too, so big files stream straight to disk.
   if (path === "/api/links" && req.method === "POST") {
@@ -184,9 +203,15 @@ async function stats(env) {
   if (env.DB) for (const r of (await env.DB.prepare("SELECT drive FROM accounts").all()).results) drives.push(r.drive);
   const per = {};
   for (const d of drives) { const { status, ...s } = await stubFor(env, d).op("meter", {}, { internal: true }); per[d] = s; }
-  const requests = Object.values(per).reduce((t, s) => t + s.requests, 0);
+  const driveRequests = Object.values(per).reduce((t, s) => t + s.requests, 0);
+  // Drives count only the drive operations they serve. The Worker's own count (ops_hourly, src/obs.js) also
+  // has account API calls, the MCP server's calls through its service binding and requests that reach no
+  // drive, so the larger of the two is reported.
+  let workerRequests = null;
+  if (env.DB) { try { workerRequests = (await env.DB.prepare("SELECT COALESCE(SUM(requests),0) AS n FROM ops_hourly").first()).n; } catch {} }
+  const requests = Math.max(driveRequests, workerRequests || 0);
   const cap = Number(env.DRIVE_CAP) ? Number(env.DRIVE_CAP) * Math.max(drives.length, Number(env.MAX_ACCOUNTS || 0)) : null;
-  return J({ requests, cap, drives: per });
+  return J({ requests, driveRequests, workerRequests, cap, drives: per });
 }
 
 // Hashed build files (/assets/*). A missing one would otherwise get the single-page-app fallback: the
@@ -203,7 +228,7 @@ async function hashedAsset(req, env) {
 // Drive answers are served from the web app's origin, where the session key lives. A file read in a browser
 // (a download link, or any ?key= URL someone is sent) must never run as a page there: no type sniffing,
 // file bytes as octet-stream, and a sandbox CSP so not even an HTML or SVG file gets scripts or the origin.
-function harden(res) {
+export function harden(res) {
   const h = new Headers(res.headers);
   if (!h.has("content-type")) h.set("content-type", "application/octet-stream");
   h.set("x-content-type-options", "nosniff");

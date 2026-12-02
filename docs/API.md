@@ -527,6 +527,21 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `GET /api/config` | `{"apiUrl","mcpUrl","billing"}` for the Connect screen; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. |
 | `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a read-only key limited to that file that expires in 5 minutes, and answers with `Content-Disposition: attachment`. These keys don't appear in `GET /api/keys`. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
+| `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |
+| `DELETE /api/account {"confirm"}` | Session only. Deletes the account and all its data (see below). `confirm` must be the account's email address (case and surrounding spaces don't matter). |
+
+### Deleting an account
+
+`DELETE /api/account` with `{"confirm": "<the account's email>"}` deletes the account for good. It needs a session key that was signed in within the last 10 minutes; an older session gets `403 ESTALE`, and the person then asks for a confirmation link with `POST /api/account/delete-link`, opens it (which signs in again) and repeats the request with the new session. Other refusals: `401` without a valid key, `403 EACCES` for an agent key, `400 EINVAL` when `confirm` doesn't match, `410 EGONE` once the account is being deleted.
+
+On success it answers `202 {"drive","account","state":"deleting","stripeCustomer":"deleted"|"none"}` and, in this order:
+
+1. If the account has a Stripe customer, deletes it in Stripe, which cancels any subscription at once. If Stripe fails, nothing is deleted (`502 EIO`) and the request can be repeated.
+2. Turns off every session, agent key and download link, and closes the change feed. From then on the drive answers `410 EGONE`.
+3. Deletes the account's rows (account, billing, sign-in links, agent sign-ups). Signing up again with the same address creates a new, empty account.
+4. Erases the drive in the background: every stored chunk, the state of clone jobs, then the whole drive (files, history, keys, usage), usually within a minute.
+
+In the web app it is Account → Delete account: type the account's email to confirm; if the sign-in is older than 10 minutes, the dialog offers to email the confirmation link. Operators run the same erasure with `POST /api/admin/accounts/delete` (docs/OPERATIONS.md, "Deletion requests").
 
 **Shell contract.** A shell adds `remoteSSD-Desktop/<version>` (Electron) or `remoteSSD-Mobile/<version>` (Capacitor) to its user agent; Capacitor is also detected by `window.Capacitor.isNativePlatform()`. Downloads, Stripe checkout and the billing portal are opened outside the web view: through `window.remoteSSDShell.openExternal(url)` if the shell exposes it (Electron preload), else Capacitor's Browser plugin, else `window.open`. Links to `/d/-/read?…&dl=1` are download links and belong in the system browser. The layout respects safe-area insets (`viewport-fit=cover`).
 

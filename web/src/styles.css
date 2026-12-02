@@ -3,7 +3,7 @@
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --bg: #f6f6f8; --surface: #ffffff; --surface-2: #f0f1f5; --ink: #15171f; --ink-2: #5b6074; --ink-3: #8a8fa3;
   --line: #e3e4eb; --brand: #1b1e2e; --on-brand: #ffffff; --accent: #f2b13b; --accent-ink: #8a5a00;
-  --danger: #c2372b; --danger-bg: #fdecea; --ok: #1f7a4d; --ok-bg: #e7f5ee; --warn-bg: #fff6e3;
+  --danger: #c2372b; --on-danger: #fff; --danger-bg: #fdecea; --ok: #1f7a4d; --ok-bg: #e7f5ee; --warn-bg: #fff6e3;
   --focus: 0 0 0 3px rgba(242, 177, 59, .45); --shadow: 0 1px 2px rgba(20, 22, 35, .06), 0 8px 24px rgba(20, 22, 35, .06);
   --radius: 10px; --logo-mark: #1b1e2e; --sat: env(safe-area-inset-top, 0px); --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px); --sar: env(safe-area-inset-right, 0px);
@@ -12,7 +12,7 @@
 :root[data-theme="dark"] {
   --bg: #0e1018; --surface: #161925; --surface-2: #1d2130; --ink: #f1f2f6; --ink-2: #a3a8bb; --ink-3: #747a90;
   --line: #272b3b; --brand: #f2b13b; --on-brand: #15171f; --accent: #f2b13b; --accent-ink: #f2b13b;
-  --danger: #ff7a6e; --danger-bg: #3a1c1c; --ok: #5fd19b; --ok-bg: #15301f; --warn-bg: #2d2512;
+  --danger: #ff7a6e; --on-danger: #2a0d0a; --danger-bg: #3a1c1c; --ok: #5fd19b; --ok-bg: #15301f; --warn-bg: #2d2512;
   --logo-mark: #ffffff;
   --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 8px 24px rgba(0, 0, 0, .3);
   color-scheme: dark;
@@ -40,6 +40,9 @@ button:disabled { opacity: .5; cursor: default; }
 button.primary, .btn.primary { background: var(--brand); color: var(--on-brand); border-color: transparent; }
 button.primary:hover:not(:disabled) { background: var(--brand); filter: brightness(1.12); }
 button.danger { color: var(--danger); }
+button.destructive { background: var(--danger); color: var(--on-danger); border-color: transparent; }
+button.destructive:hover:not(:disabled) { background: var(--danger); filter: brightness(1.08); }
+.card.danger-zone { border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
 button.ghost { border-color: transparent; background: transparent; }
 button.ghost:hover:not(:disabled) { background: var(--surface-2); }
 button.icon { width: 38px; padding: 0; }
