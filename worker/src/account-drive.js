@@ -157,6 +157,12 @@ export class AccountDrive extends BaseDrive {
     if (ops) { this.rollMonth(); this.monthOps += ops; this.scheduleFlush(); }
     return { ops, used };
   }
+  // Setting up a new account (its tables, settings and first session key) is the service's cost, not the
+  // person's: a fresh account starts at zero operations. About 50 operations, once per account.
+  forgiveUsage() {
+    this.cursors = [];
+    for (const k in this.used) this.used[k] = 0;
+  }
   rollMonth() { const m = month(); if (m !== this.month) { this.flushUsage(); this.month = m; this.monthOps = 0; } }
   // Usage not yet written is written by an alarm 30 s later (or with every 200 operations). Not a timer:
   // a pending timer keeps the object from hibernating, and its idle time is billed. Nor on every request:
@@ -261,6 +267,7 @@ export class AccountDrive extends BaseDrive {
     this.mark(name);
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
+      if (name === "signin" && r.fresh) this.forgiveUsage();
       if (!INTERNAL_OPS.has(name) && r.status !== 401) { // internal calls (sign-in, billing, monitoring) are charged with the next request
         const s = this.settle();
         if (this.lastCost) this.lastCost = { ops: this.lastCost.ops + s.ops, ...s.used };

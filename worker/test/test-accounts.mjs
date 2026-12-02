@@ -62,6 +62,9 @@ const tests = {
     const a = await signIn(`a-${run}@example.com`, process.env.VERIFY_SSH);
     ok(a.created === true && /^rssd_[0-9a-f]{20}_/.test(a.session), "fresh email creates an account, a drive and a session");
     state.a = a; save();
+    // Setting up the account is not charged to it: the first usage call counts itself and little else.
+    const u0 = await usage(a.session);
+    ok(u0 && u0.ops <= 5, "a fresh account starts near zero operations (sign-up writes are not charged)", { ops: u0 && u0.ops });
     const l = await d(a.session, "list", { path: "/" });
     ok(l.status === 200 && l.j.entries.length === 0, "the new drive is empty", l.j);
     const k = await http("POST", "/api/keys", { key: a.session, body: { name: "agent-1" } });
