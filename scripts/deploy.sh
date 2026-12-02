@@ -22,9 +22,10 @@
 #                        random one is created on the first deploy and kept afterwards.
 #   ALERT_EMAIL          where operator alerts go (docs/operations.md); unset keeps them in the logs only
 #   RELEASE_VERSION      mount version to build and publish (e.g. 0.1.0); unset skips the release step
-#   RELEASE_SIGNING_KEY  with RELEASE_VERSION: path of the release signing key (PEM, see release/sign.mjs).
-#                        Its public half must be release/release-key.pub, which install.sh, the CLI and the
-#                        desktop app check SHA256SUMS and update feeds against.
+#   RELEASE_SIGNING_KEY  with RELEASE_VERSION: the release signing key, as the one-line base64 body of its
+#                        PEM or the path of the PEM file (see release/sign.mjs). Its public half must be
+#                        release/release-key.pub, which install.sh, the CLI and the desktop app check
+#                        SHA256SUMS and update feeds against; production refuses RELEASE_PUBLIC_KEY.
 #   GO                   Go toolchain for the release build (default: go)
 #   APP_URL, MCP_URL     override the public URLs (staging: derived from the account's workers.dev subdomain)
 #   DRIVE_CAP, MAX_ACCOUNTS   staging request caps (defaults 50000 requests per drive, 20 accounts)
@@ -58,7 +59,11 @@ case $ENVNAME in
 esac
 [ -n "${ADMIN_KEY:-}" ] || die "set ADMIN_KEY"
 if [ -n "${RELEASE_VERSION:-}" ] && [ "${SKIP_RELEASE:-}" != 1 ]; then
-  [ -n "${RELEASE_SIGNING_KEY:-}" ] && [ -r "$RELEASE_SIGNING_KEY" ] || die "RELEASE_VERSION needs RELEASE_SIGNING_KEY (a readable key file)"
+  [ -n "${RELEASE_SIGNING_KEY:-}" ] || die "RELEASE_VERSION needs RELEASE_SIGNING_KEY (the key, or a readable key file)"
+fi
+if [ "$ENVNAME" = production ]; then
+  [ -z "${RELEASE_PUBLIC_KEY:-}" ] || die "RELEASE_PUBLIC_KEY must not be set for production"
+  export RELEASE_PRODUCTION=1
 fi
 command -v node >/dev/null || die "needs node"
 OUT=$(mktemp -d)

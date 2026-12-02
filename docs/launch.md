@@ -24,7 +24,7 @@ the Apple developer account. Everything else is a command, run from the reposito
 The commands below use two settings. Set them once per shell:
 
     export RELEASE_VERSION=0.2.1     # the mount version being published (CHANGELOG.md, release/build.sh)
-    export RELEASE_SIGNING_KEY=/path/to/release-signing.key   # never in the repository; see step 0.4
+    set -a; . ./.env; set +a          # RELEASE_SIGNING_KEY: the production key, never in the repository; see step 0.4
 
 ## 0. Before launch day
 
@@ -41,9 +41,13 @@ The commands below use two settings. Set them once per shell:
 3. Release files exist for the version you will publish: `release/build.sh` needs Go (the version in
    `mount/go.mod`); the Linux desktop app is built on Linux (section 6.2) and the macOS DMG is built and
    notarized on a Mac (section 6.1).
-4. The production release signing key exists and its public half is built into the clients
-   ("Launch step: the production signing key" in [desktop.md](desktop.md)). The deploy signs
-   `SHA256SUMS` with the key file named by `RELEASE_SIGNING_KEY`; install.sh, the CLI and the desktop
+4. The production release signing key is in `.env` as `RELEASE_SIGNING_KEY` (the one-line base64 body
+   of its PEM), its public half is `release/release-key.pub` and built into the clients, and an offline
+   copy of it is kept apart from the deploying machine ("The production signing key" in
+   [desktop.md](desktop.md)). `scripts/deploy.sh` and `release/build.sh` read `RELEASE_SIGNING_KEY` from
+   the environment and sign `mount/latest` and `SHA256SUMS` with it; `release/sign.mjs` refuses any key
+   whose public half isn't `release/release-key.pub`, and the production deploy refuses
+   `RELEASE_PUBLIC_KEY`; install.sh, the CLI and the desktop
    app refuse unsigned releases, and `release/publish.sh` refuses to upload a folder that isn't fully
    signed. Keep each version's signed release folder (an archive is enough): rolling back is publishing
    it again.

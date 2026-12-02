@@ -62,7 +62,7 @@ To serve `install.sh` at `https://remotessd.com/install.sh`, have the website re
 release/build.sh 0.1.0                        # into dist/releases
 (cd desktop && npm ci && sh scripts/prepare-mount.sh && npm run dist:x64 && npm run dist:arm64)
 mkdir -p dist/releases/desktop/linux && cp desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/latest-linux*.yml dist/releases/desktop/linux/
-RELEASE_SIGNING_KEY=/path/to/release-signing.key node release/sign.mjs sign dist/releases
+node release/sign.mjs sign dist/releases     # RELEASE_SIGNING_KEY from the environment, see below
 (cd worker && ../release/publish.sh ../dist/releases <bucket>)
 ```
 
@@ -105,20 +105,32 @@ release signed by another key, a replaced binary with matching but unsigned sums
 sums under a newer version, and a plain-http host. `worker/test/test-releases.mjs` checks the release
 route (prefix, path checks, range limit) and `desktop/test/update-check.mjs` the app's feed check.
 
-### Launch step: the production signing key
+### The production signing key
 
-The key in the repository today is a pre-launch key. Before the first public release:
+The key in `release/release-key.pub` is the production key; every published release is signed with its
+private half, and nothing else.
 
-1. On an offline machine (or in the CI secret store's own tooling), create the key:
-   `node release/sign.mjs keygen release-signing.key`. It prints the public key.
-2. Keep `release-signing.key` only in the CI secret store (as `RELEASE_SIGNING_KEY` file content) and an
-   offline backup. Never commit it; `*.key` is in `.gitignore`.
-3. Put the printed public key in `release/release-key.pub`, `RELEASE_KEY` in `release/install.sh` and
-   `cli/remotessd.mjs`, and `RELEASE_KEY` in `desktop/src/update-check.js`, then build, sign and
-   publish. Clients built with the pre-launch key will refuse releases signed with the new one, so this
-   has to happen before any client is shipped.
-4. To replace a key later, ship a client release that carries both keys (accepting either) and signed
-   with the old one, wait until clients have updated, then sign with the new key only.
+- **Where it lives.** The private key is kept outside the repository, as `RELEASE_SIGNING_KEY` in the
+  operator's `.env` (or the CI secret store): the one-line base64 body of the PEM file that
+  `node release/sign.mjs keygen <file>` writes, i.e. the PEM without its `-----BEGIN/END-----` lines.
+  `RELEASE_SIGNING_KEY` may also be the path of the PEM file. Never commit it; `*.key` and `.env` are in
+  `.gitignore`.
+- **How it is read.** `release/sign.mjs`, and through it `release/build.sh` and `scripts/deploy.sh`,
+  read `RELEASE_SIGNING_KEY` from the environment (`set -a; . ./.env; set +a`). `sign.mjs` refuses a key
+  whose public half isn't `release/release-key.pub`, so a release that the clients would refuse can't be
+  signed. `scripts/deploy.sh production` also refuses `RELEASE_PUBLIC_KEY` (the test-key override) and
+  sets `RELEASE_PRODUCTION=1`, under which `sign.mjs` and `publish.sh`'s check use only
+  `release/release-key.pub`.
+- **Backup.** Keep an offline copy of the key (an encrypted USB stick or a password manager entry), apart
+  from the machine that deploys. A lost key can't be recovered: clients would refuse every later release
+  until they are reinstalled with a new key.
+- **Replacing it.** Ship a client release that carries both keys (accepting either), signed with the old
+  one; wait until clients have updated; then sign with the new key only. Create a new key with
+  `node release/sign.mjs keygen new.key`, which prints the public key for `release/release-key.pub`,
+  `RELEASE_KEY` in `release/install.sh` and `cli/remotessd.mjs`, and `RELEASE_KEY` in
+  `desktop/src/update-check.js`.
+- **Tests** never use the production key: `release/test-release.sh` and `desktop/test/update-check.mjs`
+  create a throwaway key each run.
 
 ## install.sh
 

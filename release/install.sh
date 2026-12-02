@@ -16,7 +16,7 @@
 set -eu
 
 # Public half of the release signing key (ed25519, base64 SPKI); the same key is in release/release-key.pub.
-RELEASE_KEY=MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=
+RELEASE_KEY=MCowBQYDK2VwAyEAE+Vf5U8X7FHH3kBKmKyIpEH9YIAoRkdwsN7wGOpH6Z8=
 
 main() {
   no_cli=${REMOTESSD_NO_CLI:-}

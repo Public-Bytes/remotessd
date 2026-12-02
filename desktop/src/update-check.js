@@ -6,7 +6,7 @@
 const crypto = require("node:crypto");
 
 // Public half of the release signing key (ed25519, base64 SPKI); the same key is in release/release-key.pub.
-const RELEASE_KEY = "MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=";
+const RELEASE_KEY = "MCowBQYDK2VwAyEAE+Vf5U8X7FHH3kBKmKyIpEH9YIAoRkdwsN7wGOpH6Z8=";
 
 // Throws unless sig is a valid signature of feed for path rel, and info (electron-updater's UpdateInfo)
 // has the feed's version and only file hashes the feed lists.

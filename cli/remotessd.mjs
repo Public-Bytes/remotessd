@@ -9,14 +9,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.2.3";
+const VERSION = "0.2.4";
 const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
 // Public half of the release signing key (ed25519, base64 SPKI; release/release-key.pub). mount/latest and SHA256SUMS are
 // trusted only with a valid signature by it (release/sign.mjs).
-const RELEASE_KEY = "MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=";
+const RELEASE_KEY = "MCowBQYDK2VwAyEAE+Vf5U8X7FHH3kBKmKyIpEH9YIAoRkdwsN7wGOpH6Z8=";
 
 const EXIT = { OK: 0, ERROR: 1, USAGE: 2, NOTFOUND: 3, CONFLICT: 4, AUTH: 5, NETWORK: 6, QUOTA: 7 };
 const HELP = `remotessd ${VERSION}: use a remoteSSD drive from scripts.

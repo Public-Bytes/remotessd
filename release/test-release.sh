@@ -32,6 +32,8 @@ printf 'version: 9.9.9\nfiles:\n  - url: remoteSSD-9.9.9.AppImage\n    sha512: c
 
 (unset RELEASE_PUBLIC_KEY; node "$ROOT/release/sign.mjs" sign "$R" >/dev/null 2>&1); ok $(( $? == 0 )) "sign refuses a key that doesn't match release/release-key.pub"
 node "$ROOT/release/sign.mjs" sign "$R" >/dev/null; ok $? "sign the release folder"
+(RELEASE_SIGNING_KEY=$(grep -v -- ----- "$T/test.key" | tr -d '\n') node "$ROOT/release/sign.mjs" sign "$R" >/dev/null); ok $? "sign with the key given inline as its one-line PEM body"
+(RELEASE_PRODUCTION=1 node "$ROOT/release/sign.mjs" sign "$R" >/dev/null 2>&1); ok $(( $? == 0 )) "a production signing refuses RELEASE_PUBLIC_KEY"
 node "$ROOT/release/sign.mjs" verify "$R" >/dev/null; ok $? "verify the signed folder"
 ok $([ -s "$R/mount/9.9.9/SHA256SUMS.sig" ] && [ -s "$R/mount/latest.sig" ] && [ -s "$R/desktop/linux/latest-linux.yml.sig" ]; echo $?) "SHA256SUMS, mount/latest and the feed have .sig files"
 
