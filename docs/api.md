@@ -158,9 +158,38 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
 | `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
 
-A file that is deleted and brought back, or created again, continues its version numbers. Whole-drive
-restore (`restore?t=`) is still there for undoing many changes at once; it needs a signed-in session
-(see below). Agent keys undo single files with `revert` and `undelete`.
+A file that is deleted and brought back, or created again, continues its version numbers. Agent keys
+undo single files with `revert` and `undelete`.
+
+### Whole-drive restore, and undoing it
+
+`POST restore?t=<unix ms>` rolls every file and folder of the drive back to how they were at time `t`
+in the last 30 days. `POST restore?bookmark=<b>` rolls it to a bookmark instead: the `undo` of an earlier
+restore, which puts back what that restore rolled away. Both need a signed-in session key (the web app,
+or `remotessd login` with your own key); agent keys get `403 EACCES`, even read-write keys for the whole
+drive. Keys and usage are not rolled back. The answer:
+
+```json
+{"bookmark": "0000…", "undo": "0000…", "how": "recorded", "at": 1764583199412, "exact": true}
+```
+
+- **Precision.** After every change the drive records a restore point (at most one a second), so a
+  restore to `t` keeps every change that finished by `t` and none that started after it (`how:
+  "recorded"`; `at` is when the last change kept finished). Changes less than a second apart are
+  recorded together; if such a group straddles `t`, the whole group is left out and `exact` is false.
+  Times are the drive's clock (UTC, as in `mtime`).
+- **Before the first restore point** (a drive that had no changes since restore points were added), the
+  restore uses Cloudflare's own estimate for `t`, which can land up to about a minute early: `how:
+  "approximate"`, `exact: false`.
+- **Undo.** Keep `undo`. A later `restore?t=` between the restore's target and the restore itself goes
+  to the restored state, not to what was rolled away; only the bookmark brings that back.
+- The drive restarts to apply a restore, so requests in flight fail once and should be retried. A drive
+  less than about a minute old has no history to restore yet (`500 EIO`). A `t` more than 30 days ago or
+  a malformed bookmark is `400 EINVAL`.
+
+Clients: `remotessd restore --at 2026-12-01T09:30:00Z` (prints the `--undo` command),
+`remotessd restore --undo <bookmark>`; Python `d.restore(at=...)` and `d.restore(bookmark=undo)`; in the
+web app, Account → Restore drive to a point in time, with an Undo restore button afterwards.
 
 ### How a drive stores files and history, and how much it holds
 
@@ -361,7 +390,7 @@ These serve the mount and drive administration. They are metered like any other 
 | `POST attr?path=&mode=&mtime=` | Set the mode or time. |
 | `POST readmany` with `{"paths": [...]}` | Get the bytes of many small files in one call, up to 4 MB. |
 | `GET tree?path=[&after=&limit=&data=1]` | Every entry under a folder, grouped by folder, up to 10,000 per page (`next` is the `after` of the next page). With `data=1`, files of 32 KB or less carry their bytes in `data` (base64), up to 4 MB per page. |
-| `POST restore?t=<ms>` | Restore the whole drive to a time (point-in-time rollback of every file). Needs a signed-in session key; agent keys get `403 EACCES`, even read-write keys for the whole drive. |
+| `POST restore?t=<ms>` or `restore?bookmark=<b>` | Restore the whole drive to a time, or to the `undo` bookmark of an earlier restore (see "Whole-drive restore" above). Needs a signed-in session key; agent keys get `403 EACCES`, even read-write keys for the whole drive. |
 | `GET stats` | Request counters. |
 
 ## Connecting agents
@@ -494,6 +523,7 @@ remotessd cat --version 3 /shared/todo.md        # an old version; or --vid V wi
 remotessd revert /shared/todo.md 42              # vid 42's content becomes a new version; --if-unchanged V makes it safe
 remotessd deleted /shared                        # files deleted in the last 30 days under /shared
 remotessd undelete /shared/old.md                # exit 4 if a file is there now, 3 if there is nothing to bring back
+remotessd restore --at 2026-12-01T09:30:00Z      # whole drive back to that time (session key only); prints the --undo command
 remotessd clone https://github.com/owner/repo /src/repo   # server-side clone; waits with progress (--no-wait, --ref, --depth, --token-stdin)
 ```
 
@@ -529,6 +559,7 @@ old = d.read_version("/notes.md", vid=h["versions"][0]["vid"])   # or version=N
 d.revert("/notes.md", h["versions"][0]["vid"], if_version=h["current"]["version"])   # saved as a new version
 for f in d.deleted("/docs"):                                 # deleted in the last 30 days: path, deletedAt, size, vid, version
     d.undelete(f["path"])                                    # Conflict if a file is there now
+r = d.restore(at="2026-12-01T09:30:00Z")                    # whole drive (session key only); d.restore(bookmark=r["undo"]) undoes it
 job = d.clone("https://github.com/owner/repo", "/src/repo")   # server-side clone; waits; job["files"], job["ms"]
 ```
 

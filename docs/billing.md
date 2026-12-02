@@ -59,6 +59,7 @@ one run of every operation type, read from the `_cost` of each answer):
 | Small save over an existing file of 256 bytes or less | 7 | 10 / 3 | 0 / 0 |
 | Later, moving that old version to R2 (more than 256 bytes, not packed yet) | about 2 | 1 written, plus 4 per pack | 1 per pack (at least 256 KB, or an hour of saves) |
 | 30 days later, expiring it | 2 | 1 written | |
+| A restore point after changes (at most one a second, see `docs/api.md`) | 2, and 2 more when it expires after 30 days | 1 written (expiry: 1 written) | 0 / 0 |
 | Small save, new file | 9 | 5 / 4 | 0 / 0 |
 | Small save, new file in 3 new folders | 27 | 12 / 13 | 0 / 0 |
 | `batch` of 100 new small files in one folder | 608 (6 each) | 402 / 303 | 0 / 0 |
@@ -186,6 +187,8 @@ current slice (20 seconds of work at most past the limit).
 Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
 Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
 holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
+Restore points don't change it either: each is one SQLite row, charged when it is written and again
+when it is deleted 30 days later, like any row, and its bytes (about 100) count toward the SQLite index.
 Bytes of old versions kept in SQLite (waiting for a pack, or of 256 bytes or less) and the content
 hashes of a day's packs count toward the drive's SQLite size like any metadata, so they are inside the
 SQLite line above, which is charged at the plan's full limit.

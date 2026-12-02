@@ -18,7 +18,7 @@ def drive(handler, **kw):
 
 
 def test_version():
-    assert remotessd.__version__ == "0.2.1"
+    assert remotessd.__version__ == "0.2.2"
 
 
 def test_defaults_match_cli(monkeypatch):
@@ -92,3 +92,24 @@ def test_update_retries_on_conflict():
 
     drive(handler).append("/a.txt", "c")
     assert state["text"] == "abc"
+
+
+def test_restore_params():
+    seen = []
+
+    def h(req):
+        seen.append((req.method, req.url.path, dict(req.url.params)))
+        return httpx.Response(200, json={"bookmark": "b", "undo": "u", "how": "recorded", "at": 1, "exact": True})
+
+    from datetime import datetime, timezone
+    d = drive(h)
+    assert d.restore(at="2026-12-01T09:30:00Z")["undo"] == "u"
+    d.restore(at=datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc))
+    d.restore(at=1_796_117_400_000)
+    d.restore(bookmark="0000-abc")
+    t = {"t": "1796117400000"}
+    assert seen == [("POST", "/d/-/restore", t)] * 3 + [("POST", "/d/-/restore", {"bookmark": "0000-abc"})]
+    with pytest.raises(ValueError):
+        d.restore()
+    with pytest.raises(ValueError):
+        d.restore(at=datetime(2026, 12, 1))

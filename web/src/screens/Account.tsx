@@ -4,6 +4,7 @@ import { BUILD_ID } from "../App";
 import { shellName } from "../shell";
 import { getThemePref, setThemePref, type ThemePref } from "../theme";
 import { Modal } from "../ui";
+import { RestoreDrive } from "./RestoreDrive";
 
 export function Account({ onSignedOut, onDeleted }: { onSignedOut: () => void; onDeleted: () => void }) {
   const [theme, setTheme] = useState<ThemePref>(getThemePref());
@@ -35,6 +36,7 @@ export function Account({ onSignedOut, onDeleted }: { onSignedOut: () => void; o
           ))}
         </div>
       </section>
+      <RestoreDrive />
       <section className="card stack danger-zone">
         <h2>Delete account</h2>
         <p className="muted small">Deletes your drive with every file and its history, all agent keys, and your subscription, if you have one. This can't be undone.</p>

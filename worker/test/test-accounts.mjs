@@ -180,7 +180,8 @@ const tests = {
     ok((await read(k.key, "/reports/q3.txt")).status === 401, "turned-off key: refused", rv.j && rv.j.id);
     const u4 = (await usage(s)).ops;
     // The revoke counts 1 plus the SQLite row it writes (2), the usage call 1.
-    ok(u4 - u3 >= 2 && u4 - u3 <= 5, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
+    // Plus 2 for the restore point recorded after the last change, when it lands in this window.
+    ok(u4 - u3 >= 2 && u4 - u3 <= 7, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
   },
   // Metering: weighted by cost (docs/billing.md); a big-file read counts per chunk; feed messages don't count.
   async metering() {
@@ -198,7 +199,8 @@ const tests = {
     const r = await fetch(`${BASE}/d/-/read?path=/big.bin`, { headers: { authorization: "Bearer " + s } });
     const n = (await r.arrayBuffer()).byteLength;
     const u2 = (await usage(s)).ops;
-    ok(n === big.length && u2 - u1 >= 5 && u2 - u1 <= 6, "reading the 9 MB file (3 chunks) = 4 operations", { bytes: n, delta: u2 - u1 });
+    // Plus 2 for the restore point recorded after the commit, charged with the next request.
+    ok(n === big.length && u2 - u1 >= 5 && u2 - u1 <= 8, "reading the 9 MB file (3 chunks) = 4 operations", { bytes: n, delta: u2 - u1 });
     const ws = new WebSocket(`${BASE.replace(/^http/, "ws")}/d/-/watch?key=${s}`);
     let msgs = 0; ws.onmessage = () => msgs++;
     await new Promise((res, j) => { ws.onopen = res; ws.onerror = j; });
@@ -281,24 +283,31 @@ const tests = {
     ok(old.open, "?key= still works for older clients");
     for (const x of [a, b, c, old]) try { x.ws && x.ws.close(); } catch {}
   },
-  // A restore must not bring back a turned-off key or roll back usage.
+  // A restore must not bring back a turned-off key or roll back usage, and its undo bookmark works.
   async restore() {
     const s = state.a.session;
     const k = (await http("POST", "/api/keys", { key: s, body: { name: "restore-test" } })).j;
-    await write(k.key, `/r/before-${run}.txt`, "before");
-    // Restore points were seen to land 10 to 40 s before the time asked for, so leave a wide gap.
-    await sleep(60000);
-    const t = Date.parse((await fetch(BASE + "/api/none")).headers.get("date")); // server clock (whole seconds)
-    await sleep(5000);
+    const w = await write(k.key, `/r/before-${run}.txt`, "before");
+    await sleep(500);
+    const t = w.j.mtime + 500; // on the drive's clock
+    await sleep(1500);
     await http("DELETE", `/api/keys/${k.id}`, { key: s });
     await write(s, `/r/after-${run}.txt`, "after");
     const u0 = (await usage(s)).ops;
     const r = await d(s, "restore", { t }, { method: "POST" });
-    ok(r.status === 200, "restored the drive to before the key was turned off", r.j);
+    ok(r.status === 200 && r.j.how === "recorded" && r.j.exact === true, "restored the drive to 2 s before the key was turned off", r.j);
     await sleep(1000);
     ok((await read(s, `/r/before-${run}.txt`)).status === 200 && (await read(s, `/r/after-${run}.txt`)).status === 404, "files are back to that time");
     ok((await read(k.key, `/r/before-${run}.txt`)).status === 401, "the turned-off key stays off after the restore");
     ok((await usage(s)).ops >= u0, "usage was not rolled back", { before: u0, after: (await usage(s)).ops });
+    const u = await d(s, "restore", { bookmark: r.j.undo }, { method: "POST" });
+    ok(u.status === 200, "undo with the bookmark the restore returned", u.j);
+    await sleep(1000);
+    ok((await read(s, `/r/after-${run}.txt`)).status === 200, "the undo brings the later file back");
+    ok((await read(k.key, `/r/before-${run}.txt`)).status === 401, "the turned-off key stays off after the undo");
+    const ag = (await http("POST", "/api/keys", { key: s, body: { name: "restore-agent" } })).j;
+    const ra = await d(ag.key, "restore", { bookmark: r.j.undo }, { method: "POST" });
+    ok(ra.status === 403 && ra.j && ra.j.errno === "EACCES", "an agent key can't restore by bookmark either", ra.j);
   },
 };
 

@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.2.3
+
+The CLI is at 0.2.3 and the Python SDK at 0.2.2.
+
+**Exact point-in-time restore, with undo.** A whole-drive restore to time `t` keeps every change made by
+`t` and none after it (the drive records a restore point after changes, at most one a second); before,
+it could land up to about a minute early. `POST restore?bookmark=` takes the `undo` bookmark a restore
+returns. New: `remotessd restore --at TIME` and `--undo BOOKMARK`, `Drive.restore(at=..., bookmark=...)`,
+and "Restore drive to a point in time" with an undo button on the web app's Account page.
+
 ## 0.2.2
 
 The CLI (`remotessd` on npm) is at 0.2.2; the Python SDK and the mount stay at 0.2.1.

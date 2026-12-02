@@ -22,7 +22,10 @@ from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator, Optional, Union
+from typing import TYPE_CHECKING, BinaryIO, Callable, Iterator, Optional, Union
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 import httpx
 
@@ -30,7 +33,7 @@ __all__ = [
     "Drive", "Entry", "SearchHit", "RemoteSSDError", "NotFound", "Conflict", "AuthError",
     "QuotaExceeded", "ServerError", "CHUNK", "DEFAULT_URL",
 ]
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 DEFAULT_URL = "https://app.remotessd.com"
 CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
@@ -313,6 +316,31 @@ class Drive:
         newest delete first. Each has path, deletedAt (ms), by, byName, size, and vid/version of the last
         content (pass the vid to revert or read_version)."""
         return self._req("GET", "deleted", {"path": _norm(path), "limit": limit}).json()["files"]
+
+    def restore(self, at: Union[None, int, float, str, "datetime"] = None, bookmark: Optional[str] = None) -> dict:
+        """Roll the whole drive back to a moment in the last 30 days, or to a bookmark from an earlier
+        restore (its "undo"). Pass exactly one of `at` (a datetime, an ISO 8601 string, or ms since the
+        epoch) and `bookmark`. Needs a signed-in session key: agent keys get AuthError (they can revert
+        or undelete single files instead).
+
+        Returns {"bookmark", "undo", "how", "at", "exact"}. Keep "undo": restore(bookmark=undo) puts back
+        what the restore rolled away. how is "recorded" (every change made by `at` is kept and none after
+        it; "at" is the time of the last change kept), "approximate" (a time before the drive's first
+        restore point) or "bookmark"."""
+        if (at is None) == (bookmark is None):
+            raise ValueError("pass exactly one of at and bookmark")
+        if bookmark is not None:
+            params: dict = {"bookmark": bookmark}
+        else:
+            if isinstance(at, str):
+                from datetime import datetime as _dt
+                at = _dt.fromisoformat(at.replace("Z", "+00:00"))
+            if hasattr(at, "timestamp"):
+                if at.tzinfo is None:
+                    raise ValueError("at: give a timezone-aware datetime (for example with tzinfo=timezone.utc)")
+                at = at.timestamp() * 1000
+            params = {"t": int(at)}
+        return self._req("POST", "restore", params).json()
 
     # ---------- writing ----------
     def write(self, path: str, data: Union[bytes, str, BinaryIO], if_version: Optional[int] = None) -> Entry:

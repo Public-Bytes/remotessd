@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
@@ -44,6 +44,10 @@ Usage: remotessd <command> [options]
   revert [--if-unchanged V] PATH VID            make old version VID the file's content again (as a new version)
   undelete PATH                                 bring back a deleted file with its last content
   deleted [--json] [--limit N] [DIR]            list files deleted in the last 30 days under DIR (default /)
+  restore --at TIME | --undo BOOKMARK [--json]
+                                                roll the whole drive back to TIME (ISO 8601 such as
+                                                2026-12-01T09:30:00Z, or unix ms) in the last 30 days;
+                                                prints a bookmark for --undo. Needs a signed-in session key
   search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
   clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]
                                                 clone a Git repository into the drive on the server side;
@@ -412,6 +416,26 @@ const cmds = {
     const b = await c.json("deleted", { path, limit: opts.limit });
     if (opts.json) return out(JSON.stringify(b.files, null, 2) + "\n");
     for (const f of b.files) out(`${fmtTime(f.deletedAt)} ${String(f.size).padStart(12)} ${(f.byName || f.by || "-").padEnd(16)} ${f.path}\n`);
+  },
+  async restore(argv, c) {
+    const { opts, pos } = parseArgs(argv, { at: "value", undo: "value", json: "bool" });
+    if (pos.length || (opts.at == null) === (opts.undo == null)) throw new Fail(EXIT.USAGE, "usage: remotessd restore --at TIME | --undo BOOKMARK");
+    let q;
+    if (opts.at != null) {
+      const t = /^\d+$/.test(opts.at) ? Number(opts.at) : Date.parse(opts.at);
+      if (!Number.isFinite(t)) throw new Fail(EXIT.USAGE, `--at: not a time: ${opts.at} (use ISO 8601 such as 2026-12-01T09:30:00Z, or unix ms)`);
+      q = { t };
+    } else q = { bookmark: opts.undo };
+    let b;
+    try { b = await c.json("restore", q, { method: "POST" }); } catch (e) {
+      if (e.code === EXIT.AUTH) throw new Fail(EXIT.AUTH, "restoring the whole drive needs a signed-in session key (run `remotessd login` with your own key); agent keys can only revert or undelete single files");
+      throw e;
+    }
+    if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
+    if (b.how === "bookmark") out("restored the drive to the bookmark\n");
+    else if (b.how === "recorded") out(`restored the drive to ${fmtTime(b.at)} UTC, its last change at or before the time asked${b.exact ? "" : " (changes less than a second apart around that time were left out)"}\n`);
+    else out("restored the drive to about that time (no exact restore point that early; Cloudflare's own estimate was used)\n");
+    out(`undo with: remotessd restore --undo ${b.undo}\n`);
   },
   async watch(argv, c, cfg) {
     const { opts } = parseArgs(argv, { json: "bool" });

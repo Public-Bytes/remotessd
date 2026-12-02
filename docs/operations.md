@@ -180,7 +180,7 @@ It fails (exit 1) if any rule deletes objects or changes their storage class. A 
 
 ### Restore one person's drive to a point in time
 
-Restore rolls the drive's whole tree and history back to a moment in the last 30 days. Current keys and usage are kept. Files saved after that moment are gone from the tree, but their contents are still in R2 until cleanup, so a restore can be undone by restoring to a later time.
+Restore rolls the drive's whole tree and history back to a moment in the last 30 days. Current keys and usage are kept. Every change made by that moment is kept and none after it (see "Whole-drive restore" in `docs/api.md` for the precision). The answer carries an `undo` bookmark; `POST /d/-/restore?bookmark=<undo>` with the same kind of key puts back what the restore rolled away.
 
 The person can do it themselves from the web app, or with their session key:
 

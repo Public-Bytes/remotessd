@@ -38,8 +38,8 @@ let offset = 0;
 }
 const now = () => Date.now() + offset;
 
-for (const g of GAPS) {
-  const A = `/restore-${run}/A-${g}.txt`, B = `/restore-${run}/B-${g}.txt`;
+for (const [i, g] of GAPS.entries()) {
+  const A = `/restore-${run}/A${i}-${g}s.txt`, B = `/restore-${run}/B${i}-${g}s.txt`;
   ok((await write(A, "a")).status === 200, `gap ${g} s: wrote A`);
   await sleep(200);
   const T = now();

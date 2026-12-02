@@ -104,6 +104,8 @@ export const drive = {
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
   undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
   deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
+  restore: (o: { t: number } | { bookmark: string }) =>
+    json<{ bookmark: string; undo: string; how: "recorded" | "approximate" | "bookmark"; at: number | null; exact: boolean }>(d("restore", o), { method: "POST" }),
   clone: (b: { url: string; path: string; ref?: string; token?: string }) =>
     json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
   cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),

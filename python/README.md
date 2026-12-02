@@ -117,6 +117,10 @@ d.revert("/notes.md", vid, if_version=h["current"]["version"])   # safe: Conflic
 
 for f in d.deleted("/docs"):              # files deleted in the last 30 days that don't exist now
     d.undelete(f["path"])                 # brings back the last content; Conflict if a file is there now
+
+# The whole drive back to a moment in the last 30 days (needs a signed-in session key, not an agent key).
+r = d.restore(at="2026-12-01T09:30:00Z")  # or a timezone-aware datetime, or ms since the epoch
+d.restore(bookmark=r["undo"])             # undo it
 ```
 
 ## Errors

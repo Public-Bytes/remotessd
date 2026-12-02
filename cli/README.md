@@ -47,6 +47,7 @@ remotessd versions [--json] [--limit N] [--before VID] PATH
                                                list, --before VID continues below an earlier page
 remotessd revert [--if-unchanged V] PATH VID   make an old version current again (saved as a new version)
 remotessd undelete PATH                        bring back a deleted file
+remotessd restore --at TIME | --undo BOOKMARK  roll the whole drive back to TIME (session key only); undo with the bookmark
 remotessd deleted [--json] [DIR]               files deleted in the last 30 days
 remotessd search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
 remotessd clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]

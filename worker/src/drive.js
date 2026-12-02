@@ -326,12 +326,14 @@ export class RemotessdDrive extends DurableObject {
   pitrSoon() {
     const p = this.pitr;
     if (p.timer || !p.first) return;
-    p.timer = setTimeout(() => { p.timer = null; this.pitrRecord().catch(() => {}); }, Math.max(0, p.at + PITR_EVERY - Date.now()));
+    p.timer = setTimeout(() => { p.timer = null; this.pitrRecord().catch((e) => { p.err = String(e).slice(0, 200); }); }, Math.max(0, p.at + PITR_EVERY - Date.now()));
   }
   async pitrRecord() {
     const p = this.pitr;
     if (!p.first || p.busy) return; // a change still running schedules the record when it ends
     const { first, last } = p;
+    // A bookmark taken before the change's write is durable can leave it out, so wait for that first.
+    await this.ctx.storage.sync();
     const b = await this.ctx.storage.getCurrentBookmark();
     if (p.busy || p.last !== last) return; // a change ran meanwhile and may be in b: its end schedules again
     p.first = 0; p.at = Date.now();
@@ -362,6 +364,7 @@ export class RemotessdDrive extends DurableObject {
       case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length, ...this.sqliteUse(),
         versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM vdata").map((r) => r.n)[0], versionBytesInSqlite: this.vpend, packMin: this.packMin, packWait: this.packWait,
         versionPackRows: this.q("SELECT COUNT(*) AS n FROM vrefs").map((r) => r.n)[0],
+        restorePoints: this.q("SELECT COUNT(*) AS n, MAX(t) AS last FROM pitr")[0], restorePending: { first: this.pitr.first, last: this.pitr.last, busy: this.pitr.busy, error: this.pitr.err || null },
         filesInSqlite: this.q("SELECT COUNT(*) AS n FROM files WHERE data IS NOT NULL AND kind='f'").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path, a.data);
