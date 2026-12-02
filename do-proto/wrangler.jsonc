@@ -33,6 +33,8 @@
     "run_worker_first": ["/api/*", "/d/*", "/__health", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
   },
   "vars": {
+    // Marks this as production: a TEST_KEY secret, if one is ever set here, is ignored and logged as an error.
+    "ENV": "production",
     "EMAIL_MODE": "cloudflare",
     "EMAIL_FROM": "remoteSSD <signin@remotessd.com>",
     "PUBLIC_URL": "https://app.remotessd.com",

@@ -7,7 +7,7 @@
 // - scheduled()                   the alert check, on the cron in wrangler.jsonc
 // - structured logs and counters (src/obs.js) for every answer: errors, refusals, quota, webhooks, clones
 import app, { harden } from "./app.js";
-import { AccountDrive, sha } from "./account-drive.js";
+import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
 import { stripe } from "./billing.js";
@@ -62,10 +62,10 @@ export class RemotessdDrive extends AccountDrive {
     });
     try { this.ctx.waitUntil(p); } catch {}
   }
-  check(auth) {
+  check(auth, watch) {
     if (this.gone || this.acct.deleting) return err(410, "EGONE", "this account was deleted");
     if (this.acct.suspended === "1") return err(403, "ESUSPENDED", "this account is suspended; contact support");
-    return super.check(auth);
+    return super.check(auth, watch);
   }
   async op(name, a = {}, auth) {
     if (name.startsWith("admin_")) {
@@ -340,7 +340,7 @@ async function deleteOwnAccount(req, env) {
   const b = await req.json().catch(() => ({}));
   if (String(b.confirm || "").trim().toLowerCase() !== acct.email) return J({ errno: "EINVAL", error: "confirm must be the account's email address" }, 400);
   // Tests (TEST_KEY deployments only) can shorten the window to see the refusal without waiting.
-  const fresh = env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY && req.headers.get("x-test-fresh-ms")
+  const fresh = req.headers.get("x-test-fresh-ms") && await testKeyOk(env, req)
     ? Number(req.headers.get("x-test-fresh-ms")) : FRESH_MS;
   if (!(Date.now() - who.key.created < fresh)) {
     return J({ errno: "ESTALE", error: "sign in again first: deleting the account needs a sign-in from the last 10 minutes (POST /api/account/delete-link emails a link)" }, 403);

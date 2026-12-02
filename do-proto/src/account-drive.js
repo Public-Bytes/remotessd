@@ -21,6 +21,27 @@ const nextMonth = () => { const d = new Date(); return new Date(Date.UTC(d.getUT
 const b64url = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 export const sha = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+// Constant-time comparison of a secret sent by a client with the configured one. Both are hashed first so
+// the comparison runs over equal lengths and doesn't reveal the secret's length either.
+export async function safeEq(given, secret) {
+  if (!secret || typeof given !== "string" || !given) return false;
+  const d = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  const [a, b] = await Promise.all([d(given), d(secret)]);
+  if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(a, b);
+  let x = 0; for (let i = 0; i < a.length; i++) x |= a[i] ^ b[i];
+  return x === 0;
+}
+// TEST_KEY makes sign-in answers carry the link, which would let anyone holding it sign in as anyone.
+// A deployment marked ENV=production ignores it, and says so in the log.
+let testKeyWarned = false;
+export async function testKeyOk(env, req) {
+  if (!env.TEST_KEY) return false;
+  if (env.ENV === "production") {
+    if (!testKeyWarned) { testKeyWarned = true; console.error(JSON.stringify({ alert: "TEST_KEY is set on a production deployment (ENV=production); it is ignored. Delete it: wrangler secret delete TEST_KEY" })); }
+    return false;
+  }
+  return safeEq(req.headers.get("x-test-key"), env.TEST_KEY);
+}
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
 const inScope = (scope, p) => !scope || p === scope || p.startsWith(scope + "/");
 const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.startsWith(p + "/"));
@@ -36,7 +57,7 @@ const WORKER_OPS = new Set(["chunkstored"]);
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge"]);
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
@@ -200,17 +221,22 @@ export class AccountDrive extends BaseDrive {
   }
 
   // Returns the key row for a valid auth, or an error.
-  check(auth) {
+  // watch: the change feed is opening, the one place a watch ticket is accepted.
+  check(auth, watch) {
     if (!auth) return err(401, "EAUTH", "missing key");
     if (auth.dev) return this.env.DEV === "1" ? { id: null, kind: "dev", scope: null, ro: 0 } : err(401, "EAUTH", "dev key not allowed");
     const k = this.keys.get(auth.h);
     if (!k) return err(401, "EAUTH", "unknown key");
     if (k.revoked) return err(401, "EAUTH", "key turned off");
     if (k.expires && Date.now() >= k.expires) return err(401, "EAUTH", "key expired");
+    if (k.kind === "ticket" && !watch) return err(401, "EAUTH", "a watch ticket only opens the change feed");
     return k;
   }
   // Folder scope and read-only rules. May narrow a search to the key's folder. Returns an error or null.
   allow(k, name, a, auth) {
+    // Rolling the whole drive back undoes everyone's work, so only a person can do it. Agents undo single
+    // files (revert, undelete).
+    if (name === "restore" && k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "restoring the whole drive needs a signed-in session; agent keys can revert or undelete single files");
     const write = isWrite(name, auth);
     if (write && k.ro) return err(403, "EROFS", "this key is read-only");
     const s = k.scope;
@@ -327,8 +353,13 @@ export class AccountDrive extends BaseDrive {
   async fetch(req) {
     let auth = null;
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
-    const k = this.check(auth);
+    let k = this.check(auth, true);
     if (k.status) return Response.json(k, { status: k.status });
+    if (k.kind === "ticket") { // one use: the feed then runs as the key that asked for the ticket
+      this.deleteKey(k);
+      k = this.check({ h: (this.keysById.get(k.name) || {}).hash });
+      if (k.status) return Response.json(k, { status: k.status });
+    }
     this.settle();
     const socks = this.ctx.getWebSockets();
     const mine = k.id ? socks.filter((w) => { try { return (w.deserializeAttachment() || {}).kid === k.id; } catch { return false; } }).length : 0;
@@ -473,6 +504,15 @@ export class AccountDrive extends BaseDrive {
     this.monthOps += 1; this.scheduleFlush();
     this.lastCost = { ops: 1 };
     if (name === "whoami") return { status: 200, drive: this.acct.drive, key: k.kind === "dev" ? { kind: "dev" } : publicKey(k) };
+    if (name === "watch_ticket") { // one-time, 60-second ticket for opening the change feed without a key in the URL
+      if (k.kind !== "session" && k.kind !== "agent") return err(403, "EACCES", "this key can't open the change feed");
+      const now = Date.now();
+      for (const x of [...this.keys.values()]) if (x.kind === "ticket" && x.expires < now) this.deleteKey(x);
+      const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+      this.insertKey({ id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "ticket", name: k.id,
+        scope: k.scope, ro: 1, expires: now + 60_000, revoked: null, created: now });
+      return { status: 200, ticket: token, expires: now + 60_000 };
+    }
     if (k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "this needs a signed-in session, not an agent key");
     switch (name) {
       case "logout": this.revoke(k.id); return { status: 200, ok: true };
@@ -483,7 +523,7 @@ export class AccountDrive extends BaseDrive {
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list":
-        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link").sort((x, y) => x.created - y.created).map(publicKey) };
+        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket").sort((x, y) => x.created - y.created).map(publicKey) };
       case "link_create": { // short-lived read-only key for one file: a download link the web app opens in a browser
         const now = Date.now(), path = norm(a.path);
         for (const x of [...this.keys.values()]) if (x.kind === "link" && x.expires < now) this.deleteKey(x);

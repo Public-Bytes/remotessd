@@ -1,5 +1,5 @@
 // Accounts, keys and limits tests against a drive Worker deployed in dev mode (wrangler.dev.jsonc).
-// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|feed|restore|expiry]
+// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|agentundo|ticket|restore|expiry]
 // Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
 // from the Worker log (`wrangler tail --format json > $TAIL`), where the dev email sender writes them.
 // VERIFY_SSH=<host> clicks the link for the first account from that host, so its drive is placed near that host.
@@ -229,6 +229,55 @@ const tests = {
     await http("POST", "/api/admin/plan", { headers: { "x-admin-key": ADMIN }, body: { email: `b-${run}@example.com`, plan: "personal" } });
     ok((await d(b.session, "stat", { path: "/" })).status === 200, "after an upgrade to Personal (10M) it works again");
   },
+  // Whole-drive restore is for people only; agents undo single files. Watch tickets keep keys out of URLs.
+  async agentundo() {
+    const s = state.a.session;
+    const k = (await http("POST", "/api/keys", { key: s, body: { name: "undo-test" } })).j;
+    const r = await d(k.key, "restore", { t: Date.now() - 60000 }, { method: "POST" });
+    ok(r.status === 403 && r.j && r.j.errno === "EACCES" && /session/.test(r.j.error), "whole-drive restore with a whole-drive read-write agent key: refused", r.j);
+    const p = `/u/file-${run}.txt`;
+    await write(k.key, p, "one");
+    await write(k.key, p, "two");
+    const vs = (await d(k.key, "versions", { path: p })).j;
+    const old = vs.versions.find((v) => v.version === 1);
+    const rv = await d(k.key, "revert", { path: p, vid: old.vid }, { method: "POST" });
+    ok(rv.status === 200 && (await read(k.key, p)).t === "one", "an agent key reverts a file", rv.j);
+    await d(k.key, "rm", { path: p }, { method: "POST" });
+    const ud = await d(k.key, "undelete", { path: p }, { method: "POST" });
+    ok(ud.status === 200 && (await read(k.key, p)).t === "one", "an agent key undeletes a file", ud.j);
+    await http("DELETE", `/api/keys/${k.id}`, { key: s });
+  },
+  async ticket() {
+    const s = state.a.session;
+    const k = (await http("POST", "/api/keys", { key: s, body: { name: "feed-test", folder: "/feed" } })).j;
+    const t = await http("POST", "/api/watch-ticket", { key: k.key });
+    ok(t.status === 200 && /^rssd_/.test(t.j.ticket) && t.j.expires - Date.now() <= 61000, "an agent key gets a watch ticket", { expires: t.j && t.j.expires });
+    ok((await read(t.j.ticket, "/feed/x")).status === 401, "a ticket can't be used as a key");
+    ok(!(await http("GET", "/api/keys", { key: s })).j.keys.some((x) => x.kind === "ticket"), "tickets don't show in the key list");
+    const wsu = (q) => BASE.replace(/^http/, "ws") + "/d/-/watch?" + q;
+    const open = (u) => new Promise((res) => {
+      const ws = new WebSocket(u), got = [];
+      ws.onopen = () => res({ ws, got, open: true });
+      ws.onmessage = (m) => got.push(JSON.parse(m.data));
+      ws.onerror = () => res({ open: false });
+    });
+    const a = await open(wsu("ticket=" + encodeURIComponent(t.j.ticket)));
+    ok(a.open, "the change feed opens with the ticket");
+    await write(s, `/feed/in-${run}.txt`, "x"); await write(s, `/elsewhere-${run}.txt`, "x");
+    await sleep(1500);
+    ok(a.open && a.got.some((e) => e.path === `/feed/in-${run}.txt`) && !a.got.some((e) => e.path === `/elsewhere-${run}.txt`), "the feed has the key's folder scope", a.got);
+    const b = await open(wsu("ticket=" + encodeURIComponent(t.j.ticket)));
+    ok(!b.open, "the same ticket is refused a second time");
+    const t2 = (await http("POST", "/api/watch-ticket", { key: k.key })).j;
+    await http("DELETE", `/api/keys/${k.id}`, { key: s });
+    const c = await open(wsu("ticket=" + encodeURIComponent(t2.ticket)));
+    ok(!c.open, "a ticket stops working when its key is turned off");
+    await sleep(500); await write(s, `/feed/after-${run}.txt`, "x"); await sleep(1500);
+    ok(!a.got.some((e) => e.path === `/feed/after-${run}.txt`), "the open feed is cut off with its key");
+    const old = await open(wsu("key=" + encodeURIComponent(s)));
+    ok(old.open, "?key= still works for older clients");
+    for (const x of [a, b, c, old]) try { x.ws && x.ws.close(); } catch {}
+  },
   // A restore must not bring back a turned-off key or roll back usage.
   async restore() {
     const s = state.a.session;
@@ -251,7 +300,7 @@ const tests = {
 };
 
 const which = process.argv[2] || "all";
-const order = ["signup", "revoke", "limited", "refused", "metering", "quota", "restore", "expiry"];
+const order = ["signup", "revoke", "limited", "refused", "metering", "quota", "agentundo", "ticket", "restore", "expiry"];
 for (const t of which === "all" ? order : which.split(",")) { console.log(`== ${t}`); try { await tests[t](); } catch (e) { ok(false, `${t} threw ${e.stack}`); } }
 console.log(fails ? `${fails} FAILED` : "all passed");
 process.exitCode = fails ? 1 : 0;

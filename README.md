@@ -245,7 +245,8 @@ and set its `KEY` and `TEST_KEY` secrets too.
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | Enable paid plans (docs/BILLING.md). Without them billing answers 503. |
 | `LOG_SALT` | secret | Salt for the email hashes in logs (docs/OPERATIONS.md). |
 | `ALERT_EMAIL`, `ALERT_*` | var | Where operator alerts go, and their thresholds (docs/OPERATIONS.md). |
-| `TEST_KEY` | secret, tests only | With `x-test-key`, sign-in and join requests return the link instead of emailing it. |
+| `TEST_KEY` | secret, tests only | With `x-test-key`, sign-in and join requests return the link instead of emailing it. Ignored, with an error in the Worker log, when `ENV` is `production`. |
+| `ENV` | var | `production` marks a production deployment (set in `wrangler.jsonc`): `TEST_KEY` is then ignored even if the secret exists. Leave it out of test deployments. |
 | `KEY` | secret, dev only | Shared key accepted as `x-key` when `DEV=1`. |
 | `DEV` | var | `1` turns on dev mode. Leave unset in production. |
 | `EMAIL_MODE` | var | `cloudflare` (send with the `EMAIL` binding) or `log` (write to the Worker log). |

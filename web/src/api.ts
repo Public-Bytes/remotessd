@@ -152,10 +152,20 @@ export const drive = {
 export type FeedEvent = { type: string; path: string; to?: string; dir?: boolean; c?: string; t: number };
 export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) => void): () => void {
   let ws: WebSocket | null = null, stopped = false, timer: number | undefined, ping: number | undefined, delay = 1000;
-  const open = () => {
+  const open = async () => {
     if (stopped || !session.token) return;
-    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?key=${encodeURIComponent(session.token)}`;
-    ws = new WebSocket(url);
+    // A one-time ticket keeps the session key out of the URL; an older server without tickets takes ?key=.
+    let q = `key=${encodeURIComponent(session.token)}`;
+    try {
+      const r = await fetch("/api/watch-ticket", { method: "POST", headers: { authorization: `Bearer ${session.token}` } });
+      if (r.ok) q = `ticket=${encodeURIComponent((await r.json()).ticket)}`;
+      else if (r.status !== 404) throw new Error(String(r.status));
+    } catch {
+      if (!stopped) { timer = window.setTimeout(open, delay); delay = Math.min(delay * 2, 30000); }
+      return;
+    }
+    if (stopped) return;
+    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?${q}`);
     ws.onopen = () => { delay = 1000; onState(true); ping = window.setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30000); };
     ws.onmessage = (m) => { if (m.data === "pong") return; try { onEvent(JSON.parse(m.data)); } catch { /* ignore */ } };
     ws.onclose = () => {

@@ -8,7 +8,7 @@
 //      denied, expired, or approved with an ordinary agent key, exactly once.
 // Everything expires 15 minutes after step 1. Only hashes of the link token, the poll secret and the IP are
 // stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard).
-import { sha } from "./account-drive.js";
+import { sha, testKeyOk } from "./account-drive.js";
 import { sendEmail, brandEmail, escapeHtml, emailGuard } from "./email.js";
 import { signIn } from "./signin.js";
 import JOIN_TXT from "./join.txt";
@@ -89,7 +89,7 @@ export async function joinApi(req, env, u, path, keyStub) {
     const link = `${publicUrl(env, u)}/join?token=${token}`;
     const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
     // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
-    if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ...res, testLink: link });
+    if (await testKeyOk(env, req)) return J({ ...res, testLink: link });
     const A = escapeHtml(ag.name);
     await sendEmail(env, {
       to: email, subject: `Approve ${ag.name.slice(0, 40)} for remoteSSD (code ${c})`,

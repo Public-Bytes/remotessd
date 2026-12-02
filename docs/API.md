@@ -22,7 +22,7 @@ https://<drive service>/d/<drive>/<operation>?path=/some/file
 Authorization: Bearer <key>
 ```
 
-A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a missing or wrong key or token with `401 invalid_token` instead, as the OAuth spec requires.) The key is a session key (from signing in) or an agent key (`POST /api/keys`), which can be limited to one folder, made read-only and set to expire. The change feed (a WebSocket) also takes the key as `?key=<key>`, because browsers can't set headers on a WebSocket. A dev-mode deployment (`DEV=1`) also accepts its shared `KEY` secret as `x-key: <key>`.
+A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a missing or wrong key or token with `401 invalid_token` instead, as the OAuth spec requires.) The key is a session key (from signing in) or an agent key (`POST /api/keys`), which can be limited to one folder, made read-only and set to expire. Browsers can't set headers on a WebSocket, so the change feed also takes a one-time ticket from `POST /api/watch-ticket` as `?ticket=` (see [watch](#watch-the-change-feed)). A dev-mode deployment (`DEV=1`) also accepts its shared `KEY` secret as `x-key: <key>`.
 
 **Methods.** The drive reads the operation from the URL. The method isn't checked today, but please use the ones listed here (GET to read, POST to change, PUT to upload a chunk), because a later version may enforce them.
 
@@ -159,7 +159,8 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
 
 A file that is deleted and brought back, or created again, continues its version numbers. Whole-drive
-restore (`restore?t=`) is still there for undoing many changes at once.
+restore (`restore?t=`) is still there for undoing many changes at once; it needs a signed-in session
+(see below). Agent keys undo single files with `revert` and `undelete`.
 
 ### How a drive stores files and history, and how much it holds
 
@@ -313,7 +314,13 @@ From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository
 
 ### watch: the change feed
 
-`GET /d/<drive>/watch?key=<key>` with a WebSocket upgrade (`wss://`). Each change to the drive arrives as one JSON text message:
+`GET /d/<drive>/watch` with a WebSocket upgrade (`wss://`). Clients that can set headers send
+`Authorization: Bearer <key>`. Browsers and Node's built-in WebSocket can't, so they first call
+`POST /api/watch-ticket` with the key in the header, which answers `{"ticket": "rssd_...", "expires": <ms>}`,
+and open `watch?ticket=<ticket>`. A ticket works once, within 60 seconds, only for the change feed, and the
+feed then runs with the rights of the key that asked for it (its folder, and it closes when that key is
+turned off). Any session or agent key can get one. `watch?key=<key>` still works for older clients, but it
+puts the key in the URL, where proxies and logs may keep it. Each change to the drive arrives as one JSON text message:
 
 ```json
 {"type": "commit", "path": "/docs/a.txt", "version": 4, "c": "cli", "t": 1796072610067}
@@ -342,7 +349,7 @@ These serve the mount and drive administration. They are metered like any other 
 | `POST attr?path=&mode=&mtime=` | Set the mode or time. |
 | `POST readmany` with `{"paths": [...]}` | Get the bytes of many small files in one call, up to 4 MB. |
 | `GET tree?path=[&after=&limit=&data=1]` | Every entry under a folder, grouped by folder, up to 10,000 per page (`next` is the `after` of the next page). With `data=1`, files of 32 KB or less carry their bytes in `data` (base64), up to 4 MB per page. |
-| `POST restore?t=<ms>` | Restore the whole drive to a time. |
+| `POST restore?t=<ms>` | Restore the whole drive to a time (point-in-time rollback of every file). Needs a signed-in session key; agent keys get `403 EACCES`, even read-write keys for the whole drive. |
 | `GET stats` | Request counters. |
 
 ## Connecting agents
@@ -464,7 +471,7 @@ The tool descriptions tell the model the safe-write retry loop. A conflict answe
 ### CLI: `remotessd`
 
 ```
-node cli/remotessd.mjs login --url https://<drive service> --drive main   # paste the key; saved to ~/.config/remotessd/config.json (0600)
+node cli/remotessd.mjs login --url https://<drive service> --drive main   # paste the key when asked (or pipe it in); saved to ~/.config/remotessd/config.json (0600)
 remotessd ls -l /docs
 remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files go in 4 MB parts, 4 at a time
 remotessd cp :/media/video.mp4 ./copy.mp4
@@ -528,6 +535,7 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `GET /api/mobile/compatibility` | Public, no cookies, CORS open (`*`). Returns `{"product":"remoteSSD","apiVersion":1,"ready":true,"build":"<id>"}`. A shell's connect screen calls it before pointing its web view at the origin. |
 | `GET /api/version` | `{"build":"<id>","apiVersion":1}`. The build id comes from the deployed app's `build.json`. Open apps check it every 2 minutes and on focus, and reload when it changes (never during an upload). |
 | `GET /api/config` | `{"apiUrl","mcpUrl","billing"}` for the Connect screen; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. |
+| `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
 | `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a read-only key limited to that file that expires in 5 minutes, and answers with `Content-Disposition: attachment`. These keys don't appear in `GET /api/keys`. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |

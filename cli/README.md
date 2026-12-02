@@ -14,8 +14,10 @@ npm install -g remotessd     # or run it without installing: npx -y remotessd <c
 ## Log in with a key
 
 ```sh
-remotessd login --key rssd_...          # or leave out --key and paste it on stdin
+remotessd login                         # paste the key when asked, or pipe it: remotessd login < keyfile
 ```
+
+Prefer this to `--key rssd_...`: a key on the command line shows in the process list and shell history.
 
 The key is checked and saved to `~/.config/remotessd/config.json` (mode 600). Instead of logging in you
 can set the settings per command, which override the saved login:

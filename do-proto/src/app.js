@@ -6,7 +6,7 @@
 // The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
 // its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
 import driveWorker from "./drive.js";
-import { AccountDrive, sha, READ_OPS } from "./account-drive.js";
+import { AccountDrive, sha, safeEq, testKeyOk, READ_OPS } from "./account-drive.js";
 import { sendEmail, brandEmail, emailGuard } from "./email.js";
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
@@ -66,7 +66,7 @@ async function emailLink(env, req, u, email, { next = null, then = null } = {}) 
   const what = next ? "Sign in to remoteSSD to finish connecting an app to your drive"
     : then === "delete" ? "Confirm that you want to delete your remoteSSD account" : "Sign in to remoteSSD";
   // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back in the answer and no email is sent.
-  if (env.TEST_KEY && req.headers.get("x-test-key") === env.TEST_KEY) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
+  if (await testKeyOk(env, req)) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
   const del = then === "delete";
   await sendEmail(env, {
     to: email, subject: del ? "Confirm deleting your remoteSSD account" : "Your remoteSSD sign-in link",
@@ -134,7 +134,7 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
 
   // Billing hook (and dev test helper): set an account's plan and seats. Needs ADMIN_KEY.
   if (path === "/api/admin/plan" && req.method === "POST") {
-    if (!env.ADMIN_KEY || req.headers.get("x-admin-key") !== env.ADMIN_KEY) return J({ errno: "EAUTH", error: "admin only" }, 401);
+    if (!(await safeEq(req.headers.get("x-admin-key"), env.ADMIN_KEY))) return J({ errno: "EAUTH", error: "admin only" }, 401);
     const b = await body();
     if (!planFor(env, b.plan)) return J({ errno: "EINVAL", error: "unknown plan" }, 400);
     return out(await setPlan(env, { email: b.email }, b.plan, Math.max(1, Number(b.seats) || 1), !!b.keepReads));
@@ -184,6 +184,8 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
     return emailLink(env, req, u, acct.email, { then: "delete" });
   }
+  // A one-time ticket, valid 60 s, for opening the change feed (watch?ticket=) without putting the key in a URL.
+  if (path === "/api/watch-ticket" && req.method === "POST") return call("watch_ticket");
   // A download link: a read-only key for one file that expires in 5 minutes. The native shells open it in
   // the system browser; the browser app uses it too, so big files stream straight to disk.
   if (path === "/api/links" && req.method === "POST") {
@@ -250,17 +252,19 @@ export default {
       console.log(JSON.stringify({ apiError: String(e && e.stack || e).slice(0, 500) }));
       return J({ errno: "EIO", error: "internal error" }, 500);
     }
-    const devKey = env.DEV === "1" && env.KEY && req.headers.get("x-key") === env.KEY;
+    const devKey = env.DEV === "1" && await safeEq(req.headers.get("x-key"), env.KEY);
     if (u.pathname === "/__stats" || u.pathname === "/_purge") {
-      const admin = env.ADMIN_KEY && (req.headers.get("x-admin-key") === env.ADMIN_KEY || req.headers.get("x-key") === env.ADMIN_KEY);
+      const admin = (await safeEq(req.headers.get("x-admin-key"), env.ADMIN_KEY)) || (await safeEq(req.headers.get("x-key"), env.ADMIN_KEY));
       if (!admin && !devKey) return J({ errno: "EAUTH", error: "admin only" }, 401);
       if (u.pathname === "/__stats") return stats(env);
     }
     const m = u.pathname.match(/^\/d\/([\w-]+)\/(\w+)$/);
     if (!m && u.pathname !== "/_purge") return J({ errno: "ENOENT", error: "not found" }, 404);
     let drive = m && m[1], auth;
-    // Browsers and Node's WebSocket can't set headers, so the change feed also takes ?key=.
-    const tok = bearer(req) || (m && (m[2] === "watch" || m[2] === "read") && TOKEN_RE.test(u.searchParams.get("key") || "") ? u.searchParams.get("key") : null);
+    // Browsers and Node's WebSocket can't set headers, so the change feed takes ?ticket= (from
+    // POST /api/watch-ticket) and, for older clients, ?key=. Download links carry a short-lived ?key=.
+    const qk = m && m[2] === "watch" ? u.searchParams.get("ticket") || u.searchParams.get("key") : m && m[2] === "read" ? u.searchParams.get("key") : null;
+    const tok = bearer(req) || (TOKEN_RE.test(qk || "") ? qk : null);
     const ip = req.headers.get("cf-connecting-ip") || "";
     if (ip && BAD_KEY_IPS.size) {
       const until = BAD_KEY_IPS.get(ip);
@@ -289,7 +293,7 @@ export default {
     INNER = INNER || b64url(rand(24));
     const url = new URL(req.url);
     if (m) url.pathname = `/d/${drive}/${m[2]}`;
-    url.searchParams.delete("key");
+    url.searchParams.delete("key"); url.searchParams.delete("ticket");
     const headers = new Headers(req.headers);
     headers.delete("authorization"); headers.delete("x-rssd-auth"); headers.set("x-key", INNER);
     const inner = new Request(url, { method: req.method, headers, body: req.body, duplex: "half" });

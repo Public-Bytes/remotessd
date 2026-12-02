@@ -83,7 +83,7 @@ export function Connect() {
           <h2>HTTP API</h2>
           <p className="muted small">Every operation is one HTTPS request with your key in <code>Authorization: Bearer</code>.</p>
           <Snippet code={`curl -H "Authorization: Bearer ${KEY}" "${url}/d/${drv}/list?path=/"\ncurl -H "Authorization: Bearer ${KEY}" --data-binary @notes.md "${url}/d/${drv}/write?path=/notes.md"\ncurl -H "Authorization: Bearer ${KEY}" "${url}/d/${drv}/read?path=/notes.md"`} />
-          <p className="tiny">Safe writes: add <code>ifVersion=&lt;version you read&gt;</code>; a 409 means someone saved first, so read again and retry. The change feed is a WebSocket at <code>/d/{drv}/watch?key=…</code>.</p>
+          <p className="tiny">Safe writes: add <code>ifVersion=&lt;version you read&gt;</code>; a 409 means someone saved first, so read again and retry. The change feed is a WebSocket at <code>/d/{drv}/watch</code> (<code>Authorization</code> header, or a one-time <code>?ticket=</code> from <code>POST /api/watch-ticket</code>).</p>
         </section>
       )}
     </div>

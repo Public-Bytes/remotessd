@@ -417,7 +417,19 @@ const cmds = {
   async watch(argv, c, cfg) {
     const { opts } = parseArgs(argv, { json: "bool" });
     if (typeof WebSocket !== "function") throw new Fail(EXIT.ERROR, `watch needs Node 22 or later (this is ${process.version})`);
-    const u = `${cfg.url.replace(/^http/, "ws")}/d/${encodeURIComponent(driveOf(cfg))}/watch?key=${encodeURIComponent(cfg.key)}`;
+    // Node's WebSocket can't send headers, so ask for a one-time ticket instead of putting the key in the URL.
+    // Dev keys and servers without tickets fall back to ?key=.
+    let q = `key=${encodeURIComponent(cfg.key)}`;
+    if (/^rssd_/.test(cfg.key)) {
+      let r;
+      try { r = await fetch(`${cfg.url}/api/watch-ticket`, { method: "POST", headers: { authorization: `Bearer ${cfg.key}` } }); }
+      catch (e) { throw new Fail(EXIT.NETWORK, `network error: ${e.cause?.code || e.message}`); }
+      if (r.ok) q = `ticket=${encodeURIComponent((await r.json()).ticket)}`;
+      else if (r.status === 401 || r.status === 403) throw new Fail(EXIT.AUTH, "key refused");
+      else if (r.status === 429) throw new Fail(EXIT.QUOTA, "request limit reached");
+      else if (r.status !== 404) throw new Fail(EXIT.NETWORK, `watch ticket: server error ${r.status}`);
+    }
+    const u = `${cfg.url.replace(/^http/, "ws")}/d/${encodeURIComponent(driveOf(cfg))}/watch?${q}`;
     await new Promise((res, rej) => {
       const ws = new WebSocket(u);
       const ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 30000);
