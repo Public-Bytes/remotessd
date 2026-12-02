@@ -20,9 +20,9 @@ const arg = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : un
 
 export const PLANS = [
   { plan: "personal", product: "remotessd_personal", name: "remoteSSD Personal", lookup: "remotessd_personal_monthly", amount: 1500, tax_code: "txcd_10103000",
-    description: "10 million operations and 500 GB a month" },
+    description: "500 GB of storage and about 750,000 saves a month (10 million operations)" },
   { plan: "team", product: "remotessd_team", name: "remoteSSD Team", lookup: "remotessd_team_seat_monthly", amount: 4000, unit: "seat", tax_code: "txcd_10103001",
-    description: "20 million operations and 1 TB a month per seat" },
+    description: "1 TB of storage per seat and about 1.5 million saves a month per seat (20 million operations)" },
 ];
 export const EVENTS = ["checkout.session.completed", "customer.subscription.created", "customer.subscription.updated",
   "customer.subscription.deleted", "invoice.payment_failed"];
