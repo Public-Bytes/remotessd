@@ -21,7 +21,7 @@ Settings for each part of remoteSSD: Worker variables and secrets, and the envir
 | `MCP_URL` | var | MCP endpoint shown in the app and in `join.txt`. |
 | `SIGNIN_ORIGINS` | var | Comma-separated MCP server origins whose sign-in page an emailed link may open. |
 | `BILLING_RETURN_URL` | var | Where Stripe sends people back; defaults to `/api/billing/done`. |
-| `MANAGED_PAYMENTS` | var | `on` lets Stripe act as merchant of record. |
+| `MANAGED_PAYMENTS` | var | `on` lets Stripe act as merchant of record (production: `on`; `scripts/deploy.sh` sets `off` for staging). Anything else turns it off on Checkout sessions. |
 | `DRIVE_CAP` | var, tests only | Safety valve for test deployments: each drive serves at most this many requests in its lifetime, then answers HTTP 429. Unset (the production default) means no lifetime cap; plan limits are the only limits. |
 | `MAX_ACCOUNTS` | var | Most accounts that can be created; `0` or unset means no limit. |
 | `DRIVES` | var | Comma-separated drive names reachable with the dev `KEY` (dev mode). |

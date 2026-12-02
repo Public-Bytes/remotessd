@@ -55,7 +55,7 @@ if (kind === "app") {
   if (s.rateLimitIds) c.ratelimits.forEach((r, i) => { r.namespace_id = String(s.rateLimitIds[i]); });
   for (const b of c.r2_buckets) b.bucket_name = b.binding === "RELEASES" && s.releasesBucket ? s.releasesBucket : s.bucket;
   // ENV=production makes the Worker ignore TEST_KEY, which test environments need.
-  if (s.env !== "production") delete c.vars.ENV;
+  if (s.env !== "production") { delete c.vars.ENV; c.vars.MANAGED_PAYMENTS = "off"; }
   Object.assign(c.d1_databases[0], { database_name: s.db, database_id: s.dbId });
 } else if (kind === "mcp") {
   c.name = s.mcpName;

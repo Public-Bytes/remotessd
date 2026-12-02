@@ -43,6 +43,9 @@
     // Origins of MCP servers whose OAuth sign-in page an emailed link may open (comma-separated).
     "SIGNIN_ORIGINS": "https://mcp.remotessd.com",
     "BILLING_RETURN_URL": "https://app.remotessd.com/billing",
+    // Stripe acts as merchant of record (sales tax and VAT). Test environments turn it off: the sandbox
+    // can't complete a Managed Payments checkout without a browser.
+    "MANAGED_PAYMENTS": "on",
     // How many accounts may be created (0 = no limit). No DRIVE_CAP here: plan limits apply.
     "MAX_ACCOUNTS": "0",
     // Emails an hour, over the whole deployment, to addresses that have no account yet (sign-up spam guard).
