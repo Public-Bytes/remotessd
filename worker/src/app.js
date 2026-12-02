@@ -6,8 +6,9 @@
 // The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
 // its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
 import driveWorker from "./drive.js";
+import { badKey, badKeyBlock } from "./badkey.js";
 import { AccountDrive, sha, safeEq, testKeyOk, READ_OPS } from "./account-drive.js";
-import { sendEmail, brandEmail, emailGuard } from "./email.js";
+import { sendEmail, brandEmail, emailGuard, refusal, sendFailure, isBusyError, busyAnswer } from "./email.js";
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
 import { signIn, hintFor } from "./signin.js";
@@ -35,9 +36,6 @@ async function buildId(env, u) {
 }
 const out = (r) => { const { status, ...rest } = r; return J(rest, status || 200); };
 const bearer = (req) => ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1] || null;
-// Networks that sent many requests with a wrong key recently (per isolate): answered here, without
-// waking a drive. The optional rate-limit binding AUTH_RL decides when a network is put on the list.
-const BAD_KEY_IPS = new Map();
 // Drives over their monthly limit whose clients keep sending (20 refusals in a minute in this isolate):
 // refused here for a minute without waking the drive. all: reads are over too, else only writes.
 const OVER_LIMIT = new Map();
@@ -52,15 +50,18 @@ const keyStub = async (env, token) => {
 // Emails a one-time sign-in link (15 minutes). next: another service's sign-in page to open instead.
 // then "delete": a confirmation for deleting the account; the link signs in afresh and opens the
 // web app's delete dialog, since deleting needs a recent sign-in (DELETE /api/account in src/ops.js).
-async function emailLink(env, req, u, email, { next = null, then = null } = {}) {
+async function emailLink(env, req, u, email, { next = null, then = null, captcha = null } = {}) {
   const db = env.DB, now = Date.now();
-  const recent = await db.prepare("SELECT COUNT(*) AS n FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
-  if (recent.n >= 5) return J({ errno: "ERATE", error: "too many sign-in links for this address; try again in an hour" }, 429);
-  const busy = await emailGuard(env, req, email, "links");
-  if (busy) return J({ errno: "ERATE", error: busy }, 429);
-  const token = b64url(rand(32));
-  await db.prepare("INSERT INTO links(hash,email,expires,used,created) VALUES(?,?,?,0,?)").bind(await sha(token), email, now + LINK_TTL, now).run();
-  await db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000).run();
+  const recent = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
+  if (recent.n >= 5) {
+    const wait = Math.max(60, Math.ceil((recent.first + 3600_000 - now) / 1000));
+    return refusal({ status: 429, errno: "ERATE", error: `too many sign-in links for this address; try again in about ${Math.ceil(wait / 60)} minutes`, retry_after: wait });
+  }
+  const g = await emailGuard(env, req, email, "links", { captcha, needCaptcha: true });
+  if (g.status) return refusal(g);
+  const token = b64url(rand(32)), hash = await sha(token);
+  // Expired links are removed by the cron (purgeExpired in src/ops.js), not here, to keep sign-in light.
+  await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash) VALUES(?,?,?,0,?,?,?)").bind(hash, email, now + LINK_TTL, now, g.isNew ? 1 : 0, g.ipHash).run();
   if (next) next.searchParams.set("token", token);
   const link = next ? next.toString() : `${env.LINK_BASE || u.origin + "/signin"}?token=${token}${then ? "&then=" + then : ""}`;
   const what = next ? "Sign in to remoteSSD to finish connecting an app to your drive"
@@ -68,13 +69,18 @@ async function emailLink(env, req, u, email, { next = null, then = null } = {}) 
   // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back in the answer and no email is sent.
   if (await testKeyOk(env, req)) return J({ ok: true, expiresIn: LINK_TTL / 1000, testLink: link });
   const del = then === "delete";
-  await sendEmail(env, {
+  try { await sendEmail(env, {
     to: email, subject: del ? "Confirm deleting your remoteSSD account" : "Your remoteSSD sign-in link",
     text: `${what}:\n\n${link}\n\nThis link works once and expires in 15 minutes. ${del ? "It signs you in and asks once more before anything is deleted. If you didn't ask for it, ignore this email and consider signing out other sessions." : "If you didn't ask for it, ignore this email."}\n`,
     html: brandEmail({ intro: del ? `${what}. The link signs you in as <b>${email}</b> and asks once more before anything is deleted.` : `${what}. You are signing in as <b>${email}</b>.`,
       button: del ? "Sign in to confirm" : "Sign in", link,
       foot: "This link works once and expires in 15 minutes. If you didn't ask for it, you can ignore this email." }),
-  });
+  }); } catch (e) {
+    const f = sendFailure(e);
+    if (!f) throw e;
+    await db.prepare("DELETE FROM links WHERE hash=?").bind(hash).run(); // not sent, so it doesn't count toward any limit
+    return refusal(f);
+  }
   return J({ ok: true, expiresIn: LINK_TTL / 1000 });
 }
 
@@ -90,7 +96,8 @@ async function api(req, env, u) {
       { headers: { ...CORS, "cache-control": "no-store" } });
   }
   if (path === "/api/version" && req.method === "GET") return J({ build: await buildId(env, u), apiVersion: API_VERSION });
-  if (path === "/api/config" && req.method === "GET") return J({ apiVersion: API_VERSION, apiUrl: u.origin, mcpUrl: env.MCP_URL || null, billing: !!env.STRIPE_SECRET_KEY });
+  if (path === "/api/config" && req.method === "GET") return J({ apiVersion: API_VERSION, apiUrl: u.origin, mcpUrl: env.MCP_URL || null, billing: !!env.STRIPE_SECRET_KEY,
+    turnstileSiteKey: (env.TURNSTILE_SECRET && env.TURNSTILE_SITEKEY) || null });
 
   if (path === "/api/auth/request" && req.method === "POST") {
     const b = await body();
@@ -105,7 +112,7 @@ async function api(req, env, u) {
       if (!next || !allowed.includes(next.origin)) return J({ errno: "EINVAL", error: "next is not an allowed sign-in page" }, 400);
     }
     if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
-    return emailLink(env, req, u, email, { next });
+    return emailLink(env, req, u, email, { next, captcha: b.captcha });
   }
 
   // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
@@ -251,6 +258,7 @@ export default {
       if (u.pathname.startsWith("/assets/") && env.ASSETS) return await hashedAsset(req, env);
     } catch (e) {
       console.log(JSON.stringify({ apiError: String(e && e.stack || e).slice(0, 500) }));
+      if (isBusyError(e)) return busyAnswer();
       return J({ errno: "EIO", error: "internal error" }, 500);
     }
     const devKey = env.DEV === "1" && await safeEq(req.headers.get("x-key"), env.KEY);
@@ -269,16 +277,14 @@ export default {
     const qk = qt || (m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("key") : null);
     const tok = bearer(req) || (TOKEN_RE.test(qk || "") ? qk : null);
     const ip = req.headers.get("cf-connecting-ip") || "";
-    if (ip && BAD_KEY_IPS.size) {
-      const until = BAD_KEY_IPS.get(ip);
-      if (until > Date.now()) return J({ errno: "ERATE", error: "too many requests with a wrong key; wait a minute" }, 429);
-      if (until) BAD_KEY_IPS.delete(ip);
-    }
     if (tok) {
       const k = await keyStub(env, tok);
       if (!k) return J({ errno: "EAUTH", error: "malformed key" }, 401);
       if (drive !== "-" && drive !== k.drive) return J({ errno: "EACCES", error: "this key is for another drive" }, 403);
       drive = k.drive; auth = k.auth;
+      if (ip) auth.ip = ip; // the drive counts wrong keys per network too, in memory
+      const blocked = ip ? badKeyBlock(ip, drive) : null;
+      if (blocked) return blocked;
     } else if (devKey || u.pathname === "/_purge") {
       auth = { dev: true };
     } else {
@@ -337,9 +343,7 @@ export default {
         }
       } catch {}
     }
-    if (res.status === 401 && ip && env.AUTH_RL) {
-      try { if (!(await env.AUTH_RL.limit({ key: "badkey:" + ip })).success) { BAD_KEY_IPS.set(ip, Date.now() + 60_000); if (BAD_KEY_IPS.size > 10000) BAD_KEY_IPS.clear(); } } catch {}
-    }
+    if ((res.status === 401 || res.status === 429) && ip && tok) res = await badKey(env, ip, drive, res);
     if (m && m[2] === "read" && u.searchParams.get("dl") === "1" && res.ok) { // download link: save as a file
       const name = (u.searchParams.get("path") || "file").split("/").filter(Boolean).pop() || "file";
       const h = new Headers(res.headers);

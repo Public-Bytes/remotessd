@@ -18,6 +18,9 @@
 #   STRIPE_WEBHOOK_SECRET optional: the webhook signing secret, if you have it. Without it, a webhook endpoint
 #                        is created (or, when one exists but the Worker has no secret, replaced).
 #   TEST_KEY             staging only: x-test-key returns sign-in links in the answer instead of emailing them
+#   TURNSTILE_SECRET     secret of the Turnstile widget whose sitekey is TURNSTILE_SITEKEY in the templates;
+#                        new addresses must pass it. Production: keeps the Worker's existing secret when unset.
+#                        Staging: defaults to Cloudflare's always-pass test pair (no real widget on workers.dev).
 #   LOG_SALT             salt of the email hashes in logs and deletion records (docs/operations.md). Unset: a
 #                        random one is created on the first deploy and kept afterwards.
 #   ALERT_EMAIL          where operator alerts go (docs/operations.md); unset keeps them in the logs only
@@ -52,7 +55,9 @@ case $ENVNAME in
   staging)
     APP_NAME=remotessd-staging-app; MCP_NAME=remotessd-staging-mcp; BUCKET=remotessd-staging-chunks; RBUCKET=remotessd-staging-releases
     DB=remotessd-staging-db
-    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322]'
+    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322, 7323]'
+    # Cloudflare's Turnstile test pair: always passes, shows nothing. A real widget can't list workers.dev hosts.
+    TURNSTILE_SITEKEY=${TURNSTILE_SITEKEY:-1x00000000000000000000BB}; TURNSTILE_SECRET=${TURNSTILE_SECRET:-1x0000000000000000000000000000000AA}
     [ -z "${STRIPE_SECRET_KEY:-}" ] || [[ $STRIPE_SECRET_KEY =~ ^(sk|rk)_test_ ]] || die "staging takes Stripe test (sandbox) keys only"
     ;;
   *) die "usage: scripts/deploy.sh staging|production" ;;
@@ -119,7 +124,7 @@ cat > "$OUT/settings.json" <<EOF
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
-  "newEmailHourly": null, "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
+  "newEmailHourly": null, "newEmailPerIpHourly": $([ "$ENVNAME" = staging ] && echo "${NEW_EMAIL_PER_IP_HOURLY:-50}" || echo null), "turnstileSiteKey": $(TURNSTILE_SITEKEY=${TURNSTILE_SITEKEY:-} node -p 'JSON.stringify(process.env.TURNSTILE_SITEKEY || "")'), "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
 EOF
 node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/worker/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
 node "$ROOT/scripts/wrangler-config.mjs" mcp "$ROOT/mcp/wrangler.jsonc" "$MCP_CFG" "$OUT/settings.json"
@@ -156,9 +161,9 @@ if [ -n "${STRIPE_SECRET_KEY:-}" ] && [ "${SKIP_STRIPE:-}" != 1 ]; then
   echo "portal $(json 'v.portal.id' < "$OUT/stripe.json"); webhook $(json 'v.webhook.id + (v.webhook.created ? " created" : " kept")' < "$OUT/stripe.json")"
   [ -n "$WEBHOOK_SECRET" ] || WEBHOOK_SECRET=$(json 'v.webhook.secret || ""' < "$OUT/stripe.json")
 fi
-WEBHOOK_SECRET=$WEBHOOK_SECRET LOG_SALT=${LOG_SALT:-} node -e '
+WEBHOOK_SECRET=$WEBHOOK_SECRET LOG_SALT=${LOG_SALT:-} TURNSTILE_SECRET=${TURNSTILE_SECRET:-} node -e '
   const e = process.env, s = { ADMIN_KEY: e.ADMIN_KEY };
-  for (const k of ["TEST_KEY", "STRIPE_SECRET_KEY", "LOG_SALT"]) if (e[k]) s[k] = e[k];
+  for (const k of ["TEST_KEY", "STRIPE_SECRET_KEY", "LOG_SALT", "TURNSTILE_SECRET"]) if (e[k]) s[k] = e[k];
   if (e.WEBHOOK_SECRET) s.STRIPE_WEBHOOK_SECRET = e.WEBHOOK_SECRET;
   require("fs").writeFileSync(process.argv[1], JSON.stringify(s), { mode: 0o600 });
   console.log("secrets: " + Object.keys(s).join(", "));' "$OUT/secrets.json"

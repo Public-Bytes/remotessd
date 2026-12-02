@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 
 register("data:text/javascript," + encodeURIComponent(`
 export async function resolve(s, c, next) {
-  if (s === "cloudflare:workers") return { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
+  if (s === "cloudflare:workers") return { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
   return next(s, c);
 }
 export async function load(url, c, next) {

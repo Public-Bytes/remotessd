@@ -221,3 +221,5 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .crumbs-row { display: flex; align-items: flex-start; gap: 8px; }
 .crumbs-row > button { height: 30px; padding: 0 8px; font-size: 13px; color: var(--ink-2); gap: 6px; }
 .crumbs-row > button svg { width: 16px; height: 16px; }
+/* The Turnstile widget only takes space when it shows a challenge. */
+.turnstile.shown { margin-top: 16px; }

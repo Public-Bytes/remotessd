@@ -3,7 +3,9 @@
 //
 // One-time setup:
 //   npx wrangler kv namespace create remotessd-mcp-oauth   # put the printed id below
-// On the drive Worker, SIGNIN_ORIGINS must list this server's origin (PUBLIC_URL).
+// On the drive Worker, SIGNIN_ORIGINS must list this server's origin (PUBLIC_URL). The binding uses the drive
+// Worker's McpBinding entrypoint, so deploy the drive Worker first. TURNSTILE_SITEKEY must be the drive
+// Worker's (it checks the tokens); the widget must list this server's hostname.
 // Changing PUBLIC_URL later signs every connected app out: OAuth tokens are bound to that URL.
 // Deploy: npx wrangler deploy
 {
@@ -17,7 +19,7 @@
   "routes": [{ "pattern": "mcp.remotessd.com", "custom_domain": true }],
   // Invocation logs (each request's full URL) are off: sign-in links carry a one-time token in the query.
   "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } },
-  "vars": { "DEFAULT_DRIVE": "-", "PUBLIC_URL": "https://mcp.remotessd.com" },
+  "vars": { "DEFAULT_DRIVE": "-", "PUBLIC_URL": "https://mcp.remotessd.com", "TURNSTILE_SITEKEY": "0x4AAAAAAGdI7wUoeWcSabTR" },
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
-  "services": [{ "binding": "DRIVE", "service": "remotessd-drive" }]
+  "services": [{ "binding": "DRIVE", "service": "remotessd-drive", "entrypoint": "McpBinding" }]
 }

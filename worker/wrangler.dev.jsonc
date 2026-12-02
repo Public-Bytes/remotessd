@@ -44,16 +44,24 @@
     // and at most MAX_ACCOUNTS accounts can be created. Leave DRIVE_CAP out of production.
     "DRIVE_CAP": "250000",
     "MAX_ACCOUNTS": "20",
-    "NEW_EMAIL_HOURLY": "100",
+    "NEW_EMAIL_HOURLY": "500",
+    "NEW_EMAIL_PER_IP_HOURLY": "3",
+    // Cloudflare's test sitekey that always passes without showing anything. Pair it with the test secret
+    // 1x0000000000000000000000000000000AA (npx wrangler secret put TURNSTILE_SECRET), or leave the secret
+    // unset to turn the check off.
+    "TURNSTILE_SITEKEY": "1x00000000000000000000BB",
     // Alerts are logged only (no ALERT_EMAIL) on test deployments unless set with --var.
     "ALERT_EMAIL": ""
   },
   // Abuse guards (docs/billing.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
-  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
-  // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
+  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network and drive
+  // before that drive is refused to that network at the Worker for a minute. EMAIL_RL: sign-in and agent
+  // sign-up emails per network. AUTH_IP_RL: different drives a network sends wrong keys for in a minute
+  // before the whole network is refused at the Worker for a minute.
   "ratelimits": [
     { "name": "AUTH_RL", "namespace_id": "7311", "simple": { "limit": 20, "period": 60 } },
-    { "name": "EMAIL_RL", "namespace_id": "7312", "simple": { "limit": 20, "period": 60 } }
+    { "name": "EMAIL_RL", "namespace_id": "7312", "simple": { "limit": 20, "period": 60 } },
+    { "name": "AUTH_IP_RL", "namespace_id": "7313", "simple": { "limit": 60, "period": 60 } }
   ],
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }, { "name": "CLONE", "class_name": "RemotessdClone" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemotessdDrive"] }, { "tag": "v2", "new_sqlite_classes": ["RemotessdClone"] }],

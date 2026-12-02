@@ -3,7 +3,9 @@
 // mcp/wrangler.jsonc), so staging and production differ only in the fields set here.
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, releasesBucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,
-// and for the app optionally driveCap, maxAccounts, newEmailHourly, alertEmail, rateLimitIds [auth, email].
+// and for the app optionally driveCap, maxAccounts, newEmailHourly, newEmailPerIpHourly, alertEmail,
+// rateLimitIds [auth, email, auth per network], and for both turnstileSiteKey (else the template's, which only
+// works on the production hostnames).
 // The app keeps the template's entry (src/ops.js), cron trigger and alert thresholds.
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -51,6 +53,8 @@ if (kind === "app") {
   if (s.driveCap) c.vars.DRIVE_CAP = String(s.driveCap);
   if (s.maxAccounts != null) c.vars.MAX_ACCOUNTS = String(s.maxAccounts);
   if (s.newEmailHourly != null) c.vars.NEW_EMAIL_HOURLY = String(s.newEmailHourly);
+  if (s.newEmailPerIpHourly != null) c.vars.NEW_EMAIL_PER_IP_HOURLY = String(s.newEmailPerIpHourly);
+  if (s.turnstileSiteKey) c.vars.TURNSTILE_SITEKEY = s.turnstileSiteKey;
   if (s.alertEmail) c.vars.ALERT_EMAIL = s.alertEmail;
   if (s.rateLimitIds) c.ratelimits.forEach((r, i) => { r.namespace_id = String(s.rateLimitIds[i]); });
   for (const b of c.r2_buckets) b.bucket_name = b.binding === "RELEASES" && s.releasesBucket ? s.releasesBucket : s.bucket;
@@ -63,6 +67,7 @@ if (kind === "app") {
   c.vars.PUBLIC_URL = s.mcpUrl;
   c.kv_namespaces[0].id = s.kvId;
   c.services[0].service = s.appName;
+  if (s.turnstileSiteKey) c.vars.TURNSTILE_SITEKEY = s.turnstileSiteKey;
 } else {
   console.error("kind must be app or mcp");
   process.exit(2);

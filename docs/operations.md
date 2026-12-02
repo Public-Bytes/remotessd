@@ -12,10 +12,11 @@ All admin endpoints take the `ADMIN_KEY` secret in the `x-admin-key` header. In 
 4. [Alerts](#alerts)
 5. [Status page](#status-page)
 6. [Uptime monitor](#uptime-monitor)
-7. [Rate limiting at the edge](#rate-limiting-at-the-edge)
-8. [Backups](#backups)
-9. [Runbook](#runbook)
-10. [Secrets and configuration](#secrets-and-configuration)
+7. [Sign-up limits](#sign-up-limits)
+8. [Rate limiting at the edge](#rate-limiting-at-the-edge)
+9. [Backups](#backups)
+10. [Runbook](#runbook)
+11. [Secrets and configuration](#secrets-and-configuration)
 
 ## Health check
 
@@ -183,6 +184,30 @@ npx wrangler deploy
 
 Offline tests of the logic: `node uptime/test/test-check.mjs`.
 
+## Sign-up limits
+
+Every sign-in or agent sign-up sends an email, and Cloudflare Email Sending has a daily quota for the whole account (sign-ins, alerts and the uptime monitor share it). So emails anyone can trigger are limited, and the limits for addresses that have no account yet are tighter than for people who already have one. In order (src/email.js, `emailGuard`):
+
+| rule | applies to | limit | refusal |
+|---|---|---|---|
+| `EMAIL_RL` rate-limit binding | every email, per network (Cloudflare location, approximate) | 20 a minute | 429 `ERATE`, wait a minute |
+| per address | every email | 5 an hour and 5 a day of each kind | 429 `ERATE` |
+| `NEW_EMAIL_PER_IP_HOURLY` | new addresses, per network, sign-in links and agent sign-ups together, counted in D1 (exact, every location) | 3 an hour | 429 `ERATE`, says how many minutes to wait |
+| `NEW_EMAIL_HOURLY` | new addresses, whole deployment, each kind | 500 an hour | 429 `ERATE`, says how many minutes to wait |
+| Turnstile (`TURNSTILE_SECRET`) | new addresses, sign-in links only (web app and MCP sign-in page) | token must pass siteverify | 400 `ECAPTCHA`; 503 `EUNAVAIL` if siteverify can't be reached (fails closed) |
+
+"New" means the address had no account when the email was asked for; such rows are marked `new_addr=1` in `links` and `joins` (migration `0006_new_address_guard.sql`), and only they count toward the two new-address limits. People who already have an account need no Turnstile token, so they can sign in even if the widget doesn't load. Agent sign-ups (`POST /api/join`) are made by programs that can't solve a challenge, so they rely on the per-network cap. A value of `0` turns a limit off. Every refusal carries `retry_after` (seconds) and a `Retry-After` header.
+
+The per-network limits need the caller's IP. The MCP server signs people in through its service binding, where requests carry no `cf-connecting-ip`, so it passes the browser's IP in `x-rssd-client-ip`. The app Worker believes that header only on requests that come in through its `McpBinding` entrypoint, which only a service binding in the same account can reach (`"entrypoint": "McpBinding"` in mcp/wrangler.jsonc); from the internet the header is ignored.
+
+Turnstile setup: create one widget (managed mode) whose hostnames are the app's and the MCP server's, put its sitekey in `TURNSTILE_SITEKEY` in both worker/wrangler.jsonc and mcp/wrangler.jsonc (it is public), and store its secret with `npx wrangler secret put TURNSTILE_SECRET` on the app Worker. The web app gets the sitekey from `GET /api/config` (`turnstileSiteKey`, null when the check is off). The widget stays hidden unless Cloudflare wants a click. Test deployments use Cloudflare's test pair, sitekey `1x00000000000000000000BB` (always passes, invisible) or `1x00000000000000000000AA` (always passes, visible) with secret `1x0000000000000000000000000000000AA`; secret `2x0000000000000000000000000000000AA` always fails. A widget can't list workers.dev hostnames you don't own, so a real widget only works on your own domain.
+
+When Email Sending refuses because the daily quota or a rate limit is used up (`E_DAILY_LIMIT_EXCEEDED` and similar), the request answers 503 `EUNAVAIL` "We can't send sign-in emails right now; please try again later." with `Retry-After`, the unsent link is removed, and `email_failed` and `email_unavailable` are logged. The web app and the MCP sign-in page show that message. Ask Cloudflare for a higher quota before launch traffic needs it. To see the message on a test deployment, set the var `EMAIL_SIMULATE_ERROR=E_DAILY_LIMIT_EXCEEDED` (ignored when `ENV=production`).
+
+When D1 is overloaded (its request queue is full), account API calls answer 503 `EBUSY` "remoteSSD is busy right now; try again in a moment" with `Retry-After: 5` instead of an internal error. Expired sign-in links and agent sign-ups are removed by the cron (see "Retention purge"), not on each request.
+
+To slow down sign-up spam, lower `NEW_EMAIL_PER_IP_HOURLY` or `NEW_EMAIL_HOURLY` (vars, a deploy), or set `MAX_ACCOUNTS`; to raise capacity for a launch, raise `NEW_EMAIL_HOURLY` after the email quota is raised.
+
 ## Rate limiting at the edge
 
 One WAF rate-limiting rule on the zone blocks a single address that floods the API, before the Worker runs (blocked requests are not billed). See `docs/launch.md` §4 for the rule. On a Free zone the expression can only use the URI path, the period and the block are 10 seconds, and the only counting key is the IP.
@@ -190,6 +215,40 @@ One WAF rate-limiting rule on the zone blocks a single address that floods the A
 The threshold is set far above what clients do, because a mount on a fast link is bursty by design: it keeps up to 64 requests in flight (24 connections), reads ahead 16 chunks per file and fetches listings 8 at a time. Measured clients averaged 30 to 50 requests a second over a whole `git clone` or `npm install`, and one drive serves about 1,000 operations a second at most (`docs/benchmarks.md`). The limit is therefore 10,000 requests per 10 seconds per IP: no single client, and no small office behind one address, gets near it, while one address sending more than a drive can serve is cut off for 10 seconds at a time. Agents over MCP make a few requests a second at most.
 
 A blocked client gets HTTP 429 from Cloudflare (not JSON) for 10 seconds. The mount, the CLI and the SDKs treat a 429 as a refusal, not something to retry, so the operation fails; that is why the limit sits so far above normal use. Check Security → Events in the dashboard for the rule's hits, and raise the limit if a real client ever shows up there.
+
+### Wrong keys
+
+The app Worker refuses clients that keep sending wrong keys before they wake a drive (`src/badkey.js`):
+
+| counts | limit | over the limit | shared count (optional binding) |
+|---|---|---|---|
+| wrong-key answers per network (client IP) and drive | 20 a minute | that drive is refused to that network for a minute | `AUTH_RL` |
+| different drives a network sends wrong keys for | 60 a minute | every drive is refused to that network for a minute | `AUTH_IP_RL` |
+
+Three counts decide, and any of them blocks:
+
+- Each Worker isolate counts on its own. A client that keeps its connection open (the mount, the CLI, the
+  SDKs) keeps reaching the same isolate, so this one stops a stale client quickly and costs nothing.
+- The drive's Durable Object counts the wrong keys it sees per network, in memory only (the address is never
+  stored), so it is exact even for a client that opens a new connection for every request. Past 20 in a
+  minute it refuses every key from that network, the right one included, with `429 ERATE` until the minute
+  is over, and each isolate that gets that answer refuses the network and drive itself from then on. Each
+  such request still wakes the drive until every isolate it lands on has seen the refusal.
+- The rate-limit bindings add a count shared across the Cloudflare location. It is approximate and in
+  practice lets many more requests through than its limit (measured: about 5 of 200 quick wrong-key
+  requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that is unique on
+  the account.
+
+Refusals are `429 {"errno":"ERATE","retry_after":<s>}` with a `Retry-After` header, logged as `refusal`
+events. A person refused this way usually has a client with a revoked or expired key on that drive (the
+mount, a script, an agent); other drives on the same network are unaffected. Requests with the right key
+for that drive from that network are refused too until the minute is over, so fix or stop the stale
+client.
+
+A key with a well-formed but made-up drive id reaches a Durable Object that has never been created. It
+answers `401 EAUTH` ("unknown key", the same as a wrong key for a real drive) and stores nothing: a drive's
+tables are created only by its first sign-in (or, on a dev deployment, by the dev key). Durable Objects
+that earlier versions created this way hold only empty tables; they cost a few KB each and can be left.
 
 ## Backups
 
@@ -300,7 +359,7 @@ Then either:
 - `POST /api/admin/accounts/revoke-keys` with `{"drive":"..."}`: turns off every session, agent key and download link, and closes the change feed. The person can sign in again.
 - `POST /api/admin/accounts/suspend`: the same, and every key, including new sign-ins, is refused with `403 ESUSPENDED` until `POST /api/admin/accounts/unsuspend`. Data stays and keeps its 30-day history.
 
-Every action is logged as `admin_action`. If the abuse is sign-up spam rather than one account, lower `NEW_EMAIL_HOURLY` and the `EMAIL_RL` limit (docs/billing.md, "Abuse"), or set `MAX_ACCOUNTS`.
+Every action is logged as `admin_action`. If the abuse is sign-up spam rather than one account, lower `NEW_EMAIL_PER_IP_HOURLY` and `NEW_EMAIL_HOURLY` ("Sign-up limits"), or set `MAX_ACCOUNTS`.
 
 ### Deletion requests (erasure)
 
@@ -356,11 +415,17 @@ npx wrangler d1 execute remotessd-db --remote --command "SELECT COUNT(*) AS n, M
 |---|---|---|
 | `ADMIN_KEY` | secret | admin endpoints, `/__stats` |
 | `LOG_SALT` | secret | salt of the email hashes in logs and `deletions` |
+| `TURNSTILE_SECRET` | secret | Turnstile widget secret; when set, new addresses must pass the check ("Sign-up limits") |
+| `TURNSTILE_SITEKEY` | var | the widget's sitekey (public); on the app Worker and the MCP Worker |
+| `NEW_EMAIL_HOURLY` | var | emails an hour to new addresses over the deployment, each kind (default 500) |
+| `NEW_EMAIL_PER_IP_HOURLY` | var | emails an hour to new addresses from one network (default 3) |
+| `MAX_ACCOUNTS` | var | accounts that may be created; 0 = no limit |
+| `EMAIL_SIMULATE_ERROR` | var | test deployments only: every send fails with this code |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | paid plans (docs/billing.md); also used to delete Stripe customers |
 | `ALERT_EMAIL` | var | where alert emails go; empty = alerts are only logged |
 | `ALERT_*` | var | thresholds and rate limits (table under "Alerts") |
 | `EMAIL_MODE`, `EMAIL_FROM` | var | the sender used for sign-in and alert emails |
 
-`scripts/deploy.sh` applies the D1 migrations, deploys with `src/ops.js` as the entry and the alert cron, sets `ALERT_EMAIL` from the environment, and creates a random `LOG_SALT` on the first deploy (keeping it afterwards) unless one is given.
+`scripts/deploy.sh` applies the D1 migrations, deploys with `src/ops.js` as the entry and the alert cron, sets `ALERT_EMAIL` from the environment, creates a random `LOG_SALT` on the first deploy (keeping it afterwards) unless one is given, and sets `TURNSTILE_SECRET` when it is in the environment (staging: Cloudflare's always-pass test pair, and `NEW_EMAIL_PER_IP_HOURLY` 50 so test runs from one machine aren't capped).
 
 D1 tables used by operations (migration `0004_ops.sql`): `ops_hourly`, `drive_usage`, `ops_alerts` and `deletions`. Apply it with `npx wrangler d1 migrations apply remotessd-db --remote` before deploying this version.

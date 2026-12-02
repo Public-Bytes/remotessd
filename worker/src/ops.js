@@ -11,7 +11,8 @@ import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
 import { stripe } from "./billing.js";
-import { sendEmail } from "./email.js";
+import { sendEmail, trustClientIp } from "./email.js";
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { log, logLimited, count, maybeFlush, addHourly, emailId, hourOf, COUNTERS } from "./obs.js";
 
 export * from "./app.js";
@@ -68,6 +69,8 @@ export class RemotessdDrive extends AccountDrive {
     return super.check(auth, watch, dl);
   }
   async op(name, a = {}, auth) {
+    const no = this.badKeyOver(auth) || this.opened(auth);
+    if (no) return this.badKeyCount(auth, no);
     if (name.startsWith("admin_")) {
       if (!auth || auth.internal !== true) return err(403, "EACCES", "internal operation");
       return this.admin(name, a);
@@ -431,7 +434,7 @@ export async function purgeExpired(env, now = Date.now()) {
 
 // ---------- the Worker ----------
 
-export default {
+const worker = {
   async fetch(req, env, ctx) {
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
@@ -459,3 +462,12 @@ export default {
     try { await maybeFlush(env, ctx, true); } catch {}
   },
 };
+export default worker;
+
+// The entrypoint the MCP server's service binding uses ("entrypoint": "McpBinding" in mcp/wrangler.jsonc).
+// Only a service binding in this account can reach it, so here, and only here, the client IP the MCP server
+// passes along (CLIENT_IP_HEADER in src/email.js) is believed, and the per-network email limits apply to
+// people signing in through an MCP client too.
+export class McpBinding extends WorkerEntrypoint {
+  fetch(req) { return worker.fetch(trustClientIp(req), this.env, this.ctx); }
+}

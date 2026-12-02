@@ -5,10 +5,18 @@
 //                from EMAIL_FROM (for example "remoteSSD <signin@remotessd.com>"). The domain must have
 //                Email Sending enabled (wrangler email sending enable remotessd.com).
 import { log, count, emailId } from "./obs.js";
+import { sha } from "./account-drive.js";
 
 export async function sendEmail(env, msg) {
   const mode = env.EMAIL_MODE || "log";
   count("emails");
+  // Test deployments only: EMAIL_SIMULATE_ERROR="E_DAILY_LIMIT_EXCEEDED" makes every send fail with that
+  // code, to check what people see when the sending quota is used up.
+  if (env.EMAIL_SIMULATE_ERROR && env.ENV !== "production") {
+    const e = new Error(`simulated email failure (${env.EMAIL_SIMULATE_ERROR})`);
+    e.code = env.EMAIL_SIMULATE_ERROR;
+    throw e;
+  }
   if (mode === "log") {
     console.log(JSON.stringify({ email: { to: msg.to, subject: msg.subject, text: msg.text } }));
     return { ok: true, mode };
@@ -30,29 +38,118 @@ export async function sendEmail(env, msg) {
   throw new Error("unknown EMAIL_MODE " + mode);
 }
 
-// Abuse guards for the emails anyone can trigger (sign-in links and agent sign-ups). Each email costs
-// money (Cloudflare Email Sending, $0.35 per 1,000 past the included 3,000 a month) and D1 rows.
-// 1. Per network: the optional rate-limit binding EMAIL_RL (per Cloudflare location, approximate).
-// 2. Per address: at most PER_ADDRESS_DAILY of each kind a day (on top of the hourly limits), which
-//    bounds what one account can cost in emails to about $0.11 a month.
-// 3. For addresses that have no account yet: at most NEW_EMAIL_HOURLY (default 100) emails an hour
-//    over the whole deployment, counted in D1. Existing accounts are held to their per-address limit
-//    only, so a flood of sign-ups for made-up addresses can't lock people out of signing in.
-// Returns null when the email may be sent, or a reason.
-const PER_ADDRESS_DAILY = 5;
-export async function emailGuard(env, req, email, table) {
-  const ip = req.headers.get("cf-connecting-ip") || "";
-  if (env.EMAIL_RL && ip) {
-    try { if (!(await env.EMAIL_RL.limit({ key: "email:" + ip })).success) return "too many emails requested from this network; wait a minute"; } catch {}
-  }
-  if (!env.DB) return null;
-  const day = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE email=? AND created>?`).bind(email, Date.now() - 86400_000).first()).n;
-  if (day >= PER_ADDRESS_DAILY) return "too many emails for this address today; try again tomorrow";
-  const max = Number(env.NEW_EMAIL_HOURLY || 100);
-  if (!max || await env.DB.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return null;
-  const n = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE created>?`).bind(Date.now() - 3600_000).first()).n;
-  return n >= max ? "sign-ups are busy right now; try again in a few minutes" : null;
+// The caller's IP. The MCP server signs people in through its service binding, where the request has no
+// cf-connecting-ip of its own, so it passes the browser's IP in CLIENT_IP_HEADER. That header is believed
+// only on requests that arrived through the McpBinding entrypoint (src/ops.js), which marks them here;
+// on anything from the internet it is ignored.
+export const CLIENT_IP_HEADER = "x-rssd-client-ip";
+const VIA_BINDING = new WeakSet();
+export const trustClientIp = (req) => { VIA_BINDING.add(req); return req; };
+export function clientIp(req) {
+  return (VIA_BINDING.has(req) && req.headers.get(CLIENT_IP_HEADER)) || req.headers.get("cf-connecting-ip") || "";
 }
+// Rows store only this hash of the IP (the prefix predates sign-in links; agent sign-ups used it first).
+export const ipHashOf = (ip) => (ip ? sha("join-ip:" + ip) : null);
+
+const waitText = (sec) => (sec <= 90 ? "a minute" : sec < 3600 ? `about ${Math.ceil(sec / 60)} minutes` : "about an hour");
+const refuse = (status, errno, error, retryAfter) => ({ status, errno, error, retry_after: Math.max(1, Math.ceil(retryAfter)) });
+
+// An answer for a refusal from emailGuard or sendFailure, with a Retry-After header.
+export function refusal(r) {
+  const { status, ...body } = r;
+  return Response.json(body, { status, headers: { "cache-control": "no-store", "retry-after": String(body.retry_after || 60) } });
+}
+
+// Abuse guards for the emails anyone can trigger (sign-in links and agent sign-ups). Each email costs
+// money (Cloudflare Email Sending) and uses the account's daily sending quota, which every sign-in shares.
+// 1. Per network: the optional rate-limit binding EMAIL_RL, all emails (per Cloudflare location, approximate).
+// 2. Per address: at most PER_ADDRESS_DAILY of each kind a day, which bounds what one account can cost.
+// Addresses that have no account yet ("new" below) also have to pass:
+// 3. Per network: at most NEW_EMAIL_PER_IP_HOURLY (default 3) emails an hour to new addresses, sign-in
+//    links and agent sign-ups together, counted in D1 so it holds across every location.
+// 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) an hour of each kind.
+// 5. Sign-in links only, when TURNSTILE_SECRET is set: a Turnstile token (`captcha`) that siteverify accepts.
+//    Agent sign-ups (/api/join) can't solve a challenge, so they rely on 1-4.
+// People who already have an account never count toward 3 and 4, and never need 5, so a flood of made-up
+// addresses can't lock them out of signing in.
+// Returns { isNew, ipHash } when the email may be sent, or a refusal { status, errno, error, retry_after }.
+const PER_ADDRESS_DAILY = 5;
+export async function emailGuard(env, req, email, table, { captcha = null, needCaptcha = false } = {}) {
+  const ip = clientIp(req);
+  if (env.EMAIL_RL && ip) {
+    try { if (!(await env.EMAIL_RL.limit({ key: "email:" + ip })).success) return refuse(429, "ERATE", "too many emails requested from this network; wait a minute", 60); } catch {}
+  }
+  const ipHash = await ipHashOf(ip);
+  if (!env.DB) return { isNew: false, ipHash };
+  const db = env.DB, now = Date.now();
+  const day = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE email=? AND created>?`).bind(email, now - 86400_000).first();
+  if (day.n >= PER_ADDRESS_DAILY) return refuse(429, "ERATE", "too many emails for this address today; try again tomorrow", day.first + 86400_000 - now);
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
+
+  const hour = now - 3600_000;
+  const perIp = Number(env.NEW_EMAIL_PER_IP_HOURLY ?? 3);
+  if (perIp && ipHash) {
+    const r = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM (
+      SELECT created FROM links WHERE new_addr=1 AND ip_hash=?1 AND created>?2
+      UNION ALL SELECT created FROM joins WHERE new_addr=1 AND ip_hash=?1 AND created>?2)`).bind(ipHash, hour).first();
+    if (r.n >= perIp) {
+      const wait = r.first + 3600_000 - now;
+      return refuse(429, "ERATE", `too many new accounts requested from this network; try again in ${waitText(wait / 1000)}`, wait / 1000);
+    }
+  }
+  const max = Number(env.NEW_EMAIL_HOURLY ?? 500);
+  if (max) {
+    const r = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE new_addr=1 AND created>?`).bind(hour).first();
+    if (r.n >= max) {
+      const wait = r.first + 3600_000 - now;
+      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}`, wait / 1000);
+    }
+  }
+  if (needCaptcha && env.TURNSTILE_SECRET) {
+    const bad = await checkTurnstile(env, captcha, ip);
+    if (bad) return bad;
+  }
+  return { isNew: true, ipHash };
+}
+
+// Turnstile (Cloudflare's challenge) for sign-ups: the page renders the widget with TURNSTILE_SITEKEY and
+// sends its token; siteverify checks it with TURNSTILE_SECRET. If siteverify can't be reached the sign-up
+// is refused (fail closed) and the person is asked to try again.
+const SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+export async function checkTurnstile(env, token, ip) {
+  token = typeof token === "string" ? token : "";
+  if (!token || token.length > 2048) return refuse(400, "ECAPTCHA", "finish the human check on this page, then send the link again", 1);
+  let j;
+  try {
+    const body = new FormData();
+    body.append("secret", env.TURNSTILE_SECRET);
+    body.append("response", token);
+    if (ip) body.append("remoteip", ip);
+    const r = await fetch(SITEVERIFY, { method: "POST", body, signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error("siteverify " + r.status);
+    j = await r.json();
+  } catch (e) {
+    log("error", "turnstile_unreachable", { error: String(e && e.message || e) });
+    return refuse(503, "EUNAVAIL", "we couldn't run the human check right now; please try again in a moment", 30);
+  }
+  if (j && j.success) return null;
+  log("info", "turnstile_failed", { codes: (j && j["error-codes"]) || [] });
+  return refuse(400, "ECAPTCHA", "the human check didn't pass or has expired; complete it again, then send the link again", 1);
+}
+
+// Errors from Email Sending that mean "not now" (the account's daily quota, or a rate limit) become a
+// 503 the person can understand, instead of an internal error. Returns null for any other error.
+export function sendFailure(e) {
+  const what = `${(e && e.code) || ""} ${(e && e.message) || e || ""}`;
+  if (!/E_DAILY_LIMIT|DAILY_LIMIT|QUOTA|RATE_LIMIT|TOO_MANY|limit exceeded|rate limit|too many/i.test(what)) return null;
+  const daily = /DAILY|QUOTA/i.test(what);
+  log("error", "email_unavailable", { code: (e && e.code) || null });
+  return refuse(503, "EUNAVAIL", "We can't send sign-in emails right now; please try again later.", daily ? 3600 : 120);
+}
+
+// Answers for a database that is momentarily overloaded (D1 queues are full): try again shortly.
+export const isBusyError = (e) => /overloaded|too many requests queued|storage operation exceeded timeout/i.test(String(e && e.message || e));
+export const busyAnswer = () => refusal(refuse(503, "EBUSY", "remoteSSD is busy right now; try again in a moment", 5));
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
