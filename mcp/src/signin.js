@@ -39,12 +39,15 @@ async function loadPending(req, env, id) {
 }
 const savePending = (env, id, p) => env.OAUTH_KV.put(pkey(id), JSON.stringify(p), { expirationTtl: PENDING_TTL });
 
-// Calls the drive Worker (accounts API) through the service binding.
+// Calls the drive Worker (accounts API) through the service binding. `ip`: the browser's IP, passed in
+// x-rssd-client-ip so the drive Worker's per-network email limits apply here too. The drive Worker believes
+// that header only through its McpBinding entrypoint, which only a service binding can reach.
 export function driveApi(env) {
   const base = env.DRIVE_URL || "https://drive";
-  return async (method, path, { key, body } = {}) => {
+  return async (method, path, { key, body, ip } = {}) => {
     const headers = { "content-type": "application/json" };
     if (key) headers.authorization = `Bearer ${key}`;
+    if (ip) headers["x-rssd-client-ip"] = ip;
     const req = new Request(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
     const r = await (env.DRIVE ? env.DRIVE.fetch(req) : fetch(req));
     let j = {};
@@ -53,11 +56,23 @@ export function driveApi(env) {
   };
 }
 
-function signinForm(p, details, id, note = "") {
-  return page("Connect to remoteSSD", `<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
-${note}<form method="post" action="/authorize/email"><input type="hidden" name="p" value="${id}">
+// Turnstile (TURNSTILE_SITEKEY): new addresses must pass it (the drive Worker checks the token); people who
+// already have an account can sign in even if it doesn't load. It only shows itself when it needs a click.
+// On submit, the form waits up to 5 seconds for a token that isn't there yet, then sends anyway.
+const turnstile = (env) => env.TURNSTILE_SITEKEY ? {
+  head: `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`,
+  widget: `<div class="cf-turnstile" data-sitekey="${esc(env.TURNSTILE_SITEKEY)}" data-theme="auto" data-size="flexible" data-appearance="interaction-only" data-action="signin"></div>`,
+  script: `<script>(()=>{const f=document.getElementById("signin");let sent=false;f.addEventListener("submit",(e)=>{if(sent)return;
+const t=()=>f.querySelector("[name=cf-turnstile-response]");if(!window.turnstile||!t()||t().value)return;e.preventDefault();sent=true;
+f.querySelector("button").disabled=true;const end=Date.now()+5000;(function w(){if(t().value||Date.now()>end)f.submit();else setTimeout(w,150)})()});})()</script>`,
+} : { head: "", widget: "", script: "" };
+
+function signinForm(env, p, details, id, note = "") {
+  const ts = turnstile(env);
+  return page("Connect to remoteSSD", `${ts.head}<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
+${note}<form method="post" action="/authorize/email" id="signin"><input type="hidden" name="p" value="${id}">
 <p><label>Your email<br><input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}"></label></p>
-<button>Email me a sign-in link</button></form>
+${ts.widget}<button>Email me a sign-in link</button></form>${ts.script}
 <p class="muted">You'll choose what it may access after you sign in. New to remoteSSD? Signing in creates your account and drive.</p>`);
 }
 
@@ -105,7 +120,7 @@ export async function signin(req, env) {
       const details = await oauth.describeConsent(authReq);
       const id = rid();
       await savePending(env, id, { req: authReq, created: Date.now() });
-      const res = signinForm({}, details, id);
+      const res = signinForm(env, {}, details, id);
       res.headers.append("set-cookie", `${COOKIE}=${id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL}`);
       return res;
     }
@@ -117,8 +132,13 @@ export async function signin(req, env) {
       const p = await loadPending(req, env, id);
       if (!p) return errorPage(gone);
       const email = String(form.get("email") || "").trim();
-      const r = await api("POST", "/api/auth/request", { body: { email, next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
-      if (!r.ok) return signinForm({ email }, await oauth.describeConsent(p.req), id, `<p class="warn">${esc(r.error || "Could not send the link.")}</p>`);
+      const captcha = String(form.get("cf-turnstile-response") || "") || undefined;
+      const r = await api("POST", "/api/auth/request", { ip: req.headers.get("cf-connecting-ip") || undefined,
+        body: { email, captcha, next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
+      if (!r.ok) {
+        const msg = r.error ? r.error.charAt(0).toUpperCase() + r.error.slice(1) : "Could not send the link. Try again in a moment.";
+        return signinForm(env, { email }, await oauth.describeConsent(p.req), id, `<p class="warn" role="alert">${esc(msg)}</p>`);
+      }
       p.email = email.toLowerCase();
       await savePending(env, id, p);
       return page("Check your email", `<p>We sent a sign-in link to <strong>${esc(email)}</strong>. Open it in this browser to continue. It works once and expires in 15 minutes.</p>`);
@@ -140,7 +160,7 @@ export async function signin(req, env) {
         const cf = req.cf || {};
         const r = await api("POST", "/api/auth/verify", { body: { token: String(form.get("token") || ""), ttl: SESSION_TTL,
           where: { continent: cf.continent, longitude: cf.longitude, country: cf.country } } });
-        if (!r.ok || !r.session) return errorPage(r.error || "Sign-in failed.", 401);
+        if (!r.ok || !r.session) return errorPage(r.error || "Sign-in failed.", r.status >= 500 ? r.status : 401);
         Object.assign(p, { session: r.session, drive: r.drive, email: r.account && r.account.email });
         await savePending(env, id, p);
       }
