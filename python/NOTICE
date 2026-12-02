@@ -1,0 +1,10 @@
+remoteSSD
+Copyright 2026 Public Bytes
+
+This product is remoteSSD (https://remotessd.com), originally developed by Public Bytes. Redistributions and
+derivative works must keep this notice, as required by section 4(d) of the Apache License 2.0.
+
+Third-party components:
+- mount/third_party/go-nfs: a vendored NFS server, licensed under the Apache License 2.0 (see the LICENSE file
+  in that directory). Dependencies listed in the package manifests (package.json, go.mod, pyproject.toml) keep
+  their own licenses.

@@ -1,6 +1,7 @@
 # Contributing to remoteSSD
 
-remoteSSD is proprietary and this repository is private. These notes are for people with access to it.
+remoteSSD is open source under the [Apache License 2.0](LICENSE). By contributing, you agree that your
+contributions are licensed under the same license.
 
 ## Reporting a problem
 

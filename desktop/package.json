@@ -8,7 +8,7 @@
     "name": "remoteSSD",
     "email": "support@remotessd.com"
   },
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true,
   "main": "src/main.js",
   "scripts": {
@@ -36,6 +36,10 @@
       "src/**",
       "assets/**",
       "package.json"
+    ],
+    "extraResources": [
+      { "from": "../LICENSE", "to": "LICENSE" },
+      { "from": "../NOTICE", "to": "NOTICE" }
     ],
     "directories": {
       "output": "dist",

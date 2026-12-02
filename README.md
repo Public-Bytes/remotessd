@@ -30,7 +30,7 @@ The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotess
 `mcp.remotessd.com` for MCP). This repository contains the service, every client, and everything needed
 to run it in your own Cloudflare account.
 
-remoteSSD is proprietary software. See [License](#license).
+remoteSSD is open source under the Apache License 2.0. See [License](#license).
 
 ## Highlights
 
@@ -300,6 +300,5 @@ config files.
 
 ## License
 
-Copyright (c) 2026 remoteSSD. All rights reserved. This repository is proprietary; see [LICENSE](LICENSE).
-The npm and PyPI packages are published under the same terms. Third-party dependencies and the vendored
-NFS server in `mount/third_party/go-nfs` keep their own licenses.
+Apache License 2.0. You may use, modify and sell it; keep the [NOTICE](NOTICE) file, which credits remoteSSD by Public Bytes.
+The remoteSSD name and logo are not licensed for use by other products. See [LICENSE](LICENSE).
