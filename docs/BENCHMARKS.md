@@ -344,6 +344,49 @@ load below).
   1,000 requests a second. A mount sends far fewer than one request per file operation (stat, list and
   read results are cached and kept fresh by the change feed), so this is a high number of agents.
 
+### Where a busy drive's time goes
+
+A second hot-drive run, on another deployment, measured inside the drive's Durable Object. The clock in a
+Worker only moves when an event is delivered, so the drive records which request or background step ran
+in each gap between two events; under saturation that gap is the time the step held the object
+(`stats` returns it as `prof`, per label: milliseconds and events). Same mix, 300 agents, 30 sockets,
+the short background timers above. This drive's Durable Object (IAD) served the mix at about 430 per
+second before the changes below, less than the first run's drive, so the two runs compare only with
+themselves.
+
+- **Reads are cheap, saves are not.** A read-only mix reached about 1,300 requests per second; the hot
+  mix with a quarter saves about 450. Background work turned off entirely did not raise it: the time a
+  save holds the object (its SQLite commit) is the limit.
+- **The change feed was about a quarter of the drive's time.** With 30 sockets, every change was sent 30
+  times as its own message (about 5,500 sends a second); without sockets the drive served about 700 a
+  second instead of 545.
+- **Packing the hot set** (here forced by a 3 MB budget) held the object for 100 ms to 1 s at a time:
+  one hash per file, each its own event, and up to 16 packs of 1,000 files per alarm.
+
+Changes, each without changing what a client sees:
+- The change feed takes `batch=1`: changes within 25 ms go out as one message (a JSON array), one list
+  shared by all whole-drive sockets. The mount, the web app and the load generator use it; older
+  clients get one message per change as before. A socket's key and folder are kept in memory instead
+  of being read from the runtime for every socket on every change.
+- `list` carries file bytes only with `data=1` (the mount asks for it; the web app, CLI, MCP server
+  and Python client never used them).
+- Packing hashes synchronously, writes at most 2 packs per alarm (the alarm comes back a second later),
+  switches rows to their pack 100 at a time with a break for waiting requests in between, and walks at
+  most 20,000 rows of the hot set per alarm.
+- The SQLite size check before each save is measured at most once a second.
+
+| Same ramp (offered 500, 1,000, 1,500, 2,000/s) | Served per second | p50 | p99 | Feed messages sent |
+| --- | --- | --- | --- | --- |
+| Before | 430 (flat from the first step) | 1.0 s | 1.9 s | 320,000 |
+| After | 670 over the run, 750 to 950 in the saturated steps | 0.5 s | 1.3 s | 13,900 |
+
+At an offered 1,000/s for 20 s: before about 460 served per second, after 640 with the feed batched
+(the 1,000/s step of the ramp above). So on this Durable Object the changes raise the ceiling by about
+two thirds and cut p99 by a third; the target of 1,500 a second for this mix was not reached. What is
+left is mostly the commit of each save, which a drive can only reduce by writing fewer, larger
+transactions (a client's `batch`: four files in one request held the object about as long as one
+`write`).
+
 ### Background work under load
 
 During the one-drive test the drive was deployed with short timers, so the work that normally runs
@@ -372,7 +415,8 @@ The operations billed for the requests themselves (the cost each answer reports 
 background work the drives did meanwhile: moving the old versions of overwritten files into R2 packs
 costs about 8 operations per version (rewriting the row and its index entry) plus 10 per pack written.
 On the hot drive the same share was 37 %. A save that overwrites a small file therefore costs its
-request plus about 8 operations later.
+request plus about 8 operations later. Content that is already in a pack (a small file packed earlier
+and read back) now goes into history in its packed form at the save and is never rewritten.
 
 Usage is kept in memory and written every 200 operations and within 30 seconds of the last request;
 an eviction in between loses at most that much (less than 200 operations per drive). A redeploy

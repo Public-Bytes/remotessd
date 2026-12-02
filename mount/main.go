@@ -847,7 +847,7 @@ func (f *FS) listing(dir string) (map[string]*Meta, syscall.Errno) {
 func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) {
 	live := f.live.Load()
 	since := f.j.mark()
-	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}}, nil)
+	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}, "data": {"1"}}, nil)
 	f.cnt.misc("listFetch", 1)
 	var res struct {
 		Entries []*Meta `json:"entries"`
@@ -1134,7 +1134,7 @@ func (f *FS) watch() {
 func (f *FS) watchOnce() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	wsu := strings.Replace(f.api.base, "http", "ws", 1) + "/d/" + f.api.drive + "/watch"
+	wsu := strings.Replace(f.api.base, "http", "ws", 1) + "/d/" + f.api.drive + "/watch?batch=1"
 	f.cnt.net("watch")
 	wh := http.Header{"x-client": {f.api.cid}}
 	setAuth(wh, f.api.key)
@@ -1191,34 +1191,45 @@ func (f *FS) watchOnce() error {
 		if string(b) == "pong" {
 			continue
 		}
-		var ev event
-		if json.Unmarshal(b, &ev) != nil {
-			continue
-		}
-		f.cnt.misc("feedEvents", 1)
-		if ev.C == f.api.cid {
-			continue // our own change, already applied
-		}
-		f.cnt.misc("feedForeign", 1)
-		f.mu.Lock()
-		f.gen++
-		f.dropDir(parentOf(ev.Path), false)
-		f.dropDir(parentOf(parentOf(ev.Path)), false) // holds the folder's own mtime, which changed
-		if ev.Type == "rename" {
-			f.dropDir(parentOf(ev.To), false)
-			f.dropDir(parentOf(parentOf(ev.To)), false)
-			if ev.Dir {
-				f.dropDir(ev.Path, true)
-				f.dropDir(ev.To, true)
+		// The feed is opened with batch=1: a message is one change or an array of changes.
+		var evs []event
+		if len(b) > 0 && b[0] == '[' {
+			if json.Unmarshal(b, &evs) != nil {
+				continue
 			}
+		} else {
+			var ev event
+			if json.Unmarshal(b, &ev) != nil {
+				continue
+			}
+			evs = []event{ev}
 		}
-		if ev.Type == "delete" || ev.Type == "subtree" { // subtree: a whole tree appeared at once (server-side clone)
-			f.dropDir(ev.Path, true)
-		}
-		f.mu.Unlock()
-		go f.notify(ev.Path)
-		if ev.To != "" {
-			go f.notify(ev.To)
+		for _, ev := range evs {
+			f.cnt.misc("feedEvents", 1)
+			if ev.C == f.api.cid {
+				continue // our own change, already applied
+			}
+			f.cnt.misc("feedForeign", 1)
+			f.mu.Lock()
+			f.gen++
+			f.dropDir(parentOf(ev.Path), false)
+			f.dropDir(parentOf(parentOf(ev.Path)), false) // holds the folder's own mtime, which changed
+			if ev.Type == "rename" {
+				f.dropDir(parentOf(ev.To), false)
+				f.dropDir(parentOf(parentOf(ev.To)), false)
+				if ev.Dir {
+					f.dropDir(ev.Path, true)
+					f.dropDir(ev.To, true)
+				}
+			}
+			if ev.Type == "delete" || ev.Type == "subtree" { // subtree: a whole tree appeared at once (server-side clone)
+				f.dropDir(ev.Path, true)
+			}
+			f.mu.Unlock()
+			go f.notify(ev.Path)
+			if ev.To != "" {
+				go f.notify(ev.To)
+			}
 		}
 	}
 }

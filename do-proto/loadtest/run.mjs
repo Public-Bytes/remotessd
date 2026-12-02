@@ -71,7 +71,7 @@ if (cmd === "signup") {
   const shared = Array.from({ length: 200 }, (_, i) => `/w/d${i % 20}/s${i}.txt`);
   const steps = (o.steps || [[400, 30]]).map(([rate, secs]) => ({ rate, secs }));
   const secs = steps.reduce((t, s) => t + s.secs, 0);
-  const r = await call("/start", { run: Date.now(), clients: o.clients || 30, agents, sockets, mix: "hot", steps, shared, sharedShare: o.sharedShare ?? 0.3, maxInflight: o.maxInflight || 300, perAgentInflight: o.perAgent || 2 });
+  const r = await call("/start", { run: Date.now(), clients: o.clients || 30, agents, sockets, mix: o.mix || "hot", batchFeed: o.batchFeed, steps, shared, sharedShare: o.sharedShare ?? 0.3, maxInflight: o.maxInflight || 300, perAgentInflight: o.perAgent || 2 });
   console.log(JSON.stringify(r));
   const res = await wait(o.clients || 30, secs);
   fs.writeFileSync(o.out || "hot-result.json", JSON.stringify(res, null, 1));

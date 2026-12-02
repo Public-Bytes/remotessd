@@ -99,13 +99,15 @@ export class Client extends DurableObject {
     const socks = [];
     for (const s of cfg.sockets || []) {
       try {
-        const r = await T.fetch(`https://drive/d/-/watch`, { headers: { upgrade: "websocket", authorization: `Bearer ${s.key}` } });
+        const r = await T.fetch(`https://drive/d/-/watch${cfg.batchFeed === false ? "" : "?batch=1"}`, { headers: { upgrade: "websocket", authorization: `Bearer ${s.key}` } });
         if (r.webSocket) { const dv = (st.drives[s.drive] ||= [0, 0]); dv[0]++; dv[1]++; }
         if (!r.webSocket) { st.ws.failed++; st.ws.failMsgs[r.status] = (st.ws.failMsgs[r.status] || 0) + 1; continue; }
         const ws = r.webSocket; ws.accept(); st.ws.opened++;
         ws.addEventListener("message", (ev) => {
-          st.ws.msgs++;
-          try { const m = JSON.parse(ev.data); if (m.t) st.ws.lag[bucket(Date.now() - m.t)]++; } catch {}
+          try {
+            const m = JSON.parse(ev.data);
+            for (const x of Array.isArray(m) ? m : [m]) { st.ws.msgs++; if (x.t) st.ws.lag[bucket(Date.now() - x.t)]++; }
+          } catch {}
         });
         ws.addEventListener("close", () => { st.ws.closed++; });
         socks.push(ws);
@@ -349,7 +351,7 @@ export default {
         const agents = body.agents.filter((_, i) => i % n === c);
         const sockets = (body.sockets || []).filter((_, i) => i % n === c);
         const steps = body.steps.map((s) => ({ rate: s.rate / n, secs: s.secs }));
-        const cfg = { run: body.run, agents, sockets, mix: body.mix, steps, maxInflight: body.maxInflight, perAgentInflight: body.perAgentInflight, shared: body.shared, sharedShare: body.sharedShare, start };
+        const cfg = { run: body.run, agents, sockets, mix: body.mix, steps, batchFeed: body.batchFeed, maxInflight: body.maxInflight, perAgentInflight: body.perAgentInflight, shared: body.shared, sharedShare: body.sharedShare, start };
         return ns.get(ns.idFromName(`c${c}`)).fetch("https://c/start", { method: "POST", body: JSON.stringify(cfg) }).then((r) => r.json());
       }));
       return J({ started: res.filter((r) => r.ok).length, res: res.filter((r) => !r.ok).slice(0, 3), start });

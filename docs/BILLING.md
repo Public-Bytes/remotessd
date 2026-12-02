@@ -49,12 +49,12 @@ one run of every operation type, read from the `_cost` of each answer):
 | Operation | Operations counted | SQLite rows read / written | R2 writes / reads |
 | --- | --- | --- | --- |
 | `stat`, small read (up to 64 KB), `versions` | 1 | 1 / 0 | 0 / 0 |
-| `list` of 100 entries with their small files | 1.3 | 102 / 0 | 0 / 0 |
+| `list` of 100 entries (`data=1`: with their small files) | 1 (1.3) | 102 / 0 | 0 / 0 |
 | `tree` of 100 entries | 1.5 | 237 / 0 | 0 / 0 |
 | `readmany` of 100 files | 1.3 | 100 / 0 | 0 / 0 |
 | `search` (name or content) | 1 per 500 entries scanned | about 1 per entry | 0 / 0 |
 | Small save over an existing file (kept in history) | 7 | 10 / 3 | 0 / 0 |
-| Later, moving that old version to R2 | about 6 (2 for 256 bytes or less) | 3 written (1) | shared packs |
+| Later, moving that old version to R2 | about 6 (2 for 256 bytes or less; 0 when the content was already packed) | 3 written (1; 0) | shared packs |
 | 30 days later, expiring it | 2 | 1 written | |
 | Small save, new file | 9 | 5 / 4 | 0 / 0 |
 | Small save, new file in 3 new folders | 27 | 12 / 13 | 0 / 0 |

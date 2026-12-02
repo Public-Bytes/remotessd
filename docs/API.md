@@ -65,14 +65,14 @@ A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a 
 
 ### list: a folder's entries
 
-`GET /d/<drive>/list?path=/docs`
+`GET /d/<drive>/list?path=/docs` (add `&data=1` for the bytes of small files)
 
 ```json
 {"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...]}
 ```
 
 - Entries are the folder's direct children, in no set order.
-- Files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request. Symlinks carry their target in `data`.
+- With `data=1`, files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request (the mount does this). Without it, only symlinks carry `data` (their target).
 - Listing a file returns `400 ENOTDIR`.
 
 ### stat: one entry
@@ -320,7 +320,7 @@ From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository
 and open `watch?ticket=<ticket>`. A ticket works once, within 60 seconds, only for the change feed, and the
 feed then runs with the rights of the key that asked for it (its folder, and it closes when that key is
 turned off). Any session or agent key can get one. `watch?key=<key>` still works for older clients, but it
-puts the key in the URL, where proxies and logs may keep it. Each change to the drive arrives as one JSON text message:
+puts the key in the URL, where proxies and logs may keep it. Each change to the drive arrives as one JSON text message. With `&batch=1`, changes made within about 25 ms arrive together: a message is then either one change or a JSON array of changes, in order. A busy drive sends far fewer messages this way; the mount and the web app use it.
 
 ```json
 {"type": "commit", "path": "/docs/a.txt", "version": 4, "c": "cli", "t": 1796072610067}

@@ -39,6 +39,7 @@
 // It also counts every request the drive serves and refuses all requests (HTTP 429) above CAP.
 import { DurableObject } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { chunks as cdcChunks, CDC_MAX } from "./cdc.js";
 import { merge3, MERGE_MAX } from "./merge.js";
 
@@ -69,6 +70,10 @@ const USE_EVERY = 3600_000; // a hot file's last use is written at most this oft
 const SWEEP_ROWS = 2000; // rows the hot-set clock looks at per step
 const PACK_REST = 10 * 60_000; // after a walk of the hot set that found nothing to pack
 const ID_BLOCK = 1000; // ids and version ids are reserved in meter this many at a time
+const PACK_ROUNDS = 2; // packs written per offload call (the alarm comes back a second later for more)
+const APPLY_SLICE = 100; // rows switched to their pack between two chances for waiting requests to run
+const SCAN_SLICE = 5; // steps of the hot-set clock between two chances for waiting requests to run
+const SCAN_STEPS = 10; // most steps of the hot-set clock per offload call (it walks on at the next one)
 const INPLACE_MAX = 256; // a value this small is replaced by its pack reference in place (see offloadNow())
 // sqlite_sequence holds this for files and versions, so an insert that gives its own id doesn't write it.
 const SEQ_MAX = "9223372036854775807";
@@ -112,7 +117,6 @@ const err = (status, errno, extra) => ({ status, errno, ...extra });
 // Lets requests waiting for the object run between slices of background work (the alarm holds nothing
 // while it awaits a timer).
 const breather = () => new Promise((r) => setTimeout(r, 0));
-const SLICE_ROWS = 10000; // most rows background work reads before it lets waiting requests run
 const ALARM_BUDGET = 15_000; // background work one alarm does before it sets the next one (ms, wall time)
 
 export class RemotessdDrive extends DurableObject {
@@ -165,7 +169,8 @@ export class RemotessdDrive extends DurableObject {
     if (nm) this.name = nm.v;
     const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
     this.requests = m ? m.v : 0;
-    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, r2Gets: 0, r2GetBytes: 0, chunkDedup: 0, batchItems: 0, promoted: 0 };
+    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, r2Gets: 0, r2GetBytes: 0, chunkDedup: 0, batchItems: 0, promoted: 0, prof: {} };
+    this.profAt = 0; this.profLabel = null;
     // Clients ping the change feed to detect a dead connection; answer without waking the object.
     try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
   }
@@ -235,6 +240,14 @@ export class RemotessdDrive extends DurableObject {
     return true;
   }
   cap() { return Math.floor(this.capTotal / this.nDrives); }
+  // Time profile by event: the clock stands still while code runs and moves on when the next event
+  // (a request, an alarm, a resumed await) is delivered, so under load the gap between two event starts
+  // is the time the first one took. st.prof holds [ms, events] per label.
+  mark(label) {
+    const t = Date.now();
+    if (this.profLabel) { const x = (this.st.prof[this.profLabel] ||= [0, 0]); x[0] += t - this.profAt; x[1]++; }
+    this.profAt = t; this.profLabel = label;
+  }
   flushMeter() { this.sql.exec("INSERT INTO meter(k,v) VALUES('requests',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", this.requests); this.flushCounts(); }
 
   // Change feed: every connected socket gets every event. Sockets survive hibernation.
@@ -269,7 +282,7 @@ export class RemotessdDrive extends DurableObject {
         versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL", this.offvid).map((r) => r.n)[0],
         filesInSqlite: this.q("SELECT COUNT(*) AS n FROM files WHERE data IS NOT NULL AND kind='f'").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
-      case "list": return this.list(a.path);
+      case "list": return this.list(a.path, a.data);
       case "read": return a.vid != null || a.version != null ? this.readVersion(a.path, a.vid, a.version) : this.read(a.path);
       case "readmany": return this.readMany(a.paths);
       case "tree": return this.tree(a.path, a.after, a.limit, a.data);
@@ -475,11 +488,14 @@ export class RemotessdDrive extends DurableObject {
       results.push(r);
     }
   }
-  list(dir) {
+  // With data (the mount asks for it, to fill its cache for the folder in one request), small files carry
+  // their bytes; without it only symlinks carry theirs (the target), which keeps listings small for clients
+  // that only show names.
+  list(dir, withData) {
     const d = this.row(dir);
     if (!d) return err(404, "ENOENT");
     if (d.kind !== "d") return err(400, "ENOTDIR");
-    const rows = this.q(`SELECT ${META},data FROM files WHERE parent=? AND path!='/'`, dir);
+    const rows = this.q(`SELECT ${META},${withData ? "data" : "CASE WHEN kind='l' THEN data END AS data"} FROM files WHERE parent=? AND path!='/'`, dir);
     let budget = LIST_BYTES_MAX;
     const entries = rows.map((r) => {
       const { data, ...rest } = r;
@@ -578,10 +594,12 @@ export class RemotessdDrive extends DurableObject {
     for (const [k, sz] of JSON.parse(r.chunks)) if (!keep.has(k) && !seen.has(k)) { seen.add(k); n += sz; }
     return n;
   }
-  // Copies the current row of path into history (it stops being current now).
+  // Copies the current row of path into history (it stops being current now). Content that is already in
+  // a pack (a small file packed earlier and read back into the hot set keeps its pack reference) goes into
+  // history in its packed form, so it is never rewritten to move it to R2 later.
   archive(path, now, next) {
     const bytes = this.archiveCost(path, next);
-    this.q(`INSERT INTO versions(vid,${VCOLS}) SELECT ?,path,id,version,kind,mode,size,chunks,hash,inline,data,mtime,
+    this.q(`INSERT INTO versions(vid,${VCOLS}) SELECT ?,path,id,version,kind,mode,size,chunks,hash,inline,CASE WHEN inline=1 AND chunks!='[]' THEN NULL ELSE data END,mtime,
       CASE WHEN saved>0 THEN saved ELSE mtime END,?,by,cid,how,? FROM files WHERE path=? AND kind='f'`, this.newId("vidnext"), now, bytes, path);
     this.billed(bytes);
     this.armCleanup();
@@ -786,7 +804,7 @@ export class RemotessdDrive extends DurableObject {
     // Old versions, a pack at a time (up to PACK_ROWS versions or PACK_BYTES).
     // Versions are taken in vid order after the last one moved (offvid); a version left out of a full pack
     // holds offvid below it until the next pack.
-    for (let round = 0; round < 8; round++) {
+    for (let round = 0; round < PACK_ROUNDS; round++) {
       const rows = this.q("SELECT vid,data,chunks FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL ORDER BY vid LIMIT ?", this.offvid, PACK_ROWS);
       if (!rows.length) {
         const top = this.q("SELECT MAX(vid) AS m FROM versions")[0].m || 0;
@@ -794,12 +812,17 @@ export class RemotessdDrive extends DurableObject {
         break;
       }
       const { refs, wrote } = await this.writePack(rows, prefix);
+      this.mark("offload-apply");
       packs += wrote;
-      let lost = false;
-      this.ctx.storage.transactionSync(() => {
-        let mark = rows[rows.length - 1].vid;
-        rows.forEach(({ vid }, i) => {
-          if (!refs[i]) { mark = Math.min(mark, vid - 1); return; }
+      let lost = false, mark = rows[rows.length - 1].vid;
+      rows.forEach(({ vid }, i) => { if (!refs[i]) mark = Math.min(mark, vid - 1); });
+      // Switched in slices with breaks between them, so requests don't wait for a whole pack's rows. Each row
+      // is checked again in its slice; offvid moves only after the last one.
+      for (let s0 = 0; s0 < rows.length; s0 += APPLY_SLICE) {
+        if (s0) { await breather(); this.mark("offload-apply"); }
+        this.ctx.storage.transactionSync(() => rows.slice(s0, s0 + APPLY_SLICE).forEach(({ vid }, j) => {
+          const i = s0 + j;
+          if (!refs[i]) return;
           const row = this.q(`SELECT vid,${VCOLS},length(data) AS dl FROM versions WHERE vid=? AND data IS NOT NULL`, vid)[0];
           if (!row) { lost = true; return; }
           // A small value is replaced in place. A bigger one is deleted and inserted again: SQLite keeps the
@@ -811,9 +834,9 @@ export class RemotessdDrive extends DurableObject {
             this.q(`INSERT INTO versions(vid,${VCOLS}) VALUES(${"?,".repeat(17)}?)`, ...[vid, ...VCOLS.split(",").map((c) => (c === "data" ? null : c === "chunks" ? refs[i].chunks : c === "hash" ? refs[i].h : row[c]))]);
           }
           moved++;
-        });
-        if (mark > this.offvid) { this.offvid = mark; this.setMeter("offvid", mark); }
-      });
+        }));
+      }
+      if (mark > this.offvid) { this.offvid = mark; this.setMeter("offvid", mark); }
       if (lost) this.setMeter("gc", 1);
       if (rows.length < PACK_ROWS && refs.every(Boolean)) break;
       if (Date.now() > deadline) return { moved, packs, files, more: true };
@@ -836,11 +859,11 @@ export class RemotessdDrive extends DurableObject {
     const low = this.hotMax * HOT_LOW;
     if (Date.now() < (this.packRest || 0)) return { files, packs, more };
     let steps = 0;
-    for (let round = 0; round < 16 && this.hot > low; round++) {
+    for (let round = 0; round < PACK_ROUNDS && this.hot > low; round++) {
       let need = this.hot - low;
       const pick = [];
-      for (let laps = 0, read = 0; need > 0 && pick.length < PACK_ROWS && steps < 50 && laps < 2; steps++) {
-        if ((read += SWEEP_ROWS) > SLICE_ROWS) { read = 0; await breather(); }
+      for (let laps = 0; need > 0 && pick.length < PACK_ROWS && steps < SCAN_STEPS && laps < 2; steps++) {
+        if (steps && steps % SCAN_SLICE === 0) { await breather(); this.mark("packfiles-scan"); }
         if (!this.hand) this.hand = { id: 0, since: Date.now() - this.offloadDelay, lap: Date.now() };
         const rows = this.q("SELECT id,length(data) AS n,used FROM files WHERE id>? AND data IS NOT NULL AND kind='f' ORDER BY id LIMIT ?", this.hand.id, SWEEP_ROWS);
         if (!rows.length) { this.hand = { id: 0, since: Math.min(this.hand.lap, Date.now() - this.offloadDelay), lap: Date.now() }; laps++; continue; }
@@ -855,10 +878,13 @@ export class RemotessdDrive extends DurableObject {
       const got = pick.map((id) => this.q("SELECT id,path,version,chunks,data FROM files WHERE id=? AND data IS NOT NULL", id)[0]).filter(Boolean);
       got.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
       const { refs, wrote } = await this.writePack(got, prefix);
+      this.mark("packfiles-apply");
       packs += wrote;
       let lost = false;
-      this.ctx.storage.transactionSync(() => {
-        got.forEach(({ id, version }, i) => {
+      for (let s0 = 0; s0 < got.length; s0 += APPLY_SLICE) {
+        if (s0) { await breather(); this.mark("packfiles-apply"); }
+        this.ctx.storage.transactionSync(() => got.slice(s0, s0 + APPLY_SLICE).forEach(({ id, version }, j) => {
+          const i = s0 + j;
           if (!refs[i]) return;
           const row = this.q("SELECT *,length(data) AS dl FROM files WHERE id=? AND version=? AND data IS NOT NULL", id, version)[0];
           if (!row) { lost = true; return; }
@@ -871,13 +897,13 @@ export class RemotessdDrive extends DurableObject {
           }
           this.hotAdd(-row.dl);
           files++;
-        });
-      });
+        }));
+      }
       if (lost) this.setMeter("gc", 1);
       more = true;
       if (Date.now() > deadline) break;
     }
-    if (more) more = this.hot > low && steps < 50;
+    if (more) more = this.hot > low && steps < SCAN_STEPS;
     return { files, packs, more };
   }
   // Writes one pack for rows ([{ data, chunks }]) and returns, per row, { h, chunks } (its new chunk list,
@@ -892,7 +918,8 @@ export class RemotessdDrive extends DurableObject {
     let size = 0, full = false;
     for (const r of rows) {
       const b = new Uint8Array(r.data);
-      const h = hex(await crypto.subtle.digest("SHA-256", b));
+      // Hashed synchronously: an await per row let thousands of requests in between, each a new event.
+      const h = createHash("sha256").update(b).digest("hex");
       if (!b.length) { refs.push({ h, chunks: "[]" }); continue; }
       const c = r.chunks && r.chunks !== "[]" ? JSON.parse(r.chunks) : [];
       let ref = c.length === 1 && c[0].length === 3 && c[0][1] === b.length ? r.chunks : byHash.get(h) || null;
@@ -910,7 +937,7 @@ export class RemotessdDrive extends DurableObject {
     if (parts.length) {
       const pack = new Uint8Array(size);
       for (let i = 0, o = 0; i < parts.length; o += parts[i].length, i++) pack.set(parts[i], o);
-      key = `${prefix}/c/` + hex(await crypto.subtle.digest("SHA-256", pack));
+      key = `${prefix}/c/` + createHash("sha256").update(pack).digest("hex");
       if (this.sweeping && this.sweeping.keys.has(key)) await this.sweeping.done;
       this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
       try { await this.env.CHUNKS.put(key, pack); } catch (e) { this.q("UPDATE chunks SET dead=1,at=0 WHERE key=?", key); throw e; }
@@ -938,7 +965,10 @@ export class RemotessdDrive extends DurableObject {
   // Only metadata counts (small files' bytes move to R2), unless the hot set is so far over its budget
   // that SQLite as a whole nears its hard limit; then saves wait for the alarm to pack it.
   full() {
-    const { sqliteBytes, sqliteLimit, metadataBytes } = this.sqliteUse();
+    // Measured at most once a second: two PRAGMA reads on every save were a visible share of a busy drive.
+    const now = Date.now();
+    if (!this.useCache || now - this.useCache.at > 1000) this.useCache = { at: now, v: this.sqliteUse() };
+    const { sqliteBytes, sqliteLimit, metadataBytes } = this.useCache.v;
     if (metadataBytes < sqliteLimit && sqliteBytes < this.sqliteTotal) return null;
     if (metadataBytes < sqliteLimit) {
       this.armOffload();
@@ -961,7 +991,7 @@ export class RemotessdDrive extends DurableObject {
     const now = Date.now();
     let expired = 0, freed = 0, chunked = false;
     for (let i = 0; i < 20; i++) {
-      if (i) await breather();
+      if (i) { await breather(); this.mark("cleanup"); }
       // vid order is the order versions ended in (a version gets its vid when it stops being current).
       const rows = this.q("SELECT vid,bytes,chunks,ended FROM versions ORDER BY vid LIMIT ?", EXPIRE_SLICE);
       let n = 0;
@@ -1265,7 +1295,9 @@ export default {
         if (req.headers.get("upgrade") !== "websocket") return new Response("need websocket", { status: 426 });
         return stub.fetch(req);
       }
-      case "stat": case "list": case "rm": case "rmdir": case "attr":
+      case "list":
+        return out(await stub.op(op, { ...a, data: u.searchParams.get("data") === "1" }));
+      case "stat": case "rm": case "rmdir": case "attr":
         return out(await stub.op(op, a));
       case "mkdir":
         return out(await stub.op("mkdir", a));

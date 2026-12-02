@@ -165,9 +165,10 @@ export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) 
       return;
     }
     if (stopped) return;
-    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?${q}`);
+    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?batch=1&${q}`);
     ws.onopen = () => { delay = 1000; onState(true); ping = window.setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30000); };
-    ws.onmessage = (m) => { if (m.data === "pong") return; try { onEvent(JSON.parse(m.data)); } catch { /* ignore */ } };
+    // batch=1: a message is one change or an array of changes.
+    ws.onmessage = (m) => { if (m.data === "pong") return; try { const v = JSON.parse(m.data); for (const e of Array.isArray(v) ? v : [v]) onEvent(e); } catch { /* ignore */ } };
     ws.onclose = () => {
       onState(false); clearInterval(ping);
       if (!stopped) { timer = window.setTimeout(open, delay); delay = Math.min(delay * 2, 30000); }

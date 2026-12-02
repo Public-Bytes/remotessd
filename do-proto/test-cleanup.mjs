@@ -27,6 +27,7 @@ const fake = {
   billed(d) { this.billedTotal += d; },
   meterOf() { return 0; },
   setMeter() {},
+  mark() {},
 };
 
 const seen = [];

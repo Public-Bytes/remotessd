@@ -74,6 +74,7 @@ export const WEIGHT = { rowWritten: 2, rowRead: 1 / 500, r2Write: 10, r2Read: 1,
 const OVER_LIMIT_ACCOUNT_CALLS = 2000;
 // Change-feed connections: per key and per drive (times seats on Team).
 const SOCKETS_PER_KEY = 20, SOCKETS_PER_DRIVE = 200;
+const FEED_TICK = 25; // ms a batch socket's changes wait to be sent together
 const MB = 1024 * 1024;
 const b64len = (s) => (typeof s === "string" ? Math.floor(s.length * 3 / 4) : 0);
 // The byte range a read asks for, as drive.js serves it: Range: bytes=a-b|a-|-n, or ?off=&len=.
@@ -114,6 +115,7 @@ export class AccountDrive extends BaseDrive {
     } } : env;
     this.sqliteHard = this.sqliteMax;
     this.acctCalls = { day: "", n: 0 };
+    this.attached = new WeakMap();
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);`);
@@ -177,6 +179,7 @@ export class AccountDrive extends BaseDrive {
   arm(soon) { const before = this.alarmAt; super.arm(soon); if (this.alarmAt !== before && this.alarmAt != null) this.used.rowsWritten++; }
   setAlarmAt(at) { this.used.rowsWritten++; return super.setAlarmAt(at); }
   async alarm() {
+    this.mark("alarm");
     this.used.alarms++;
     this.inAlarm = true;
     try { await super.alarm(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
@@ -255,6 +258,7 @@ export class AccountDrive extends BaseDrive {
   }
 
   async op(name, a = {}, auth) {
+    this.mark(name);
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
       if (!INTERNAL_OPS.has(name) && r.status !== 401) { // internal calls (sign-in, billing, monitoring) are charged with the next request
@@ -351,6 +355,7 @@ export class AccountDrive extends BaseDrive {
   // Change feed. The socket remembers its key, so a scoped key only hears about its folder, and a key that
   // is turned off or expires is disconnected at the next change.
   async fetch(req) {
+    this.mark("watch");
     let auth = null;
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
     let k = this.check(auth, true);
@@ -362,7 +367,7 @@ export class AccountDrive extends BaseDrive {
     }
     this.settle();
     const socks = this.ctx.getWebSockets();
-    const mine = k.id ? socks.filter((w) => { try { return (w.deserializeAttachment() || {}).kid === k.id; } catch { return false; } }).length : 0;
+    const mine = k.id ? socks.filter((w) => { try { return this.attachment(w).kid === k.id; } catch { return false; } }).length : 0;
     if (mine >= SOCKETS_PER_KEY || socks.length >= SOCKETS_PER_DRIVE * this.limits().seats) {
       return Response.json(err(429, "ELIMIT", `too many change-feed connections (${SOCKETS_PER_KEY} per key, ${SOCKETS_PER_DRIVE} per drive)`), { status: 429 });
     }
@@ -371,15 +376,26 @@ export class AccountDrive extends BaseDrive {
     if (!this.tick("watch")) return new Response("request cap reached", { status: 429 });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ kid: k.id, scope: k.scope || null });
+    // batch=1: the client takes several changes in one message (a JSON array), sent at most every FEED_TICK.
+    const at = { kid: k.id, scope: k.scope || null, ...(new URL(req.url).searchParams.get("batch") === "1" ? { batch: 1 } : {}) };
+    server.serializeAttachment(at);
+    this.attached.set(server, at);
     return new Response(null, { status: 101, webSocket: client });
+  }
+  // A socket's attachment is read from the runtime once (after a wake from hibernation) and kept in memory:
+  // reading it for every socket on every change was a large share of a busy drive's time.
+  attachment(ws) {
+    let at = this.attached.get(ws);
+    if (!at) { at = ws.deserializeAttachment() || {}; this.attached.set(ws, at); }
+    return at;
   }
   emit(ev) {
     const now = Date.now();
     const all = JSON.stringify({ ...ev, t: now });
+    let shared = false;
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        const at = ws.deserializeAttachment() || {};
+        const at = this.attachment(ws);
         if (at.kid) {
           const k = this.keysById.get(at.kid);
           if (!k || k.revoked || (k.expires && now >= k.expires)) { ws.close(4001, "key turned off or expired"); continue; }
@@ -391,12 +407,32 @@ export class AccountDrive extends BaseDrive {
           if (ev.type === "rename" && from && !to) msg = JSON.stringify({ type: "delete", path: ev.path, c: ev.c, t: now });
           else if (ev.type === "rename" && !from && to) msg = JSON.stringify({ type: ev.dir ? "mkdir" : "commit", path: ev.to, c: ev.c, t: now });
         }
-        ws.send(msg); this.st.sent++;
+        if (!at.batch) { ws.send(msg); this.st.sent++; continue; }
+        const q = this.feedQueue();
+        if (at.scope) (q.own.get(ws) || q.own.set(ws, []).get(ws)).push(msg);
+        else { q.allWs.add(ws); shared = true; }
       } catch {}
     }
+    if (shared) this.feedQ.all.push(all);
+  }
+  // Changes for batch sockets wait up to FEED_TICK and go out together: on a busy drive one message per
+  // change per socket was a large share of the drive's time. Sockets of whole-drive keys hear every change
+  // and share one list; sockets of folder keys get their own.
+  feedQueue() {
+    if (!this.feedQ) { this.feedQ = { all: [], allWs: new Set(), own: new Map() }; setTimeout(() => this.flushFeed(), FEED_TICK); }
+    return this.feedQ;
+  }
+  flushFeed() {
+    const q = this.feedQ;
+    this.feedQ = null;
+    if (!q) return;
+    const pack = (l) => (l.length === 1 ? l[0] : "[" + l.join(",") + "]");
+    const all = q.all.length ? pack(q.all) : null;
+    for (const ws of q.allWs) { try { ws.send(all); this.st.sent++; } catch {} }
+    for (const [ws, l] of q.own) { try { ws.send(pack(l)); this.st.sent++; } catch {} }
   }
   closeKeySockets(kid) {
-    for (const ws of this.ctx.getWebSockets()) { try { if ((ws.deserializeAttachment() || {}).kid === kid) ws.close(4001, "key turned off"); } catch {} }
+    for (const ws of this.ctx.getWebSockets()) { try { if (this.attachment(ws).kid === kid) ws.close(4001, "key turned off"); } catch {} }
   }
 
   keyName(id) { const k = this.keysById.get(id); return k ? (k.kind === "session" ? "signed-in session" : k.name) : id === "dev" ? "dev key" : null; }
