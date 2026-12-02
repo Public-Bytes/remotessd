@@ -268,14 +268,20 @@ the DMG:
 (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` work instead of the API key.) Without
 them the build is signed but not notarized, and Gatekeeper refuses it on other Macs.
 
-The DMG is notarized and stapled on its own afterwards. Stapling changes the file, so update the
-DMG's entry in `latest-mac.yml` (the updater itself only downloads the zip):
+The DMG is notarized and stapled on its own afterwards. Stapling changes the file, so
+`scripts/restamp-mac-dmg.mjs` then rewrites the DMG's sha512 and size in `latest-mac.yml` and its
+`.blockmap` (the updater itself only downloads the zip, whose entry stays as built):
 
 ```sh
+export APPLE_API_KEY=/path/to/AuthKey_<key id>.p8 APPLE_API_KEY_ID=<key id> APPLE_API_ISSUER=<issuer id>
 xcrun notarytool submit dist/remoteSSD-<version>-universal.dmg \
   --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
 xcrun stapler staple dist/remoteSSD-<version>-universal.dmg
+node scripts/restamp-mac-dmg.mjs
 ```
+
+`xcrun notarytool history` with the same three options lists past submissions and is a quick check
+that the key works. Sign `latest-mac.yml` (see "Release signing") only after this step.
 
 Check a release before publishing it:
 
