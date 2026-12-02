@@ -11,10 +11,12 @@ package main
 // the uncommitted data again: a close() that returned is never lost.
 //
 // Access: any local user can connect to a port on 127.0.0.1, so the server only answers
-//   - calls from a reserved source port (below 1024), which only the kernel's NFS client or root
-//     can use, except MOUNT calls, which mount_nfs makes as the user;
-//   - NFS calls with AUTH_UNIX credentials of the user who started the mount (or root): the
-//     kernel client sends the credentials of the process making each file system call;
+//   - connections whose other end is a socket owned by the user who started the mount or by root,
+//     looked up in the kernel's table of TCP connections (see peerUID). The client can't use a
+//     reserved port instead: macOS lets only root mount with resvport;
+//   - NFS calls with AUTH_UNIX credentials of that user (or root): the kernel client sends the
+//     credentials of the process making each file system call, so another user's program that
+//     reaches the folder is refused too;
 //   - MOUNT of a random export path, made for each mount session;
 //   - file handles carrying an HMAC under a per-session secret, so none can be forged.
 // The mount point is 0700 and the server reports owner permission bits only (-nfs-other-perms
@@ -628,11 +630,33 @@ func (s nfsSession) authorize(c net.Conn, h *rpc.Header) bool {
 	if h.Prog == mountProg {
 		return true // checked in Mount: the export path is the secret
 	}
-	if a, ok := c.RemoteAddr().(*net.TCPAddr); !ok || a.Port >= 1024 || !a.IP.IsLoopback() {
-		return false
-	}
 	uid, ok := authUnixUID(h.Cred)
 	return ok && (uid == s.owner || uid == 0)
+}
+
+// ownerListener accepts only connections from sockets of the owner or root (see the top).
+type ownerListener struct {
+	net.Listener
+	owner uint32
+}
+
+func (l ownerListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		r, _ := c.RemoteAddr().(*net.TCPAddr)
+		me, _ := c.LocalAddr().(*net.TCPAddr)
+		if r != nil && me != nil && r.IP.IsLoopback() {
+			if uid, ok := peerUID(r.Port, me.Port); ok && (uid == l.owner || uid == 0) {
+				return c, nil
+			} else {
+				log.Printf("nfs: refused a connection from port %d (uid %d, known %v)", r.Port, uid, ok)
+			}
+		}
+		c.Close()
+	}
 }
 
 // authUnixUID returns the uid of AUTH_UNIX credentials: stamp, machine name, uid, gid, gids.
@@ -790,20 +814,20 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	}
 	srv := &nfs.Server{Handler: newNFSHandler(x, cacheDir, sess), Authorize: sess.authorize}
 	done := make(chan struct{})
-	go func() { log.Printf("nfs server: %v", srv.Serve(ln)); close(done) }()
+	go func() { log.Printf("nfs server: %v", srv.Serve(ownerListener{ln, f.uid})); close(done) }()
 
 	if !mounted {
 		os.MkdirAll(mnt, 0o700)
 		os.Chmod(mnt, 0o700)
 		ac := strconv.Itoa(max(1, int(ttl/time.Second)))
-		// locallocks: locks work between programs on this computer only, as on Linux. resvport: the
-		// kernel client connects from a reserved port, which other users' programs can't (see the
-		// top). nodev, nosuid: nothing on the drive acts as a device or setuid program here. Small
+		// locallocks: locks work between programs on this computer only, as on Linux. noresvport:
+		// only root may mount with resvport (see the top for how callers are checked). nodev,
+		// nosuid: nothing on the drive acts as a device or setuid program here. Small
 		// reads and little client read-ahead: Finder previews read the start of every file shown,
 		// and each byte the client reads ahead is downloaded; the server reads ahead itself once a
 		// read is sequential.
 		opts := "vers=3,tcp,port=" + strconv.Itoa(port) + ",mountport=" + strconv.Itoa(port) +
-			",resvport,nodev,nosuid,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
+			",noresvport,nodev,nosuid,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
 			",acregmin=" + ac + ",acregmax=" + ac + ",acdirmin=" + ac + ",acdirmax=" + ac
 		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:"+sess.export, mnt).CombinedOutput()
 		if e != nil {

@@ -94,10 +94,9 @@ func TestNFSAuthorize(t *testing.T) {
 		h    *rpc.Header
 		want bool
 	}{
-		{"owner, reserved port", conn(900), call(nfsProg, 1, authUnix(501)), true},
-		{"root, reserved port", conn(900), call(nfsProg, 1, authUnix(0)), true},
-		{"other user, reserved port", conn(900), call(nfsProg, 1, authUnix(502)), false},
-		{"owner, unreserved port", conn(50000), call(nfsProg, 1, authUnix(501)), false},
+		{"owner", conn(900), call(nfsProg, 1, authUnix(501)), true},
+		{"root", conn(900), call(nfsProg, 1, authUnix(0)), true},
+		{"other user", conn(900), call(nfsProg, 1, authUnix(502)), false},
 		{"AUTH_NULL", conn(900), call(nfsProg, 1, rpc.AuthNull), false},
 		{"NULL ping", conn(50000), call(nfsProg, 0, rpc.AuthNull), true},
 		{"MOUNT from user port", conn(50000), call(mountProg, 1, authUnix(502)), true},
@@ -210,5 +209,47 @@ func TestControlEndpoint(t *testing.T) {
 	}
 	if c := get("evil.example.com:"+strings.Split(a, ":")[1], "Bearer "+strings.TrimSpace(string(tok))); c != 403 {
 		t.Fatalf("rebound host: %d", c)
+	}
+}
+
+func TestOwnerListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	me := uint32(os.Getuid())
+	for _, c := range []struct {
+		owner uint32
+		ok    bool
+	}{{me, true}, {me + 12345, me == 0}} {
+		ol := ownerListener{ln, c.owner}
+		got := make(chan bool, 1)
+		go func() {
+			conn, err := ol.Accept()
+			if err == nil {
+				conn.Close()
+			}
+			got <- err == nil
+		}()
+		d, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case ok := <-got:
+			if ok != c.ok {
+				t.Fatalf("owner %d: accepted = %v", c.owner, ok)
+			}
+		case <-time.After(time.Second):
+			if c.ok {
+				t.Fatalf("owner %d: not accepted", c.owner)
+			}
+			d.Close()
+			ln.Close() // ends the Accept loop
+			<-got
+			return
+		}
+		d.Close()
 	}
 }
