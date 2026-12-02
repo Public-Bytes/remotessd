@@ -47,7 +47,7 @@ bucket bound as `RELEASES` (`do-proto/src/releases.js`).
   release files.
 - Versioned files are served with a one-year immutable cache; `latest` pointers, `install.sh`, the update
   feeds and their signatures with a one-minute cache.
-- Range requests are supported, including up to 256 ranges and 64 MB in one request
+- Range requests are supported, including up to 512 ranges and 64 MB in one request
   (`multipart/byteranges`), which is how the desktop app's updater downloads only the blocks that
   changed between versions. Ranges in ascending order less than 64 KB apart are read from R2 as one
   range and sliced, so such a request costs a few R2 reads. A request over either limit is refused with

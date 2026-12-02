@@ -28,7 +28,7 @@ const blockmap = (b) => {
 };
 let seed = 1;
 const rnd = () => (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
-const old = Buffer.alloc(24 << 20).map(() => (rnd() * 256) | 0);
+const old = Buffer.alloc(64 << 20).map(() => (rnd() * 256) | 0);
 
 const objects = {}, counts = { http: 0, reads: 0, ranges: [] };
 const bucket = {
@@ -74,7 +74,7 @@ async function update(changed, span = old.length) {
   return { good, error, http: counts.http, reads: counts.reads, ranges: counts.ranges };
 }
 
-let r = await update(40);
+let r = await update(40, 24 << 20);
 ok(r.good, "40 scattered changes: the new file is rebuilt exactly", r.error);
 ok(r.http === 1 && r.ranges[0] === 40, "40 scattered changes: one HTTP request", { http: r.http, ranges: r.ranges });
 ok(r.reads === 40, "40 changes 600 KB apart: one R2 read each", r.reads);
@@ -82,8 +82,8 @@ r = await update(250, 10 << 20);
 ok(r.good, "250 scattered changes: the new file is rebuilt exactly", r.error);
 ok(r.http === 1, "250 scattered changes: one HTTP request", { http: r.http, ranges: r.ranges });
 ok(r.ranges[0] > 200 && r.reads <= 5, "250 changes 40 KB apart: a few R2 reads (nearby ranges read together)", r.reads);
-r = await update(600);
-ok(!r.good && r.http === 1 && r.ranges[0] > 256 && r.reads === 0, "more than 256 separate ranges in one request are refused before any R2 read (the updater then downloads the whole file)", r);
+r = await update(700);
+ok(r.good && r.http > 1 && r.ranges.every((n) => n <= 512), "700 scattered changes: the updater splits its ranges into requests within the 512-range cap, and the file is rebuilt exactly", r);
 
 srv.close();
 rmSync(T, { recursive: true, force: true });

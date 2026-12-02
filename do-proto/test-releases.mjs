@@ -89,8 +89,8 @@ await check([[5000, 5099], [0, 99], [100, 199]], "a range out of order starts a 
 await check([[1000, 1999], [1500, 2499]], "overlapping ranges are each served whole", 2);
 await check([[(4 << 20) - 100, (4 << 20) + 500], [0, 9]], "a range past the end is clipped", 2, [[(4 << 20) - 100, (4 << 20) - 1], [0, 9]]);
 C.reads.n = 0;
-let r2 = await getC("/releases/big", ask(Array.from({ length: 257 }, (_, i) => [i * 10, i * 10 + 4])));
-ok(r2.status === 400 && C.reads.n === 0, "257 ranges are refused before any read", { status: r2.status, reads: C.reads.n });
+let r2 = await getC("/releases/big", ask(Array.from({ length: 513 }, (_, i) => [i * 10, i * 10 + 4])));
+ok(r2.status === 400 && C.reads.n === 0, "513 ranges are refused before any read", { status: r2.status, reads: C.reads.n });
 r2 = await getC("/releases/big", ask(Array.from({ length: 1000 }, (_, i) => [i * 10, i * 10 + 4])));
 ok(r2.status === 400, "1000 ranges are refused", r2.status);
 C.reads.n = 0;

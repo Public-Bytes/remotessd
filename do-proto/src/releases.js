@@ -58,7 +58,7 @@ async function installScript(bucket, key, u) {
 // RANGE_GAP apart are read from R2 as one range and sliced, so a request costs a few R2 reads rather than
 // one per part. RANGE_MAX parts and RANGE_BYTES bytes in all bound what one request can cost; past either
 // the request is refused (400), and the updater falls back to downloading the whole file.
-const RANGE_MAX = 256, RANGE_GAP = 64 * 1024, RANGE_BYTES = 64 * 1024 * 1024;
+const RANGE_MAX = 512, RANGE_GAP = 64 * 1024, RANGE_BYTES = 64 * 1024 * 1024;
 async function multiRange(bucket, key, rel, header) {
   const head = await bucket.head(key);
   if (!head) return new Response("not found\n", { status: 404 });
