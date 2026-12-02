@@ -1,3 +1,10 @@
+> **Modified copy.** This directory is a vendored and modified copy of
+> [github.com/willscott/go-nfs](https://github.com/willscott/go-nfs) v0.0.4, licensed under the
+> Apache License 2.0 (see [LICENSE](LICENSE)). Public Bytes changed it for remoteSSD's macOS mount:
+> stable file handles, NFS status mapping of file system errors, authentication hooks, separate ctime
+> and atime, and full XDR reads of opaque values. The repository's git history records each change.
+> The upstream README follows.
+
 Golang Network File Server
 ===
 

@@ -6,5 +6,7 @@ derivative works must keep this notice, as required by section 4(d) of the Apach
 
 Third-party components:
 - mount/third_party/go-nfs: a vendored NFS server, licensed under the Apache License 2.0 (see the LICENSE file
-  in that directory). Dependencies listed in the package manifests (package.json, go.mod, pyproject.toml) keep
+  in that directory). It is a modified copy of github.com/willscott/go-nfs v0.0.4, changed by Public Bytes
+  (file handles, error mapping, authentication hooks, ctime and atime, full XDR reads); see the README.md in
+  that directory. Dependencies listed in the package manifests (package.json, go.mod, pyproject.toml) keep
   their own licenses.
