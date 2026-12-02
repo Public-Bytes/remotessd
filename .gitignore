@@ -34,6 +34,7 @@ venv/
 # Test output and local run state
 results/
 screens/
+!web/src/screens/
 *.log
 *.jsonl
 *-test-state.json
