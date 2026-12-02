@@ -131,7 +131,7 @@ curl -s -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/alerting
   "mechanisms":{"email":[{"id":"ops@example.com"}]},"filters":{"product":["worker_requests"],"limit":["20000000"]}}'
 ```
 
-One policy covers one product. Take the product names from `available_alerts`; the account's monthly included usage is a sensible first `limit` (for example 20 million Worker requests, Durable Object and D1 rows written in the tens of millions), so the first email means the bill is about to grow.
+One policy covers one product. `available_alerts` doesn't list the product names; these are accepted: `worker_requests`, `worker_durable_objects_requests`, `worker_durable_objects_duration`, `d1_rows_read`, `d1_rows_written`, `d1_storage`, `r2_class_a_operations`, `r2_class_b_operations` and `r2_storage`. The Workers Paid monthly included amount is a sensible first `limit` (10 million Worker requests, 1 million Durable Object requests, 25 billion D1 rows read, 50 million D1 rows written, 1 million R2 class A and 10 million class B operations), so the first email means the bill is about to grow. Usage alerts are account-wide: on an account shared with other projects they count everything on it.
 
 ## Status page
 
