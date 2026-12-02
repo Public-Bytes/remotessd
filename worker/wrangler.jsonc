@@ -8,9 +8,9 @@
 //   npx wrangler email sending enable <your domain>     # for EMAIL_MODE "cloudflare"
 // Secrets (never in this file):
 //   npx wrangler secret put ADMIN_KEY                   # admin endpoints and /__stats
-//   npx wrangler secret put STRIPE_SECRET_KEY           # optional: paid plans, see docs/BILLING.md
+//   npx wrangler secret put STRIPE_SECRET_KEY           # optional: paid plans, see docs/billing.md
 //   npx wrangler secret put STRIPE_WEBHOOK_SECRET       # optional: paid plans
-//   npx wrangler secret put LOG_SALT                    # salt for the email hashes in logs (docs/OPERATIONS.md)
+//   npx wrangler secret put LOG_SALT                    # salt for the email hashes in logs (docs/operations.md)
 // Deploy: (cd ../web && npm ci && npm run build) && npx wrangler deploy
 // For a throwaway test deployment use wrangler.dev.jsonc instead.
 {
@@ -24,7 +24,7 @@
   "limits": { "cpu_ms": 300000 },
   // Workers Logs: structured JSON logs (src/obs.js), 7 days. head_sampling_rate lowers volume if needed.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
-  // The alert check (src/ops.js, docs/OPERATIONS.md), every 10 minutes.
+  // The alert check (src/ops.js, docs/operations.md), every 10 minutes.
   "triggers": { "crons": ["*/10 * * * *"] },
   "assets": {
     "directory": "../web/dist",
@@ -48,7 +48,7 @@
     // Emails an hour, over the whole deployment, to addresses that have no account yet (sign-up spam guard).
     "NEW_EMAIL_HOURLY": "100",
     "DRIVES": "",
-    // Alerts (docs/OPERATIONS.md): where they go, and thresholds per hour (0 turns a rule off).
+    // Alerts (docs/operations.md): where they go, and thresholds per hour (0 turns a rule off).
     "ALERT_EMAIL": "",
     "ALERT_ERROR_RATE": "0.02",
     "ALERT_ROWS_WRITTEN_HOURLY": "5000000",
@@ -57,7 +57,7 @@
     "ALERT_COOLDOWN_MIN": "360",
     "ALERT_MAX_PER_DAY": "6"
   },
-  // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
+  // Abuse guards (docs/billing.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
   // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
   // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
   "ratelimits": [

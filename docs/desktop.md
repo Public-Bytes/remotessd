@@ -142,7 +142,7 @@ restart.
 ## Desktop app (`desktop/`)
 
 The window shows the hosted web app; the app adds the native mount, a tray icon and updates. Phone
-apps can wrap the same web app with Capacitor (see "Web app and native shells" in [API.md](API.md)).
+apps can wrap the same web app with Capacitor (see "Web app and native shells" in [api.md](api.md)).
 
 ### Security
 
@@ -182,7 +182,7 @@ folder as the CLI (`~/.cache/remotessd/mount-<drive>`), so a mount started by ei
 other, and the cache lock prevents mounting the same drive twice.
 
 The tray reads the mount's `status.json` and its `/status` endpoint (the unix socket `control.sock` in
-the cache folder, see the control endpoint in MOUNT.md) every second:
+the cache folder, see the control endpoint in mount.md) every second:
 
 | Tray state | When |
 | --- | --- |
@@ -209,7 +209,7 @@ Linux builds are not code-signed.
 
 The Mac app is one universal (Apple silicon and Intel) `remoteSSD.app` with `remotessd-mount` in
 `Contents/Resources/bin`. It mounts the drive through a local NFS server (see the macOS section of
-[MOUNT.md](MOUNT.md)), so it needs no system extension and no administrator password.
+[mount.md](mount.md)), so it needs no system extension and no administrator password.
 
 - The tray icon is a menu-bar item with the same states and menu as on Linux; its icons are template
   images that follow the light or dark menu bar. The app has no Dock icon while its window is closed.

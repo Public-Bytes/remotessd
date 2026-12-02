@@ -34,7 +34,7 @@ the Apple developer account. Everything else is a command.
 3. Release files exist for the version you will publish: `release/build.sh` needs Go (the version in
    `mount/go.mod`); the macOS DMG is built and notarized on a Mac (section 6).
 4. The production release signing key exists and its public half is built into the clients
-   ("Launch step: the production signing key" in [DESKTOP.md](DESKTOP.md)). The deploy signs
+   ("Launch step: the production signing key" in [desktop.md](desktop.md)). The deploy signs
    `SHA256SUMS` with the key file named by `RELEASE_SIGNING_KEY`; install.sh and the CLI refuse
    unsigned releases.
 
@@ -50,7 +50,7 @@ In the live Stripe account:
    "cancel the subscription" when retries fail, and turn on the failed-payment emails.
 3. **Business details and branding** on Checkout and the customer portal (name, icon, support email,
    terms and privacy URLs).
-4. Create a restricted key (`rk_live_...`) with the permissions listed in [BILLING.md](BILLING.md),
+4. Create a restricted key (`rk_live_...`) with the permissions listed in [billing.md](billing.md),
    or use the secret key. Keep it out of files and shell history.
 
 ## 2. Production secrets
@@ -61,7 +61,7 @@ it passes secrets to Wrangler in a temporary file readable only by you and remov
     set +o history
     export ADMIN_KEY=$(openssl rand -hex 32)       # store it in your password manager
     read -rs STRIPE_SECRET_KEY && export STRIPE_SECRET_KEY   # sk_live_... or rk_live_...
-    export ALERT_EMAIL=ops@example.com             # where operator alerts go (docs/OPERATIONS.md)
+    export ALERT_EMAIL=ops@example.com             # where operator alerts go (docs/operations.md)
 
 `LOG_SALT` (the salt of email hashes in logs and deletion records) is created by the first deploy and
 kept on later ones. Set it yourself only to carry one over from another deployment.
@@ -93,7 +93,7 @@ certificate can take a few minutes; until then the smoke test may fail on TLS. R
 Running the deploy again is safe. If the webhook endpoint exists but its signing secret is lost,
 the script replaces the endpoint so Stripe issues a new secret.
 
-### Operations (see [OPERATIONS.md](OPERATIONS.md))
+### Operations (see [operations.md](operations.md))
 
 1. Check health and metrics:
 
@@ -101,20 +101,20 @@ the script replaces the endpoint so Stripe issues a new secret.
        curl -fsS -H "x-admin-key: $ADMIN_KEY" "https://app.remotessd.com/api/admin/metrics?hours=1" | head -c 300
 
 2. Check the alert rules, then test delivery to `ALERT_EMAIL` once: deploy with a threshold that is
-   sure to fire, send, and deploy again without it (OPERATIONS.md, "Alerts").
+   sure to fire, send, and deploy again without it (operations.md, "Alerts").
 
        curl -fsS -X POST -H "x-admin-key: $ADMIN_KEY" -H 'content-type: application/json' -d '{"send":false}' \
          https://app.remotessd.com/api/admin/alerts/check
 
 3. **(owner)** Turn on the Cloudflare usage-based billing notifications and an external uptime monitor
-   on `/__health` (OPERATIONS.md, "Cloudflare dashboard notifications to turn on").
+   on `/__health` (operations.md, "Cloudflare dashboard notifications to turn on").
 4. Deploy the status page: set `TARGETS` in `status/wrangler.jsonc`, then `cd status && npx wrangler deploy`.
 5. Backups: check the chunk bucket has no expiring lifecycle rule, and schedule the daily D1 export:
 
        (cd worker && ops/r2-lifecycle-check.sh remotessd-chunks)
        (cd worker && BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db)
 
-6. Put the deletion promise in the privacy policy (OPERATIONS.md, "What is kept, and for how long").
+6. Put the deletion promise in the privacy policy (operations.md, "What is kept, and for how long").
    People delete their own account under Account in the web app (or `DELETE /api/account`).
 
 ## 4. WAF rate-limiting rule (owner)
@@ -143,11 +143,11 @@ the email limits.
 
 ## 6. Publish the macOS app (owner, on a Mac)
 
-Build, sign and notarize as described in [DESKTOP.md](DESKTOP.md), then add the files to a release
+Build, sign and notarize as described in [desktop.md](desktop.md), then add the files to a release
 folder and publish them to the production bucket:
 
     cd desktop && npm ci && sh scripts/prepare-mount-mac.sh && npm run dist:mac
-    # notarize and staple the DMG, update its entry in dist/latest-mac.yml (DESKTOP.md, Notarization)
+    # notarize and staple the DMG, update its entry in dist/latest-mac.yml (desktop.md, Notarization)
     mkdir -p ../dist/releases/desktop/mac
     cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
     cd .. && release/publish.sh dist/releases remotessd-chunks

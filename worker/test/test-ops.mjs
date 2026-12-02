@@ -40,7 +40,7 @@ const items = [{ op: "mkdir", path: "/proj" }, { op: "mkdir", path: "/proj/a" },
 let r = await d(RW, "batch", {}, { method: "POST", body: batchBody(items, [...datas, Buffer.from("sss")]), raw: true });
 let u1 = await ops(S);
 ok(r.status === 200 && r.j.results.every((x) => x.status === 200), "batch of 7 items applied", r.j && r.j.results.map((x) => x.status));
-// Deltas of usage include the usage call itself (1) and fractions rounded up (docs/BILLING.md).
+// Deltas of usage include the usage call itself (1) and fractions rounded up (docs/billing.md).
 ok(u1 - u0 > items.length * 5, `batch with ${items.length} items counts what they write (more than ${items.length * 5})`, { delta: u1 - u0 });
 r = await d(RW, "tree", { path: "/" });
 let u2 = await ops(S);

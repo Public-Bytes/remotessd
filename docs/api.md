@@ -59,7 +59,7 @@ A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a 
 | 429 | `EQUOTA` | The drive's request limit is reached. |
 | 500 | `EIO` | Server error. Reads are safe to retry. For a write that failed with 5xx, `stat` the file before you retry. |
 
-**Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save 7 to 9 (about 13 with its old version moved to R2 and expired later), a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in BILLING.md. Change feed messages are free.
+**Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save 7 to 9 (about 13 with its old version moved to R2 and expired later), a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in billing.md. Change feed messages are free.
 
 ## Operations
 
@@ -148,7 +148,7 @@ the drive's is handled like this:
 
 Every version of every file is kept for 30 days after it stopped being current: saves, merges, restores
 and deletes, with when, who (the key's id and name) and the size. A file's history moves with it when it
-is renamed. Kept versions count toward storage; requests below are metered like any other (BILLING.md).
+is renamed. Kept versions count toward storage; requests below are metered like any other (billing.md).
 
 | Request | What it does |
 | --- | --- |
@@ -313,7 +313,7 @@ How it works:
 
 Limits: the pack may be up to 2 GB and a single file up to 64 MB, and the tree up to 500,000 files. Submodules become empty folders, as after a plain `git clone`. A key limited to a folder can clone only inside it; a read-only key can't clone (`403 EROFS`).
 
-Each plan runs a few clone jobs at once and starts a limited number per month (Free: 1 at a time, 20 a month; Personal: 2 and 200; Team: 3 and 200 per seat); over that, `429 EBUSY` or `429 EQUOTA`. A clone is charged by what it costs to run, with the same weights as every other operation (see [BILLING.md](BILLING.md)): mostly three SQLite rows per file and folder (its row and two index entries, 2 operations each), plus the job's R2 writes and reads, its run time (3.2 operations a second) and its calls to the drive. It comes to about 6.2 operations per file: microsoft/TypeScript at depth 1, 69,719 files, costs about 431,000 operations. A job whose rows would not fit in the month's remaining operations is refused before it writes anything (the download and indexing it already did are charged), and one that reaches the limit while it runs stops.
+Each plan runs a few clone jobs at once and starts a limited number per month (Free: 1 at a time, 20 a month; Personal: 2 and 200; Team: 3 and 200 per seat); over that, `429 EBUSY` or `429 EQUOTA`. A clone is charged by what it costs to run, with the same weights as every other operation (see [billing.md](billing.md)): mostly three SQLite rows per file and folder (its row and two index entries, 2 operations each), plus the job's R2 writes and reads, its run time (3.2 operations a second) and its calls to the drive. It comes to about 6.2 operations per file: microsoft/TypeScript at depth 1, 69,719 files, costs about 431,000 operations. A job whose rows would not fit in the month's remaining operations is refused before it writes anything (the download and indexing it already did are charged), and one that reaches the limit while it runs stops.
 
 From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository`, `drive.clone()` in the Python SDK, and "Clone a repository" in the web app's Files page.
 
@@ -557,7 +557,7 @@ On success it answers `202 {"drive","account","state":"deleting","stripeCustomer
 3. Deletes the account's rows (account, billing, sign-in links, agent sign-ups). Signing up again with the same address creates a new, empty account.
 4. Erases the drive in the background: every stored chunk, the state of clone jobs, then the whole drive (files, history, keys, usage), usually within a minute.
 
-In the web app it is Account → Delete account: type the account's email to confirm; if the sign-in is older than 10 minutes, the dialog offers to email the confirmation link. Operators run the same erasure with `POST /api/admin/accounts/delete` (docs/OPERATIONS.md, "Deletion requests").
+In the web app it is Account → Delete account: type the account's email to confirm; if the sign-in is older than 10 minutes, the dialog offers to email the confirmation link. Operators run the same erasure with `POST /api/admin/accounts/delete` (docs/operations.md, "Deletion requests").
 
 **Shell contract.** A shell adds `remoteSSD-Desktop/<version>` (Electron) or `remoteSSD-Mobile/<version>` (Capacitor) to its user agent; Capacitor is also detected by `window.Capacitor.isNativePlatform()`. Downloads, Stripe checkout and the billing portal are opened outside the web view: through `window.remoteSSDShell.openExternal(url)` if the shell exposes it (Electron preload), else Capacitor's Browser plugin, else `window.open`. Links to `/d/-/read?…&dl=1` are download links and belong in the system browser. The layout respects safe-area insets (`viewport-fit=cover`).
 

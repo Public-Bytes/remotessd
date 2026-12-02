@@ -61,7 +61,7 @@ async function price(p) {
     found.recurring && found.recurring.interval === "month" && found.recurring.usage_type === "licensed";
   if (ok) return { price: found, created: false };
   // Prices can't change amount; a new price takes over the lookup key. The old price keeps billing existing
-  // subscriptions until they are moved (see docs/BILLING.md).
+  // subscriptions until they are moved (see docs/billing.md).
   const pr = await S("POST", "prices", { product: p.product, currency: "usd", unit_amount: p.amount, recurring: { interval: "month" },
     lookup_key: p.lookup, transfer_lookup_key: true, nickname: p.name, metadata: { ...APP, plan: p.plan }, tax_behavior: "unspecified" });
   return { price: pr, created: true, replaced: found ? found.id : null };

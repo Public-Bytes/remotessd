@@ -3,7 +3,7 @@
 # export. With BACKUP_BUCKET set, the export is also stored in that R2 bucket under d1/.
 # Usage: ops/d1-backup.sh [-c wrangler.jsonc] [database-name]      (run from worker/)
 # Env:   OUT_DIR (default ./backups), BACKUP_BUCKET (optional R2 bucket for off-site copies)
-# Restore: see docs/OPERATIONS.md, "Restore the accounts database".
+# Restore: see docs/operations.md, "Restore the accounts database".
 set -euo pipefail
 CONFIG=wrangler.jsonc
 if [ "${1:-}" = "-c" ]; then CONFIG=$2; shift 2; fi
@@ -27,5 +27,5 @@ if [ -n "${BACKUP_BUCKET:-}" ]; then
   timeout 300 npx wrangler r2 object put "$BACKUP_BUCKET/d1/$DB-$STAMP.sql.gz" --file "$FILE.gz" --remote -c "$CONFIG"
   echo "Stored in R2: $BACKUP_BUCKET/d1/$DB-$STAMP.sql.gz"
 fi
-# Exports hold email addresses: keep them no longer than 30 days (docs/OPERATIONS.md, "Deletion requests").
+# Exports hold email addresses: keep them no longer than 30 days (docs/operations.md, "Deletion requests").
 find "$OUT_DIR" -name "$DB-*.sql.gz" -mtime +30 -delete

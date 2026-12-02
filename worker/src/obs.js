@@ -1,4 +1,4 @@
-// Observability: structured logs and hourly counters for operators (docs/OPERATIONS.md).
+// Observability: structured logs and hourly counters for operators (docs/operations.md).
 //
 // Logs are one JSON object per line: { level, event, ...fields }. They never carry file contents, keys,
 // sign-in tokens or email addresses: an address is replaced by a salted hash (emailId) so one person's

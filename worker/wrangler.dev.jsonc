@@ -24,7 +24,7 @@
   "limits": { "cpu_ms": 300000 },
   // Workers Logs: structured JSON logs (src/obs.js), 7 days. head_sampling_rate lowers volume if needed.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
-  // The alert check (src/ops.js, docs/OPERATIONS.md), every 10 minutes.
+  // The alert check (src/ops.js, docs/operations.md), every 10 minutes.
   "triggers": { "crons": ["*/10 * * * *"] },
   "assets": {
     "directory": "../web/dist",
@@ -45,7 +45,7 @@
     // Alerts are logged only (no ALERT_EMAIL) on test deployments unless set with --var.
     "ALERT_EMAIL": ""
   },
-  // Abuse guards (docs/BILLING.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
+  // Abuse guards (docs/billing.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
   // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
   // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
   "ratelimits": [

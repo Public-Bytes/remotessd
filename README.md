@@ -13,7 +13,7 @@
   <a href="https://remotessd.com"><strong>remotessd.com</strong></a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="docs/API.md">HTTP API</a> ·
+  <a href="docs/api.md">HTTP API</a> ·
   <a href="#source-map">Source map</a> ·
   <a href="CHANGELOG.md">Release notes</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -62,7 +62,7 @@ pip install remotessd                          # Python SDK
 ```
 
 MCP clients connect to `https://mcp.remotessd.com/mcp` and sign in with OAuth. The desktop app for Linux
-and macOS is described in [docs/DESKTOP.md](docs/DESKTOP.md).
+and macOS is described in [docs/desktop.md](docs/desktop.md).
 
 ## How it works
 
@@ -93,7 +93,7 @@ flowchart LR
 - **Accounts** (sign-in by email link, session and agent keys, plans, usage) live in D1 and in each drive's
   Durable Object. Agent keys can be limited to one folder, made read-only and set to expire.
 
-See [docs/API.md](docs/API.md) for the storage model and every operation, and [docs/MOUNT.md](docs/MOUNT.md)
+See [docs/api.md](docs/api.md) for the storage model and every operation, and [docs/mount.md](docs/mount.md)
 for what the mounted folder guarantees.
 
 ## Source map
@@ -107,7 +107,7 @@ for what the mounted folder guarantees.
 | MCP server | [`mcp/src/`](mcp/src/): a separate Worker (Streamable HTTP, OAuth 2.1) that reaches the drive through a service binding. |
 | Web app | [`web/src/`](web/src/): React + Vite; `npm run build` writes `web/dist`, which the drive Worker serves. |
 | Desktop app | [`desktop/src/`](desktop/src/): Electron for Linux and macOS, with the mount, a tray or menu-bar item and updates. |
-| Status page | [`status/`](status/): a Worker of its own that probes each deployment's `/__health`. See [`docs/OPERATIONS.md`](docs/OPERATIONS.md). |
+| Status page | [`status/`](status/): a Worker of its own that probes each deployment's `/__health`. See [`docs/operations.md`](docs/operations.md). |
 | Releases | [`release/`](release/): reproducible `remotessd-mount` builds, the installer (`install.sh`) and upload to R2. |
 
 ## Requirements
@@ -130,7 +130,7 @@ node worker/test/test-merge.mjs
 # Web app
 (cd web && npm ci && npm run build)          # output in web/dist, served by the drive Worker
 
-# Desktop app (Linux): run it, or package an AppImage and .deb (see docs/DESKTOP.md)
+# Desktop app (Linux): run it, or package an AppImage and .deb (see docs/desktop.md)
 (cd desktop && npm ci && npm run check && REMOTESSD_MOUNT_BIN=../mount/remotessd-mount npm start)
 
 # MCP server dependencies
@@ -174,7 +174,7 @@ Each test file's header describes its variables in detail.
 the D1 database, R2 buckets (chunks, and release files in a bucket of their own) and KV namespace,
 applies migrations, sets secrets from environment variables, sets up Stripe, builds and deploys both
 Workers, signs and publishes the Linux release files and smoke-tests the result. `staging` deploys to `workers.dev` under `remotessd-staging-*` names with request caps on.
-The header of the script lists its settings; [docs/LAUNCH.md](docs/LAUNCH.md) is the production checklist.
+The header of the script lists its settings; [docs/launch.md](docs/launch.md) is the production checklist.
 
 ```sh
 export ADMIN_KEY=$(openssl rand -hex 32) TEST_KEY=$(openssl rand -hex 32)   # keep both
@@ -205,7 +205,7 @@ npx wrangler deploy
 
 Sign-in emails use [Cloudflare Email Sending](https://developers.cloudflare.com/email-routing/) with the
 `send_email` binding; enable it for your sending domain and set `EMAIL_FROM`. Paid plans are optional; see
-[docs/BILLING.md](docs/BILLING.md) for the Stripe setup.
+[docs/billing.md](docs/billing.md) for the Stripe setup.
 
 ### 2. MCP server (`mcp/`)
 
@@ -221,7 +221,7 @@ The MCP Worker must be in the same account as the drive Worker (service binding 
 ### 3. Mount
 
 On Linux, `curl -fsSL https://remotessd.com/install.sh | sh` installs a released binary and
-`remotessd mount` mounts the drive with the CLI's saved login (see [docs/DESKTOP.md](docs/DESKTOP.md)).
+`remotessd mount` mounts the drive with the CLI's saved login (see [docs/desktop.md](docs/desktop.md)).
 To build and run it yourself:
 
 ```sh
@@ -237,67 +237,19 @@ and set its `KEY` and `TEST_KEY` secrets too.
 
 ## Configuration
 
-### Drive Worker (`worker/`)
-
-| Name | Kind | Meaning |
-| --- | --- | --- |
-| `ADMIN_KEY` | secret | Key for `/api/admin/*` and `/__stats`. |
-| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | Enable paid plans (docs/BILLING.md). Without them billing answers 503. |
-| `LOG_SALT` | secret | Salt for the email hashes in logs (docs/OPERATIONS.md). |
-| `ALERT_EMAIL`, `ALERT_*` | var | Where operator alerts go, and their thresholds (docs/OPERATIONS.md). |
-| `TEST_KEY` | secret, tests only | With `x-test-key`, sign-in and join requests return the link instead of emailing it. Ignored, with an error in the Worker log, when `ENV` is `production`. |
-| `ENV` | var | `production` marks a production deployment (set in `wrangler.jsonc`): `TEST_KEY` is then ignored even if the secret exists. Leave it out of test deployments. |
-| `KEY` | secret, dev only | Shared key accepted as `x-key` when `DEV=1`. |
-| `DEV` | var | `1` turns on dev mode. Leave unset in production. |
-| `EMAIL_MODE` | var | `cloudflare` (send with the `EMAIL` binding) or `log` (write to the Worker log). |
-| `EMAIL_FROM` | var | Sender, e.g. `remoteSSD <signin@example.com>`. |
-| `PUBLIC_URL` | var | Public address of the app and API (used in `join.txt`); defaults to the request origin. |
-| `LINK_BASE` | var | Page the emailed sign-in link opens; defaults to `<origin>/signin`. |
-| `MCP_URL` | var | MCP endpoint shown in the app and in `join.txt`. |
-| `SIGNIN_ORIGINS` | var | Comma-separated MCP server origins whose sign-in page an emailed link may open. |
-| `BILLING_RETURN_URL` | var | Where Stripe sends people back; defaults to `/api/billing/done`. |
-| `MANAGED_PAYMENTS` | var | `on` lets Stripe act as merchant of record. |
-| `DRIVE_CAP` | var, tests only | Safety valve for test deployments: each drive serves at most this many requests in its lifetime, then answers HTTP 429. Unset (the production default) means no lifetime cap; plan limits are the only limits. |
-| `MAX_ACCOUNTS` | var | Most accounts that can be created; `0` or unset means no limit. |
-| `DRIVES` | var | Comma-separated drive names reachable with the dev `KEY` (dev mode). |
-| `RELEASES_PREFIX` | var | Key prefix of release files in the `RELEASES` bucket, served at `/releases/*` and `/install.sh` (default `releases/`). |
-| `VERSION_RETENTION_MS` | var, tests only | How long file history is kept after a version is replaced (default 30 days). |
-| `CHUNK_GRACE_MS`, `CHUNK_SWEEP_MS`, `CLEANUP_EVERY_MS` | var, tests only | Cleanup timing: an unused chunk's minimum age before it is marked for deletion (default 1 day), the wait between marking and deleting it from R2 (10 minutes), and how often the cleanup alarm runs (6 hours). |
-
-Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: release files), `DB` (D1), `ASSETS` (web app), `EMAIL` (send_email).
-
-### MCP server (`mcp/`)
-
-| Name | Meaning |
-| --- | --- |
-| `PUBLIC_URL` | The server's public origin; OAuth tokens are bound to it. Defaults to the request origin. |
-| `DEFAULT_DRIVE` | Drive used when the URL names none (`-` = the key's own drive). |
-| `OAUTH_KV` | KV namespace for OAuth grants, tokens and client registrations. |
-| `DRIVE` | Service binding to the drive Worker. |
-
-### Clients
-
-| Name | Used by | Meaning |
-| --- | --- | --- |
-| `REMOTESSD_URL`, `REMOTESSD_DRIVE`, `REMOTESSD_KEY` | CLI, Python SDK | Drive service, drive name (`-` = the key's drive) and key. Override the CLI's saved login. |
-| `REMOTESSD_CONFIG_DIR` | CLI | Where `login` saves its settings (default `~/.config/remotessd`). |
-| `DRIVE_URL`, `DRIVE_KEY` | mount | Drive service and key for `remotessd-mount`. |
-| `DRIVE`, `MOUNTPOINT`, `CACHE_DIR`, `MOUNT_BIN`, `MOUNT_LOG` | `mount/mount.sh` | Drive name, mount point, cache directory, binary and log file. |
-| `REMOTESSD_RELEASES` | install.sh, CLI `mount`, desktop app | Release base URL (default `https://app.remotessd.com/releases`). |
-| `REMOTESSD_INSTALL_DIR`, `REMOTESSD_VERSION` | install.sh, CLI `mount` | Where to install `remotessd-mount` and which version. |
-| `REMOTESSD_MOUNT_BIN` | CLI `mount`, desktop app | Use this `remotessd-mount` binary. |
-| `REMOTESSD_APP_ORIGIN`, `REMOTESSD_MOUNT_DIR` | desktop app | The one origin its window shows (default `https://app.remotessd.com`) and the mount folder (default `~/remoteSSD`). |
-
-Keys and secrets belong in `wrangler secret put`, your shell environment or a git-ignored `.env`; never in
-config files.
+Every Worker variable, secret and binding, and the environment variables the clients read, are listed in
+[docs/configuration.md](docs/configuration.md).
 
 ## Documentation
 
-- [HTTP API](docs/API.md): every operation, safe writes, history, the storage model, clone, the change feed, MCP, CLI and SDK.
-- [The mounted folder](docs/MOUNT.md): when a change is safe, when others see it, lock files, options and macOS.
-- [Releases and the desktop app](docs/DESKTOP.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
-- [Benchmarks](docs/BENCHMARKS.md): the Linux mount on everyday developer work, and how to repeat the runs.
-- [Billing](docs/BILLING.md): plans, what counts as an operation, and the Stripe setup.
+- [HTTP API](docs/api.md): every operation, safe writes, history, the storage model, clone, the change feed, MCP, CLI and SDK.
+- [The mounted folder](docs/mount.md): when a change is safe, when others see it, lock files, options and macOS.
+- [Releases and the desktop app](docs/desktop.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
+- [Benchmarks](docs/benchmarks.md): the Linux mount on everyday developer work, and how to repeat the runs.
+- [Billing](docs/billing.md): plans, what counts as an operation, and the Stripe setup.
+- [Configuration](docs/configuration.md): Worker variables, secrets and bindings, and client environment variables.
+- [Operations](docs/operations.md): alerts, metrics, backups, restores and abuse handling for whoever runs a deployment.
+- [Launch checklist](docs/launch.md): the steps to take a deployment to production.
 
 ## License
 

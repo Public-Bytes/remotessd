@@ -179,7 +179,7 @@ const tests = {
     // The revoke counts 1 plus the SQLite row it writes (2), the usage call 1.
     ok(u4 - u3 >= 2 && u4 - u3 <= 5, "bad and turned-off keys = 0 operations (the delta is the revoke and usage calls)", { delta: u4 - u3 });
   },
-  // Metering: weighted by cost (docs/BILLING.md); a big-file read counts per chunk; feed messages don't count.
+  // Metering: weighted by cost (docs/billing.md); a big-file read counts per chunk; feed messages don't count.
   async metering() {
     const s = state.a.session;
     await usage(s);

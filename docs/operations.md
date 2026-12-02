@@ -198,7 +198,7 @@ curl -X POST "$APP/d/-/restore?t=1764583200000" -H "authorization: Bearer rssd_.
 curl -X POST "$APP/api/auth/logout" -H "authorization: Bearer rssd_..."
 ```
 
-A single file can be brought back from its history instead (the web app's version list, or `GET /d/-/versions?path=` and restore one version, see `docs/API.md`). That is gentler than a whole-drive restore.
+A single file can be brought back from its history instead (the web app's version list, or `GET /d/-/versions?path=` and restore one version, see `docs/api.md`). That is gentler than a whole-drive restore.
 
 Limits: a drive less than about a minute old can't be restored, and requests in flight during the restore fail and must be retried by the client.
 
@@ -246,11 +246,11 @@ Then either:
 - `POST /api/admin/accounts/revoke-keys` with `{"drive":"..."}`: turns off every session, agent key and download link, and closes the change feed. The person can sign in again.
 - `POST /api/admin/accounts/suspend`: the same, and every key, including new sign-ins, is refused with `403 ESUSPENDED` until `POST /api/admin/accounts/unsuspend`. Data stays and keeps its 30-day history.
 
-Every action is logged as `admin_action`. If the abuse is sign-up spam rather than one account, lower `NEW_EMAIL_HOURLY` and the `EMAIL_RL` limit (docs/BILLING.md, "Abuse"), or set `MAX_ACCOUNTS`.
+Every action is logged as `admin_action`. If the abuse is sign-up spam rather than one account, lower `NEW_EMAIL_HOURLY` and the `EMAIL_RL` limit (docs/billing.md, "Abuse"), or set `MAX_ACCOUNTS`.
 
 ### Deletion requests (erasure)
 
-People can delete their own account: Account → Delete account in the web app, or `DELETE /api/account` with a session signed in within the last 10 minutes and the account's email as confirmation (docs/API.md, "Deleting an account"). It runs the same steps as the admin delete below, is logged as `account_self_delete` (with the salted email hash, never the address) and its progress shows in `GET /api/admin/accounts/delete?drive=`. Use the admin delete for requests that reach you by email or support.
+People can delete their own account: Account → Delete account in the web app, or `DELETE /api/account` with a session signed in within the last 10 minutes and the account's email as confirmation (docs/api.md, "Deleting an account"). It runs the same steps as the admin delete below, is logged as `account_self_delete` (with the salted email hash, never the address) and its progress shows in `GET /api/admin/accounts/delete?drive=`. Use the admin delete for requests that reach you by email or support.
 
 To delete an account and all its data for someone, confirm with the account's drive id (from `lookup`) so a typo can't delete the wrong account:
 
@@ -286,7 +286,7 @@ Signing up again with the same address afterwards creates a new, empty account.
 |---|---|---|
 | `ADMIN_KEY` | secret | admin endpoints, `/__stats` |
 | `LOG_SALT` | secret | salt of the email hashes in logs and `deletions` |
-| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | paid plans (docs/BILLING.md); also used to delete Stripe customers |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | paid plans (docs/billing.md); also used to delete Stripe customers |
 | `ALERT_EMAIL` | var | where alert emails go; empty = alerts are only logged |
 | `ALERT_*` | var | thresholds and rate limits (table under "Alerts") |
 | `EMAIL_MODE`, `EMAIL_FROM` | var | the sender used for sign-in and alert emails |

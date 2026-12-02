@@ -3,7 +3,7 @@
 //   key check on every request needs no extra hop. An agent key can be limited to one folder, made
 //   read-only, set to expire (5 min to 12 h) and turned off on its own.
 // - metering: operations per calendar month (UTC), weighted by what a request costs to serve (see WEIGHT
-//   and docs/BILLING.md). Every request that reaches the drive and passes the key check counts one
+//   and docs/billing.md). Every request that reaches the drive and passes the key check counts one
 //   operation; the SQLite rows it writes and reads, the R2 objects it writes and reads and the bytes it
 //   uploads add fractions of an operation on top, measured, not estimated. Background work a drive does
 //   for its files (moving history to R2, cleanup) is added the same way when it runs.
@@ -61,7 +61,7 @@ const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
-// counted in operations at list prices (docs/BILLING.md has the sources):
+// counted in operations at list prices (docs/billing.md has the sources):
 //   SQLite row written $1.00/M -> 2; row read $0.001/M -> 1/500; R2 write (class A) $4.50/M -> 10
 //   (with the time the object waits for it); R2 read (class B) $0.36/M -> 1; an alarm run (a Durable
 //   Object request and its wait) -> 1; a MB hashed, chunked or base64-encoded (about 10 ms of CPU at
@@ -270,7 +270,7 @@ export class AccountDrive extends BaseDrive {
     const r = await this.driveOp(name, a, auth);
     return this.cost(r, auth);
   }
-  // Dev deployments return what a request used (_cost), for the cost measurements in docs/BILLING.md.
+  // Dev deployments return what a request used (_cost), for the cost measurements in docs/billing.md.
   cost(r, auth) {
     if (this.env.DEV === "1" && auth && auth.cost && this.lastCost) r._cost = this.lastCost;
     this.lastCost = null;

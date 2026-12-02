@@ -1,4 +1,4 @@
-// The Worker's entry point: the app (src/app.js) with operator features around it (docs/OPERATIONS.md):
+// The Worker's entry point: the app (src/app.js) with operator features around it (docs/operations.md):
 // - GET /__health                 no auth, no data: 200 {"ok":true} when the Worker and D1 answer, else 503
 // - /api/admin/metrics            hourly counters, storage totals and busiest drives (x-admin-key)
 // - /api/admin/alerts/check       evaluates the alert rules now, optionally sending the alert email
@@ -226,7 +226,7 @@ export async function metrics(env, hours = 24) {
   const st = await db.prepare("SELECT COUNT(*) AS drives, COALESCE(SUM(bytes),0) AS bytes FROM drive_usage").first();
   const acc = await db.prepare("SELECT COUNT(*) AS n, SUM(plan!='free') AS paid FROM accounts").first();
   const top = (await db.prepare("SELECT drive,ops,bytes,month,updated FROM drive_usage ORDER BY ops DESC LIMIT 10").all()).results;
-  // List-price estimate of what the counted work cost (docs/BILLING.md has the prices).
+  // List-price estimate of what the counted work cost (docs/billing.md has the prices).
   const usd = (sum.requests || 0) * 0.30e-6 + (sum.rows_written || 0) * 1e-6 + (sum.rows_read || 0) * 0.001e-6
     + (sum.r2_a || 0) * 4.5e-6 + (sum.r2_b || 0) * 0.36e-6 + (sum.emails || 0) * 0.35e-3;
   return { hours: rows.length, from: new Date(from * 3600_000).toISOString(), totals: sum, estimatedUsd: +usd.toFixed(4),
@@ -398,7 +398,7 @@ export async function checkAlerts(env, { send = true } = {}) {
   if (sentToday.value >= (Number(env.ALERT_MAX_PER_DAY) || 6)) return { ...result, skipped: "daily email limit" };
   const where = env.PUBLIC_URL || "this deployment";
   const lines = fresh.map((f) => `- ${f.name}: ${f.value} (limit ${f.limit}) in the hour from ${f.hour}`);
-  const text = `remoteSSD alert for ${where}\n\n${lines.join("\n")}\n\nDetails: GET /api/admin/metrics with the admin key. Runbook: docs/OPERATIONS.md.\n`;
+  const text = `remoteSSD alert for ${where}\n\n${lines.join("\n")}\n\nDetails: GET /api/admin/metrics with the admin key. Runbook: docs/operations.md.\n`;
   try {
     await sendEmail(env, { to: env.ALERT_EMAIL, subject: `remoteSSD alert: ${fresh.map((f) => f.name).join(", ")}`, text, html: `<pre style="font:14px monospace">${text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c])}</pre>` });
   } catch (e) {

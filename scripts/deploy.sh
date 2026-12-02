@@ -18,9 +18,9 @@
 #   STRIPE_WEBHOOK_SECRET optional: the webhook signing secret, if you have it. Without it, a webhook endpoint
 #                        is created (or, when one exists but the Worker has no secret, replaced).
 #   TEST_KEY             staging only: x-test-key returns sign-in links in the answer instead of emailing them
-#   LOG_SALT             salt of the email hashes in logs and deletion records (docs/OPERATIONS.md). Unset: a
+#   LOG_SALT             salt of the email hashes in logs and deletion records (docs/operations.md). Unset: a
 #                        random one is created on the first deploy and kept afterwards.
-#   ALERT_EMAIL          where operator alerts go (docs/OPERATIONS.md); unset keeps them in the logs only
+#   ALERT_EMAIL          where operator alerts go (docs/operations.md); unset keeps them in the logs only
 #   RELEASE_VERSION      mount version to build and publish (e.g. 0.1.0); unset skips the release step
 #   RELEASE_SIGNING_KEY  with RELEASE_VERSION: path of the release signing key (PEM, see release/sign.mjs).
 #                        Its public half must be release/release-key.pub, which install.sh, the CLI and the
