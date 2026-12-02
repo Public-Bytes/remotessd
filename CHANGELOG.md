@@ -1,6 +1,14 @@
 # Release notes
 
-## Unreleased
+## 0.2.4
+
+The CLI is at 0.2.4 and the desktop app at 0.1.1; the Python SDK stays at 0.2.2 and the mount at 0.2.1.
+
+**New release signing key.** Releases are now signed with the production ed25519 key
+(`release/release-key.pub`). `install.sh`, the CLI and the desktop app carry it and refuse releases
+signed with the earlier pre-launch key; clients that carry the earlier key need to be reinstalled once.
+`RELEASE_SIGNING_KEY` may now be the key itself (the one-line base64 body of its PEM) as well as the path
+of the PEM file, and `scripts/deploy.sh production` signs only against `release/release-key.pub`.
 
 - A whole-drive restore on a drive less than about a minute old answers `409 ETOONEW` ("this drive is too
   new to restore yet; try again in a minute") instead of `500`, and a time before the drive existed is
