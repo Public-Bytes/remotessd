@@ -7,9 +7,10 @@
 //   3. The agent: POST /api/join/poll {join_id, poll_secret} every `interval` seconds. It answers pending,
 //      denied, expired, or approved with an ordinary agent key, exactly once.
 // Everything expires 15 minutes after step 1. Only hashes of the link token, the poll secret and the IP are
-// stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard).
+// stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard). Expired
+// rows are removed by the cron (purgeExpired in src/ops.js).
 import { sha, testKeyOk } from "./account-drive.js";
-import { sendEmail, brandEmail, escapeHtml, emailGuard } from "./email.js";
+import { sendEmail, brandEmail, escapeHtml, emailGuard, refusal, sendFailure, clientIp, ipHashOf } from "./email.js";
 import { signIn } from "./signin.js";
 import JOIN_TXT from "./join.txt";
 
@@ -67,8 +68,7 @@ export async function joinApi(req, env, u, path, keyStub) {
     if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "email must be a valid email address" }, 400);
     const ag = agentName(b.agent);
     if (ag.error) return J({ errno: "EINVAL", error: ag.error }, 400);
-    const ip = req.headers.get("cf-connecting-ip") || "";
-    const ipHash = ip ? await sha("join-ip:" + ip) : null;
+    const ipHash = await ipHashOf(clientIp(req));
     const hour = now - 3600_000;
     const byEmail = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM joins WHERE email=? AND created>?").bind(email, hour).first();
     if (byEmail.n >= PER_EMAIL) {
@@ -80,18 +80,17 @@ export async function joinApi(req, env, u, path, keyStub) {
         return J({ errno: "ERATE", error: "too many sign-up requests from this network; wait and try again", retry_after: Math.ceil((byIp.first + 3600_000 - now) / 1000) }, 429);
       }
     }
-    const busy = await emailGuard(env, req, email, "joins");
-    if (busy) return J({ errno: "ERATE", error: busy, retry_after: 60 }, 429);
+    const g = await emailGuard(env, req, email, "joins");
+    if (g.status) return refusal(g);
     const id = "j_" + hexr(12), token = b64url(rand(32)), secret = b64url(rand(32)), c = code();
-    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires) VALUES(?,?,?,?,?,?,?,'pending',?,?)")
-      .bind(id, email, ag.name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL).run();
-    await db.prepare("DELETE FROM joins WHERE expires<?").bind(now - 86400_000).run();
+    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires,new_addr) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)")
+      .bind(id, email, ag.name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL, g.isNew ? 1 : 0).run();
     const link = `${publicUrl(env, u)}/join?token=${token}`;
     const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
     // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
     if (await testKeyOk(env, req)) return J({ ...res, testLink: link });
     const A = escapeHtml(ag.name);
-    await sendEmail(env, {
+    try { await sendEmail(env, {
       to: email, subject: `Approve ${ag.name.slice(0, 40)} for remoteSSD (code ${c})`,
       text: `"${ag.name}" asked for access to your remoteSSD drive for ${email}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
         `Open this link to sign in and approve or deny it:\n${link}\n\nThe link works once and expires in 15 minutes. ` +
@@ -104,7 +103,12 @@ export async function joinApi(req, env, u, path, keyStub) {
         button: "Review and approve", link,
         foot: "The link works once and expires in 15 minutes. If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.",
       }),
-    });
+    }); } catch (e) {
+      const f = sendFailure(e);
+      if (!f) throw e;
+      await db.prepare("DELETE FROM joins WHERE id=?").bind(id).run();
+      return refusal({ ...f, error: "We can't send sign-up emails right now; please try again later." });
+    }
     return J(res);
   }
 

@@ -11,6 +11,7 @@
 //   npx wrangler secret put STRIPE_SECRET_KEY           # optional: paid plans, see docs/billing.md
 //   npx wrangler secret put STRIPE_WEBHOOK_SECRET       # optional: paid plans
 //   npx wrangler secret put LOG_SALT                    # salt for the email hashes in logs (docs/operations.md)
+//   npx wrangler secret put TURNSTILE_SECRET            # Turnstile widget secret; new addresses must pass it (docs/operations.md)
 // Deploy: (cd ../web && npm ci && npm run build) && npx wrangler deploy
 // For a throwaway test deployment use wrangler.dev.jsonc instead.
 {
@@ -51,8 +52,13 @@
     "MANAGED_PAYMENTS": "on",
     // How many accounts may be created (0 = no limit). No DRIVE_CAP here: plan limits apply.
     "MAX_ACCOUNTS": "0",
-    // Emails an hour, over the whole deployment, to addresses that have no account yet (sign-up spam guard).
-    "NEW_EMAIL_HOURLY": "100",
+    // Sign-up guard (docs/operations.md, "Sign-up limits"), for emails to addresses that have no account yet:
+    // at most NEW_EMAIL_HOURLY an hour over the whole deployment (sign-in links and agent sign-ups each),
+    // and NEW_EMAIL_PER_IP_HOURLY an hour from one network (both kinds together). 0 turns a rule off.
+    "NEW_EMAIL_HOURLY": "500",
+    "NEW_EMAIL_PER_IP_HOURLY": "3",
+    // Turnstile widget sitekey (public). New addresses must pass the widget when TURNSTILE_SECRET is set.
+    "TURNSTILE_SITEKEY": "0x4AAAAAAGdI7wUoeWcSabTR",
     "DRIVES": "",
     // Alerts (docs/operations.md): where they go, and thresholds per hour (0 turns a rule off).
     "ALERT_EMAIL": "",
@@ -68,7 +74,7 @@
   // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
   "ratelimits": [
     { "name": "AUTH_RL", "namespace_id": "7301", "simple": { "limit": 20, "period": 60 } },
-    { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 5, "period": 60 } }
+    { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 20, "period": 60 } }
   ],
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["signin@remotessd.com"] }],
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }, { "name": "CLONE", "class_name": "RemotessdClone" }] },
