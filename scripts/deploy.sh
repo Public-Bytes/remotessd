@@ -55,7 +55,7 @@ case $ENVNAME in
   staging)
     APP_NAME=remotessd-staging-app; MCP_NAME=remotessd-staging-mcp; BUCKET=remotessd-staging-chunks; RBUCKET=remotessd-staging-releases
     DB=remotessd-staging-db
-    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322]'
+    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322, 7323]'
     # Cloudflare's Turnstile test pair: always passes, shows nothing. A real widget can't list workers.dev hosts.
     TURNSTILE_SITEKEY=${TURNSTILE_SITEKEY:-1x00000000000000000000BB}; TURNSTILE_SECRET=${TURNSTILE_SECRET:-1x0000000000000000000000000000000AA}
     [ -z "${STRIPE_SECRET_KEY:-}" ] || [[ $STRIPE_SECRET_KEY =~ ^(sk|rk)_test_ ]] || die "staging takes Stripe test (sandbox) keys only"

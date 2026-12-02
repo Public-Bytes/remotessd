@@ -234,8 +234,14 @@ What the model leaves out, and why that is safe:
 ## Abuse
 
 - **Wrong keys.** A malformed key is refused by the Worker. A well-formed key that the drive doesn't know
-  costs a Worker request and a Durable Object request. With the rate-limit binding `AUTH_RL`, a network
-  that sends 20 of those in a minute is refused at the Worker for a minute.
+  costs a Worker request and a Durable Object request. A key with a made-up drive id costs the same and
+  stores nothing: a drive's Durable Object creates its tables only when its account signs in for the first
+  time. A network that sends 20 wrong keys in a minute for one drive is refused that drive at the Worker
+  for a minute (429 `ERATE` with `Retry-After`); other drives from the same network keep working, so one
+  client with a revoked key doesn't lock out an office behind one address. A network that sends wrong
+  keys for 60 different drives in a minute is refused every drive for a minute. The counts are kept per
+  Worker isolate, plus the rate-limit bindings `AUTH_RL` and `AUTH_IP_RL` across a location (see
+  operations.md, "Wrong keys").
 - **Sign-in and agent sign-up emails.** Per address: 5 an hour and 5 a day of each kind. Per network:
   `EMAIL_RL` (20 a minute, every email). Addresses without an account also need a Turnstile check on the
   sign-in page (when `TURNSTILE_SECRET` is set), get at most `NEW_EMAIL_PER_IP_HOURLY` emails an hour from

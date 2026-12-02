@@ -70,11 +70,14 @@
     "ALERT_MAX_PER_DAY": "6"
   },
   // Abuse guards (docs/billing.md, "Abuse"). Rate limits are per Cloudflare location and approximate;
-  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network before it is
-  // refused at the Worker for a minute. EMAIL_RL: sign-in and agent sign-up emails per network.
+  // namespace_id must be unique on the account. AUTH_RL: requests with a wrong key per network and drive
+  // before that drive is refused to that network at the Worker for a minute. EMAIL_RL: sign-in and agent
+  // sign-up emails per network. AUTH_IP_RL: different drives a network sends wrong keys for in a minute
+  // before the whole network is refused at the Worker for a minute.
   "ratelimits": [
     { "name": "AUTH_RL", "namespace_id": "7301", "simple": { "limit": 20, "period": 60 } },
-    { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 20, "period": 60 } }
+    { "name": "EMAIL_RL", "namespace_id": "7302", "simple": { "limit": 20, "period": 60 } },
+    { "name": "AUTH_IP_RL", "namespace_id": "7303", "simple": { "limit": 60, "period": 60 } }
   ],
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["signin@remotessd.com"] }],
   "durable_objects": { "bindings": [{ "name": "DRIVE", "class_name": "RemotessdDrive" }, { "name": "CLONE", "class_name": "RemotessdClone" }] },

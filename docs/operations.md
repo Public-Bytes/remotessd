@@ -216,6 +216,40 @@ The threshold is set far above what clients do, because a mount on a fast link i
 
 A blocked client gets HTTP 429 from Cloudflare (not JSON) for 10 seconds. The mount, the CLI and the SDKs treat a 429 as a refusal, not something to retry, so the operation fails; that is why the limit sits so far above normal use. Check Security → Events in the dashboard for the rule's hits, and raise the limit if a real client ever shows up there.
 
+### Wrong keys
+
+The app Worker refuses clients that keep sending wrong keys before they wake a drive (`src/badkey.js`):
+
+| counts | limit | over the limit | shared count (optional binding) |
+|---|---|---|---|
+| wrong-key answers per network (client IP) and drive | 20 a minute | that drive is refused to that network for a minute | `AUTH_RL` |
+| different drives a network sends wrong keys for | 60 a minute | every drive is refused to that network for a minute | `AUTH_IP_RL` |
+
+Three counts decide, and any of them blocks:
+
+- Each Worker isolate counts on its own. A client that keeps its connection open (the mount, the CLI, the
+  SDKs) keeps reaching the same isolate, so this one stops a stale client quickly and costs nothing.
+- The drive's Durable Object counts the wrong keys it sees per network, in memory only (the address is never
+  stored), so it is exact even for a client that opens a new connection for every request. Past 20 in a
+  minute it refuses every key from that network, the right one included, with `429 ERATE` until the minute
+  is over, and each isolate that gets that answer refuses the network and drive itself from then on. Each
+  such request still wakes the drive until every isolate it lands on has seen the refusal.
+- The rate-limit bindings add a count shared across the Cloudflare location. It is approximate and in
+  practice lets many more requests through than its limit (measured: about 5 of 200 quick wrong-key
+  requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that is unique on
+  the account.
+
+Refusals are `429 {"errno":"ERATE","retry_after":<s>}` with a `Retry-After` header, logged as `refusal`
+events. A person refused this way usually has a client with a revoked or expired key on that drive (the
+mount, a script, an agent); other drives on the same network are unaffected. Requests with the right key
+for that drive from that network are refused too until the minute is over, so fix or stop the stale
+client.
+
+A key with a well-formed but made-up drive id reaches a Durable Object that has never been created. It
+answers `401 EAUTH` ("unknown key", the same as a wrong key for a real drive) and stores nothing: a drive's
+tables are created only by its first sign-in (or, on a dev deployment, by the dev key). Durable Objects
+that earlier versions created this way hold only empty tables; they cost a few KB each and can be left.
+
 ## Backups
 
 What holds data, and how it is protected:

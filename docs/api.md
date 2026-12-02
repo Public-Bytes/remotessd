@@ -50,7 +50,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 | HTTP | errno | Meaning |
 | --- | --- | --- |
 | 400 | `EINVAL`, `EISDIR`, `ENOTDIR` | Bad request, a file operation on a folder, or a folder operation on a file. |
-| 401 | `EAUTH` | Missing, wrong, turned-off or expired key. |
+| 401 | `EAUTH` | Missing, wrong, turned-off or expired key, or a key for a drive that doesn't exist. |
 | 403 | `EACCES`, `EROFS` | Outside the key's folder, or a write with a read-only key. |
 | 404 | `ENOENT` | The path, or a folder it needs, doesn't exist. |
 | 409 | `ECONFLICT` | Safe write or safe delete refused: the file is at another version. The body has `"version": <current>`. |
@@ -58,6 +58,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 | 409 | `ENOTEMPTY` | rmdir or move onto a folder that isn't empty. |
 | 416 | `ERANGE` | The range starts past the end of the file. |
 | 429 | `EQUOTA` | The drive's request limit is reached. |
+| 429 | `ERATE` | Too many wrong keys from your network: 20 in a minute for one drive refuses that drive to your network for a minute, the right key included; wrong keys for about 60 different drives in a minute refuse every drive. Other drives, and other networks, keep working in the first case. A client still sending a revoked or expired key is the usual cause. The answer has a `Retry-After` header and `retry_after` (seconds, at most 60); fix the key, then retry after that. |
 | 500 | `EIO` | Server error. Reads are safe to retry. For a write that failed with 5xx, `stat` the file before you retry. |
 
 **Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save 7 to 9 (about 13 with its old version moved to R2 and expired later), a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in billing.md. Change feed messages are free.

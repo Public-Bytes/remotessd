@@ -4,8 +4,8 @@
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, releasesBucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,
 // and for the app optionally driveCap, maxAccounts, newEmailHourly, newEmailPerIpHourly, alertEmail,
-// rateLimitIds [auth, email], and for both turnstileSiteKey (else the template's, which only works on the
-// production hostnames).
+// rateLimitIds [auth, email, auth per network], and for both turnstileSiteKey (else the template's, which only
+// works on the production hostnames).
 // The app keeps the template's entry (src/ops.js), cron trigger and alert thresholds.
 import { readFileSync, writeFileSync } from "node:fs";
 
