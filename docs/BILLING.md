@@ -53,17 +53,18 @@ one run of every operation type, read from the `_cost` of each answer):
 | `tree` of 100 entries | 1.5 | 237 / 0 | 0 / 0 |
 | `readmany` of 100 files | 1.3 | 100 / 0 | 0 / 0 |
 | `search` (name or content) | 1 per 500 entries scanned | about 1 per entry | 0 / 0 |
-| Small save over an existing file (kept in history) | 7 | 10 / 3 | 0 / 0 |
-| Later, moving that old version to R2 | about 6 (2 for 256 bytes or less; 0 when the content was already packed) | 3 written (1; 0) | shared packs |
+| Small save over an existing file of more than 256 bytes (kept in history) | 9 | 10 / 4 | 0 / 0 |
+| Small save over an existing file of 256 bytes or less | 7 | 10 / 3 | 0 / 0 |
+| Later, moving that old version to R2 (more than 256 bytes, not packed yet) | about 2 | 1 written, plus 4 per pack | 1 per pack (at least 256 KB, or an hour of saves) |
 | 30 days later, expiring it | 2 | 1 written | |
 | Small save, new file | 9 | 5 / 4 | 0 / 0 |
 | Small save, new file in 3 new folders | 27 | 12 / 13 | 0 / 0 |
 | `batch` of 100 new small files in one folder | 608 (6 each) | 402 / 303 | 0 / 0 |
-| `batch` of 100 overwrites | 603 (6 each) | 1,000 / 300 | 0 / 0 |
+| `batch` of 100 overwrites (1 KB files; 100-byte files) | 806 (8 each; 610, 6 each) | 1,400 / 400 (1,300 / 300) | 0 / 0 |
 | `mkdir` | 9 | 5 / 4 | 0 / 0 |
 | `mv` of a file (to another folder; 9 within one) | 11 | 7 / 5 | 0 / 0 |
 | `mv` of a folder of 100 files | 1,010 (6 per entry, plus 4 per old version moved with it) | 508 / 504 | 0 / 0 |
-| `rm` of a file | 13 to 15 | 13 / 6 | 0 / 0 |
+| `rm` of a small file (more than 256 bytes; 256 or less) | 15 (13) | 15 / 7 (14 / 6) | 0 / 0 |
 | `undelete` | 9 | 11 / 4 | 0 / 0 |
 | `read` of a big file | 1 + 1 per chunk it spans | 1 / 0 | 0 / 1 per chunk |
 | `GET chunk` | 2 | 0 / 0 | 0 / 1 |
@@ -92,7 +93,16 @@ billing calls. Over the monthly limit, `/api` calls with a key still work, up to
 
 Writes are the expensive part: a SQLite row written costs as much as two whole requests, so the drive
 writes as few as it can. A save over an existing file writes 3 rows: the file's row, and the old version's
-row and its entry in the history index. A new file writes 4: its row, its entries in the path and folder
+row and its entry in the history index. When the old content is a small file of more than 256 bytes,
+a fourth row holds its bytes until they move to R2; that move then deletes this one row and writes no
+other row of its own (each pack writes one row listing where its versions are, its chunk record and one
+row of content hashes for deduplication). A version written into the history index once and never
+rewritten is what makes the move cheap: before, the move rewrote the version row and its index entry
+(3 rows), so a save with its later move wrote 6 rows; now it writes 5 (4 and 1). An old version of 256
+bytes or less keeps its bytes in its row until it expires, because holding 256 bytes in SQLite for 30
+days costs far less than the row written to move them; a save with its history then writes 3 rows in
+all, not 4. Packs of old versions wait for 256 KB of them or for an hour, so a drive with few saves
+pays one R2 write an hour at most, not one per minute. A new file writes 4: its row, its entries in the path and folder
 indexes, and the folder's modification time (in a `batch`, once per folder). The totals of stored bytes
 and of the hot set are kept in memory and written with the usage, ids are handed out by the drive in
 blocks rather than by SQLite's `AUTOINCREMENT` (which rewrites a counter row on every insert), and no
@@ -105,14 +115,15 @@ deployment):
 
 | Operation | Rows written before | after | Operations before | after |
 | --- | --- | --- | --- | --- |
-| Small save over an existing file | 10 | 3 | 21 | 7 |
+| Small save over an existing file (more than 256 bytes; 256 or less) | 10 | 4 (3) | 21 | 9 (7) |
 | Small save, new file | 9 | 4 | 19 | 9 |
-| `batch` item, new file / overwrite | 9 / 10 | 3 / 3 | 18 / 20 | 6 / 6 |
+| `batch` item, new file / overwrite | 9 / 10 | 3 / 4 (3) | 18 / 20 | 6 / 8 (6) |
 | `mkdir` | 6 | 4 | 13 | 9 |
 | `mv` of a file to another folder | 6 | 5 | 13 | 11 |
 | `mv` of a folder, per entry | 6 | 3 | 12 | 6 |
-| `rm` of a file | 14 | 6 | 29 | 13 |
-| Moving an old version to R2 | 5 | 3 (1) | about 10 | about 6 (2) |
+| `rm` of a file | 14 | 7 (6) | 29 | 15 (13) |
+| Moving an old version to R2 | 5 | 1 (none for 256 bytes or less) | about 10 | about 2 (0) |
+| Small save with its later move and expiry (more than 256 bytes; 256 or less) | 16 | 6 (4) | about 33 | about 13 (9) |
 | Packing a cold small file | about 6 | 1 to 4 | about 22 | about 9 |
 | Uploading a real `node_modules` (21,693 files up to 64 KB, 2,024 folders) in `batch` requests | | | 415,000 | 148,000 |
 
@@ -173,6 +184,9 @@ current slice (20 seconds of work at most past the limit).
 Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
 Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
 holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
+Bytes of old versions kept in SQLite (waiting for a pack, or of 256 bytes or less) and the content
+hashes of a day's packs count toward the drive's SQLite size like any metadata, so they are inside the
+SQLite line above, which is charged at the plan's full limit.
 
 ### What a plan gets you
 
@@ -181,7 +195,7 @@ nothing; every other request costs about 1 operation unless it writes.
 
 | | Free (1M operations) | Personal (10M) | Team (20M per seat) |
 | --- | --- | --- | --- |
-| Small saves over existing files, with their history (about 15 each: 7 now, 6 when the old version moves to R2, 2 when it expires) | about 65,000 | about 650,000 | about 1.3 million |
+| Small saves over existing files, with their history (about 13 each: 9 now, 2 when the old version moves to R2, 2 when it expires; 9 for files of 256 bytes or less) | about 75,000 (110,000) | about 750,000 (1.1 million) | about 1.5 million (2.2 million) |
 | Clean installs of a 22,000-file project (`node_modules` of 626 MB; about 160,000 each: 148,000 measured for the small files and folders, 13,000 for 560 MB of big files) | about 6 | about 60 | about 120 |
 | Clones of a 70,000-file repository (estimated at about 440,000 each: 6.2 per entry as measured above, plus about 100 MB of git pack files) | about 2 | about 22 | about 45 |
 | Server-side clones of microsoft/TypeScript at depth 1 (69,719 files; 430,675 operations each, measured above) | about 2 | about 23 | about 46 |

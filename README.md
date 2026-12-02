@@ -157,7 +157,7 @@ The other tests run against a deployed drive (see below) and are configured with
 | `node mcp/test/oauth-test.mjs` | `MCP_URL`, `DRIVE_URL`, `DRIVE_WORKER` (a dev-mode drive) |
 | `node do-proto/test-accounts.mjs` | `BASE`, `TAIL`, `ADMIN_KEY`, `DRIVE_KEY` (dev mode) |
 | `node do-proto/test-ops.mjs` | `BASE`, `TEST_KEY` |
-| `node do-proto/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment |
+| `node do-proto/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment; for the history packing parts a short `OFFLOAD_DELAY_MS` and `PACK_WAIT_MS` (and a small `HOT_BYTES` for the dedupe-across-packers part) |
 | `node do-proto/test-metering.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), `ADMIN_KEY`, `TEST_KEY` |
 | `node do-proto/test-capacity.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), with a small `HOT_BYTES` and `OFFLOAD_DELAY_MS` on the deployment |
 | `node do-proto/test-clone.mjs` | `DRIVE_URL`, `DRIVE_KEY`; optionally `REPO` |

@@ -82,7 +82,7 @@ if (process.env.GUARD) {
 
 // ---- files whose history and merges are checked once they are packed (written first, so coldest) ----
 const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
-const mp = lines(30);
+const mp = lines(40);
 const m1 = (await put("/m/merge.md", mp)).j.version;
 const m2 = (await put("/m/merge.md", mp.replace("line 2\n", "line 2 top\n"), { base: m1 })).j.version;
 await put("/m/ver.txt", "version one\n");

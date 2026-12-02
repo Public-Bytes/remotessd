@@ -2,7 +2,9 @@
 // Usage: BASE=https://... TEST_KEY=... [DEV_KEY=...] [RETENTION_MS=...] node test-versions.mjs
 // The cleanup part runs only with DEV_KEY (the deployment's dev KEY) and a short VERSION_RETENTION_MS on the
 // deployment (RETENTION_MS here, at most 10 minutes); it waits for the retention to pass.
-// The part on old small-file versions moved to R2 needs DEV_KEY and a short OFFLOAD_DELAY_MS (a few seconds).
+// The part on old small-file versions moved to R2 needs DEV_KEY, a short OFFLOAD_DELAY_MS (a few seconds) and
+// a short PACK_WAIT_MS (e.g. 15000). The check that both packers store identical content once runs when the
+// deployment has a small HOT_BYTES (e.g. 200000), so current files are packed too.
 // The SQLite soft limit is checked by test-capacity.mjs (GUARD=1).
 import { createHash } from "node:crypto";
 
@@ -37,7 +39,16 @@ const dk = (op, q = {}, init = {}) => http(init.method || "GET", `/d/${drive}/${
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const blob = (seed, n) => { const b = Buffer.alloc(n); let x = seed; for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; b[i] = x >>> 24; } return b; };
 // Waits until the alarm has moved every old inline version out of SQLite.
-const offloaded = async () => { for (let i = 0; i < 40; i++) { const s = (await dk("stats")).j; if (s.versionsInSqlite === 0) return s; await sleep(2000); } return (await dk("stats")).j; };
+const offloaded = async (x = { dk }) => { for (let i = 0; i < 40; i++) { const s = (await x.dk("stats")).j; if (s.versionsInSqlite === 0) return s; await sleep(2000); } return (await x.dk("stats")).j; };
+// A drive of its own (a new account): its key and its dev-key ops.
+async function fresh(tag) {
+  const em = `versions-${tag}-${Date.now().toString(36)}@example.com`;
+  const l = (await http("POST", "/api/auth/request", { body: { email: em }, headers: { "x-test-key": TEST_KEY } })).j.testLink;
+  const s = (await http("POST", "/api/auth/verify", { body: { token: new URL(l).searchParams.get("token") } })).j.session;
+  const key = (await http("POST", "/api/keys", { key: s, body: { name: tag } })).j.key;
+  const dr = (await http("GET", "/api/me", { key: s })).j.drive;
+  return { key, dk: (op, q = {}, init = {}) => http(init.method || "GET", `/d/${dr}/${op}?` + new URLSearchParams(q), { headers: { "x-key": DEV_KEY }, ...init }) };
+}
 
 // ---- merging (ordinary saves that started from an older version: base=N) ----
 const lines = (n, f = (i) => `line ${i}`) => Array.from({ length: n }, (_, i) => f(i + 1)).join("\n") + "\n";
@@ -136,9 +147,10 @@ ok(r.status === 409, "restore with a stale ifVersion is refused", r.j);
 const vd = (await usage(S)).ops - u0, cs = Object.fromEntries(costs.map(([k, c]) => [k, c && c.ops]));
 const own = costs.reduce((t, [, c]) => t + (c ? c.ops : Infinity), 0);
 // Reads, the listing and a refused restore cost one operation (plus a little for rows read, or the drive's
-// background work charged with them); a restore adds two per SQLite row it writes. The usage counter also
-// counts its own calls and any background work, so it is at least the sum.
-const one = (k) => cs[k] >= 1 && cs[k] < 1.5 || cs[k] >= 1 && costs.find(([n]) => n === k)[1].alarms > 0;
+// background work charged with them: an alarm run, or rows that packing wrote while the request waited);
+// a restore adds two per SQLite row it writes. The usage counter also counts its own calls and any
+// background work, so it is at least the sum.
+const one = (k) => { const c = costs.find(([n]) => n === k)[1]; return cs[k] >= 1 && cs[k] < 1.5 || cs[k] >= 1 && (c.alarms > 0 || c.rowsWritten > 1); };
 ok(["read old", "read", "versions", "stale revert"].every(one) && cs.revert > 3 && cs.revert < 20 && own < 30 && vd >= Math.floor(own),
   "version reads, lists and restores are metered by what they cost (5 requests)", { cs, own, vd });
 
@@ -222,7 +234,7 @@ if (DEV_KEY) {
   ok((await d(A, "chunk", { k: packKey })).status === 200, "its pack is in R2 under the drive's chunk prefix");
   r = await d(A, "revert", { path: "/small/f0.bin", vid: oldest.vid }, { method: "POST" });
   ok(r.status === 200 && r.j.inline === true && (await d(A, "read", { path: "/small/f0.bin" })).b.equals(blob(0, SZ)), "restoring a moved version brings back its bytes as an inline file", r.j);
-  const mp = lines(30);
+  const mp = lines(40); // over 256 bytes: smaller old versions keep their bytes in SQLite
   const m1 = (await put(A, "/small/merge.md", mp)).j.version;
   await put(A, "/small/merge.md", mp.replace("line 2\n", "line 2 top\n"), { base: m1 });
   await offloaded();
@@ -235,16 +247,72 @@ if (DEV_KEY) {
   await offloaded();
   r = await d(A, "undelete", { path: "/small/del.txt" }, { method: "POST" });
   ok(r.status === 200 && (await cat(A, "/small/del.txt")) === "keep me\n", "undelete of a file whose content was moved to R2", r.j);
-  // Identical content is stored once: 40 files whose replaced versions are all the same bytes.
+  // A light user's old versions wait in SQLite until PACK_MIN bytes are waiting or the oldest has waited
+  // PACK_WAIT, so tiny saves don't each cost an R2 write.
+  const W = await fresh("wait");
+  const kb = (c) => c.repeat(1000) + "\n";
+  await put(W.key, "/w.txt", kb("1")); await put(W.key, "/w.txt", kb("2")); await put(W.key, "/w.txt", kb("3"));
+  let ws = (await W.dk("stats")).j;
+  await sleep(Math.min(8000, ws.packWait / 2));
+  ws = (await W.dk("stats")).j;
+  ok(ws.versionsInSqlite === 2 && ws.r2Puts === 0, "two small old versions wait in SQLite (no pack yet)", ws);
+  if (ws.packWait <= 60_000) {
+    const t0 = Date.now(); ws = await offloaded(W);
+    ok(ws.versionsInSqlite === 0 && ws.r2Puts === 1, `after PACK_WAIT they are packed together, in one R2 write (${Math.round((Date.now() - t0) / 1000)} s later)`, ws);
+    ok((await cat(W.key, "/w.txt", { version: 1 })) === kb("1") && (await cat(W.key, "/w.txt", { version: 2 })) === kb("2"), "both read back from the pack");
+  }
+  // An old version of up to 256 bytes keeps its bytes in SQLite and is never packed.
+  await put(W.key, "/tiny.txt", "one\n"); await put(W.key, "/tiny.txt", "two\n");
+  const tv = (await d(W.key, "read", { path: "/tiny.txt", version: 1 }));
+  ok(tv.b.toString() === "one\n" && !JSON.parse(tv.h.get("x-meta")).pack && (await W.dk("stats")).j.versionsInSqlite === 0, "a tiny old version stays in its row (nothing waits to be packed)");
+  // Identical content is stored once: 40 files whose replaced versions are all the same bytes. On a drive of
+  // its own, so R2 writes for other cold files (hot-set packing on a deployment with a small HOT_BYTES)
+  // don't count here.
+  const X = await fresh("dup");
   const same = blob(77, SZ);
-  for (let i = 0; i < 40; i++) await put(A, `/dup/f${i}.bin`, same);
-  st = (await dk("stats")).j; const putBytes0 = st.r2PutBytes;
-  for (let i = 0; i < 40; i++) await put(A, `/dup/f${i}.bin`, `new ${i}\n`);
-  st = await offloaded();
-  ok(st.r2PutBytes - putBytes0 <= SZ, "40 identical old versions take one copy in R2", { put: st.r2PutBytes - putBytes0 });
+  for (let i = 0; i < 40; i++) await put(X.key, `/dup/f${i}.bin`, same);
+  st = (await X.dk("stats")).j; const putBytes0 = st.r2PutBytes;
+  for (let i = 0; i < 40; i++) await put(X.key, `/dup/f${i}.bin`, `new ${i}\n`);
+  st = await offloaded(X);
+  ok(st.r2PutBytes - putBytes0 <= SZ, "40 identical old versions take one copy in R2", { put: st.r2PutBytes - putBytes0, st });
   const pk = new Set();
-  for (const i of [0, 17, 39]) { const v = (await d(A, "versions", { path: `/dup/f${i}.bin` })).j.versions[0]; const x = await d(A, "read", { path: `/dup/f${i}.bin`, vid: v.vid }); pk.add(JSON.parse(x.h.get("x-meta")).pack); ok(x.b.equals(same), `dup file ${i}'s old version reads back`); }
-  ok(pk.size === 1, "they point into the same pack", [...pk]);
+  for (let i = 0; i < 40; i++) { const v = (await d(X.key, "versions", { path: `/dup/f${i}.bin` })).j.versions[0]; const x = await d(X.key, "read", { path: `/dup/f${i}.bin`, vid: v.vid }); pk.add(JSON.parse(x.h.get("x-meta")).pack); if (i % 13 === 0) ok(x.b.equals(same), `dup file ${i}'s old version reads back`); }
+  ok(pk.size === 1, "all 40 point into the same pack", [...pk]);
+  // Both packers, both orders, with the drive's in-memory list of recent packs dropped in between (as after a
+  // restart): content packed by one packer is found by the other. Needs hot-set packing (a small HOT_BYTES).
+  if (st.hotLimit < 10e6) {
+    const packOf = async (k, path, q = {}) => JSON.parse((await d(k, "read", { path, ...q })).h.get("x-meta")).pack || null;
+    // The hot set is packed down to 90% of its budget, so some of the files stay; returns the packs of the
+    // packed ones once at least half are.
+    const waitPacked = async (k, paths) => { let p = []; for (let t = 0; t < 60; t++) { p = (await Promise.all(paths.map((x) => packOf(k, x)))).filter(Boolean); if (p.length >= paths.length / 2) return p; await sleep(2000); } return p; };
+    // Current files first: 20 files of A are packed by the hot set, then a version of A is packed.
+    const Y = await fresh("order1"), A1 = blob(101, SZ);
+    for (let i = 0; i < 20; i++) await put(Y.key, `/o/f${i}.bin`, A1);
+    const fp = await waitPacked(Y.key, Array.from({ length: 20 }, (_, i) => `/o/f${i}.bin`));
+    ok(fp.length >= 10 && fp.every((x) => x === fp[0]), "hot-set packing stores identical files once", fp);
+    const y0 = (await Y.dk("cleanup", { forget: 1 })).j;
+    let y1 = (await Y.dk("stats")).j.r2PutBytes;
+    await put(Y.key, "/o/g.bin", A1); await put(Y.key, "/o/g.bin", "other\n");
+    await Y.dk("cleanup");
+    const gv = (await d(Y.key, "versions", { path: "/o/g.bin" })).j.versions[0];
+    const gp = await packOf(Y.key, "/o/g.bin", { vid: gv.vid });
+    let y2 = (await Y.dk("stats")).j.r2PutBytes;
+    ok(gp === fp[0] && y2 - y1 < 1000, "a version with the same bytes, packed after a restart, points into the hot-set pack", { gp, fp: fp[0], put: y2 - y1, y0 });
+    // Versions first: 20 versions of B are packed, then 20 current files of B are packed by the hot set.
+    const Z = await fresh("order2"), B1 = blob(202, SZ);
+    for (let i = 0; i < 20; i++) { await put(Z.key, `/o/v${i}.bin`, B1); await put(Z.key, `/o/v${i}.bin`, `v${i}\n`); }
+    await Z.dk("cleanup");
+    const vp = new Set();
+    for (let i = 0; i < 20; i += 7) { const v = (await d(Z.key, "versions", { path: `/o/v${i}.bin` })).j.versions[0]; vp.add(await packOf(Z.key, `/o/v${i}.bin`, { vid: v.vid })); }
+    await Z.dk("cleanup", { forget: 1 });
+    const z1 = (await Z.dk("stats")).j.r2PutBytes;
+    for (let i = 0; i < 20; i++) await put(Z.key, `/o/c${i}.bin`, B1);
+    const cp = await waitPacked(Z.key, Array.from({ length: 20 }, (_, i) => `/o/c${i}.bin`));
+    const z2 = (await Z.dk("stats")).j.r2PutBytes;
+    ok(vp.size === 1 && cp.length >= 10 && cp.every((x) => x === [...vp][0]), "current files with the bytes of a packed version, packed after a restart, point into the version pack", { vp: [...vp], cp });
+    ok(z2 - z1 < 1000, "and add no copy to R2", { put: z2 - z1 });
+    ok((await d(Z.key, "readmany", {}, { method: "POST", body: { paths: ["/o/c0.bin", "/o/c19.bin"] } })).status === 200 && (await d(Z.key, "read", { path: "/o/c0.bin" })).b.equals(B1), "the packed current files read back");
+  } else console.log("SKIP dedupe across packers (needs a small HOT_BYTES)");
 } else console.log("SKIP moving old versions to R2 (set DEV_KEY)");
 
 // ---- cleanup (short retention on a test deployment) ----

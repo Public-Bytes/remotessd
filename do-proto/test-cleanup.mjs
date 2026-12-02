@@ -19,7 +19,9 @@ let versions = Array.from({ length: N }, (_, i) => ({ vid: i + 1, bytes: 10, chu
 const fake = {
   retention: 86400_000, grace: 86400_000, sweepDelay: 600_000, env: {}, billedTotal: 0,
   q(sql, ...a) {
-    if (sql.startsWith("SELECT vid,bytes,chunks,ended FROM versions")) return versions.slice(0, a[0]);
+    if (sql.startsWith("SELECT vid,bytes,chunks,ended")) return versions.slice(0, a[0]);
+    if (sql.startsWith("SELECT MIN(vid) AS m FROM versions")) return [{ m: versions.length ? versions[0].vid : null }];
+    if (sql.startsWith("DELETE FROM vrefs") || sql.startsWith("DELETE FROM packs")) return [];
     if (sql.startsWith("DELETE FROM versions WHERE vid=?")) { versions = versions.filter((v) => v.vid !== a[0]); return []; }
     if (sql.startsWith("SELECT key FROM chunks")) return [];
     throw new Error("unexpected statement: " + sql);
@@ -28,6 +30,8 @@ const fake = {
   meterOf() { return 0; },
   setMeter() {},
   mark() {},
+  pendingOldest() {},
+  vpend: 0,
 };
 
 const seen = [];
@@ -48,6 +52,42 @@ ok(a.expired + b.expired === N && fake.billedTotal === -N * 10, `two runs togeth
 versions = [{ vid: 1, bytes: 5, chunks: "[]", ended: now - 1000 }];
 const c = await RemotessdDrive.prototype.cleanup.call(fake);
 ok(c.expired === 0 && versions.length === 1, "a version inside the retention window is kept");
+
+// Step 2, the scan for used chunks, yields between slices. A chunk that a commit starts using in a row the
+// scan has already passed (while the row that used it before, not scanned yet, changes) must stay live.
+async function markRun(report) {
+  const K = "d/c/" + "k".repeat(64), old = now - 2 * 86400_000;
+  const files = Array.from({ length: 12000 }, (_, i) => ({ i: i + 1, inline: 0, chunks: JSON.stringify([["d/c/f" + i, 10]]) }));
+  files[8999].chunks = JSON.stringify([[K, 10]]);
+  const chunks = [{ key: K, at: old }, ...files.map((f) => ({ key: JSON.parse(f.chunks)[0][0], at: old })), { key: "d/c/unused", at: old }];
+  const marked = new Set();
+  let slices = 0;
+  const d = Object.assign(Object.create(RemotessdDrive.prototype), {
+    retention: 86400_000, grace: 86400_000, sweepDelay: 600_000, env: {}, vpend: 0, gcScan: null,
+    q(sql, ...a) {
+      if (sql.startsWith("SELECT vid,bytes,chunks,ended")) return [];
+      if (sql.startsWith("SELECT id AS i,inline,chunks FROM files")) { slices++; return files.filter((f) => f.i > a[0] && f.chunks !== "[]").slice(0, a[1]); }
+      if (sql.startsWith("SELECT vid AS i")) return [];
+      if (sql.startsWith("SELECT refs FROM vrefs")) return [];
+      if (sql.startsWith("SELECT key,at FROM chunks WHERE dead=0")) return chunks;
+      if (sql.startsWith("UPDATE chunks SET dead=1")) { marked.add(a[1]); return []; }
+      if (sql.startsWith("DELETE FROM packs") || sql.startsWith("SELECT key FROM chunks WHERE dead=1")) return [];
+      throw new Error("unexpected statement: " + sql);
+    },
+    billed() {}, meterOf: (k) => (k === "gc" ? 1 : 0), setMeter() {}, mark() {}, pendingOldest() {},
+  });
+  // A commit that lands after the first slice: file 5 (scanned) now lists K, file 9000 (not scanned) no longer.
+  let moved = false;
+  const t = setInterval(() => { if (!moved && slices === 1) { moved = true; files[4].chunks = JSON.stringify([[K, 10]]); files[8999].chunks = "[]"; if (report) d.gcRef([K]); } }, 0);
+  await d.cleanup();
+  clearInterval(t);
+  return { moved, slices, marked };
+}
+let m = await markRun(true);
+ok(m.moved && m.slices >= 3 && !m.marked.has(K0()) && m.marked.has("d/c/unused") && m.marked.size === 1, `the used-chunk scan yields (${m.slices} slices) and a chunk a commit started using meanwhile stays live`);
+m = await markRun(false);
+ok(m.marked.has(K0()), "without that report the same chunk would be marked (the check above is not vacuous)");
+function K0() { return "d/c/" + "k".repeat(64); }
 
 console.log(fails ? `${fails} failed` : "all passed");
 process.exit(fails ? 1 : 0);

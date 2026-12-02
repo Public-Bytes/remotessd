@@ -901,6 +901,7 @@ export function cloneInternal(d, name, a, W) {
       const c = d.q("SELECT dead FROM chunks WHERE key=?", key)[0];
       if (!c || c.dead) { charge(); return err(409, "EMISSING", "the clone took too long: some of its stored data was cleaned up; start it again"); }
     }
+    d.gcRef(want);
     const now = Date.now();
     let added = 0, hot = 0;
     d.ctx.storage.transactionSync(() => {

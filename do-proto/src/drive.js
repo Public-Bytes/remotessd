@@ -61,6 +61,9 @@ const EXPIRE_SLICE = 250; // expired versions deleted between two chances for wa
 const OFFLOAD_DELAY = 60_000; // an inline version is moved to R2 about this long after it stops being current; env OFFLOAD_DELAY_MS
 const PACK_BYTES = 4 * 1024 * 1024; // most bytes in one pack of old inline versions
 const PACK_ROWS = 1000; // most versions in one pack
+const PACK_MIN = 256 * 1024; // old versions wait in SQLite until this many bytes are pending (env PACK_MIN_BYTES)
+const PACK_WAIT = 3600_000; // or until the oldest has waited this long (env PACK_WAIT_MS), so a light user doesn't pay an R2 write per tiny pack
+const PACKED_MAX = 10000; // content hashes of recent packs kept in memory for dedupe
 const PACK_DEDUP_AGE = DAY; // a new version may point into an existing pack only if that pack is younger (bounds how long a pack outlives its own versions)
 const SQLITE_SOFT_MAX = 8e9; // new entries are refused above this many bytes of SQLite metadata (SQLite minus the hot set; the hard limit is 10 GB); env SQLITE_SOFT_MAX
 const SQLITE_TOTAL_MAX = 9.5e9; // and above this many bytes of SQLite in all (a hot set not packed yet); env SQLITE_TOTAL_MAX
@@ -74,7 +77,8 @@ const PACK_ROUNDS = 2; // packs written per offload call (the alarm comes back a
 const APPLY_SLICE = 100; // rows switched to their pack between two chances for waiting requests to run
 const SCAN_SLICE = 5; // steps of the hot-set clock between two chances for waiting requests to run
 const SCAN_STEPS = 10; // most steps of the hot-set clock per offload call (it walks on at the next one)
-const INPLACE_MAX = 256; // a value this small is replaced by its pack reference in place (see offloadNow())
+const MARK_SLICE = 5000; // rows the cleanup's scan for used chunks reads between two chances for waiting requests to run
+const INPLACE_MAX = 256; // a value this small is replaced by its pack reference in place (see packFiles()), and an old version this small keeps its bytes (see archive())
 // sqlite_sequence holds this for files and versions, so an insert that gives its own id doesn't write it.
 const SEQ_MAX = "9223372036854775807";
 const PACK_GAP = 256 * 1024; // ranges of one pack less than this apart are read with one R2 request
@@ -130,6 +134,8 @@ export class RemotessdDrive extends DurableObject {
     this.cleanupEvery = Number(env.CLEANUP_EVERY_MS) || CLEANUP_EVERY;
     this.capTotal = Number(env.CAP_TOTAL) || Number(env.CAP) || CAP_DEFAULT;
     this.offloadDelay = Number(env.OFFLOAD_DELAY_MS) || OFFLOAD_DELAY;
+    this.packMin = env.PACK_MIN_BYTES != null && env.PACK_MIN_BYTES !== "" ? Number(env.PACK_MIN_BYTES) : PACK_MIN;
+    this.packWait = Number(env.PACK_WAIT_MS) || PACK_WAIT;
     this.sqliteMax = Number(env.SQLITE_SOFT_MAX) || SQLITE_SOFT_MAX;
     this.sqliteTotal = Number(env.SQLITE_TOTAL_MAX) || SQLITE_TOTAL_MAX;
     this.hotMax = env.HOT_BYTES != null && env.HOT_BYTES !== "" ? Number(env.HOT_BYTES) : HOT_BYTES;
@@ -146,7 +152,10 @@ export class RemotessdDrive extends DurableObject {
         hash TEXT, inline INTEGER NOT NULL DEFAULT 0, data BLOB, mtime INTEGER NOT NULL, saved INTEGER NOT NULL, ended INTEGER NOT NULL,
         by TEXT, cid TEXT, how TEXT, bytes INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS versions_path ON versions(path, vid);
-      CREATE TABLE IF NOT EXISTS conf(k TEXT PRIMARY KEY, v TEXT);`);
+      CREATE TABLE IF NOT EXISTS conf(k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE IF NOT EXISTS vdata(vid INTEGER PRIMARY KEY, data BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS vrefs(hi INTEGER PRIMARY KEY, refs TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS packs(id INTEGER PRIMARY KEY, key TEXT NOT NULL, at INTEGER NOT NULL, hashes TEXT NOT NULL);`);
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
     const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
@@ -157,7 +166,7 @@ export class RemotessdDrive extends DurableObject {
     for (const c of ["by", "cid", "how"]) if (!cols.includes(c)) this.sql.exec(`ALTER TABLE files ADD COLUMN ${c} TEXT`);
     // used: last write or (at most hourly) read, which orders the hot set.
     if (!cols.includes("used")) this.sql.exec("ALTER TABLE files ADD COLUMN used INTEGER NOT NULL DEFAULT 0");
-    if (!this.sql.exec("SELECT 1 FROM conf WHERE k='schema' AND v='3'").toArray().length) this.ctx.storage.transactionSync(() => this.migrate());
+    if (!this.sql.exec("SELECT 1 FROM conf WHERE k='schema' AND v='4'").toArray().length) this.ctx.storage.transactionSync(() => this.migrate());
     // at: when the chunk was last stored or asked for; dead: marked unused, to be deleted from R2.
     const ccols = this.sql.exec("PRAGMA table_info(chunks)").toArray().map((c) => c.name);
     if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
@@ -185,6 +194,12 @@ export class RemotessdDrive extends DurableObject {
   // - The hot set is no longer ordered by an index on files.used, which every save rewrote; packFiles() walks
   //   the files in id order instead, like a clock.
   // - Ids and version ids are handed out by the drive (newId()), so inserts don't rewrite sqlite_sequence.
+  // Schema 4 makes moving an old version to R2 cost one row instead of three. A version row never holds bytes:
+  // the bytes of an old small version wait in vdata (a table with no index, so a row costs 1 to write and 1
+  // to delete), and once packed, the version's pack reference goes into one vrefs row per pack (keyed by
+  // the pack's highest vid) instead of into the version row, which an index entry makes costly to rewrite.
+  // packs keeps the content hashes of recent packs, so identical content is stored once even after the
+  // object restarts and its in-memory list of recent packs is gone.
   migrate() {
     const one = (s, ...a) => this.sql.exec(s, ...a).toArray()[0] || {};
     const set = (k, v) => this.sql.exec("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, v);
@@ -202,18 +217,32 @@ export class RemotessdDrive extends DurableObject {
     this.sql.exec(`DROP TRIGGER IF EXISTS files_hot_i; DROP TRIGGER IF EXISTS files_hot_d; DROP TRIGGER IF EXISTS files_hot_u;
       DROP INDEX IF EXISTS files_cold; DROP INDEX IF EXISTS files_parent; DROP INDEX IF EXISTS versions_ended; DROP INDEX IF EXISTS versions_inline;
       DROP INDEX IF EXISTS versions_packed;`);
-    this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('schema','3')");
+    // Schema 4: bytes of old versions waiting for a pack live in vdata, not in the version row (see archive()).
+    this.sql.exec("INSERT OR IGNORE INTO vdata(vid,data) SELECT vid,data FROM versions WHERE data IS NOT NULL AND inline=1 AND chunks='[]' AND length(data)>0");
+    this.sql.exec("UPDATE versions SET data=NULL WHERE data IS NOT NULL");
+    this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('schema','4')");
   }
   loadCounters() {
     const m = Object.fromEntries(this.sql.exec("SELECT k,v FROM meter WHERE k IN ('hot','idnext','vidnext','offvid')").toArray().map((r) => [r.k, r.v]));
     this.countsLost = !(m.hot >= 0);
     this.hot = this.countsLost ? this.sql.exec("SELECT COALESCE(SUM(length(data)),0) AS n FROM files WHERE data IS NOT NULL AND kind='f'").toArray()[0].n : m.hot;
     this.countsDirty = this.countsLost; // written at the next flush
-    this.offvid = m.offvid || 0;
+    this.pendingLoad();
     // Every id below the reserved mark may have been handed out before a restart.
     const mark = (k, t, c) => Number.isSafeInteger(m[k]) && m[k] > 0 ? m[k] : (this.sql.exec(`SELECT MAX(${c}) AS m FROM ${t}`).toArray()[0].m || 0) + ID_BLOCK;
     const id = mark("idnext", "files", "id"), vid = mark("vidnext", "versions", "vid");
     this.ids = { idnext: { next: id, top: id }, vidnext: { next: vid, top: vid } };
+  }
+  // Bytes of old versions waiting in vdata, and when the oldest of them stopped being current.
+  pendingLoad() {
+    const r = this.sql.exec("SELECT COALESCE(SUM(length(data)),0) AS n, MIN(vid) AS v FROM vdata").toArray()[0];
+    this.vpend = r.n;
+    this.vold = r.v == null ? null : (this.sql.exec("SELECT ended FROM versions WHERE vid=?", r.v).toArray()[0] || { ended: Date.now() }).ended;
+  }
+  pendingOldest() {
+    const r = this.sql.exec("SELECT vid FROM vdata ORDER BY vid LIMIT 1").toArray()[0];
+    if (!r) { this.vpend = 0; this.vold = null; return; }
+    this.vold = (this.sql.exec("SELECT ended FROM versions WHERE vid=?", r.vid).toArray()[0] || { ended: Date.now() }).ended;
   }
   newId(k) {
     const s = this.ids[k];
@@ -279,7 +308,8 @@ export class RemotessdDrive extends DurableObject {
       case "chunkhave": return this.chunkHave(a.key, a.size);
       case "chunkstored": this.chunkStored(a.key, a.size, true); return { status: 200 };
       case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length, ...this.sqliteUse(),
-        versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL", this.offvid).map((r) => r.n)[0],
+        versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM vdata").map((r) => r.n)[0], versionBytesInSqlite: this.vpend, packMin: this.packMin, packWait: this.packWait,
+        versionPackRows: this.q("SELECT COUNT(*) AS n FROM vrefs").map((r) => r.n)[0],
         filesInSqlite: this.q("SELECT COUNT(*) AS n FROM files WHERE data IS NOT NULL AND kind='f'").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path, a.data);
@@ -300,7 +330,7 @@ export class RemotessdDrive extends DurableObject {
       case "deleted": return this.deleted(a.path, a.limit);
       case "revert": return this.revert(a.path, a.vid, a);
       case "undelete": return this.undelete(a.path, a);
-      case "cleanup": return this.offload().then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, filesPacked: o.files, offloadMore: o.more }));
+      case "cleanup": if (a.forget) this.packed = null; return this.offload(true).then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, filesPacked: o.files, offloadMore: o.more }));
       case "search": return this.search(a);
       case "where": return this.where();
     }
@@ -553,6 +583,7 @@ export class RemotessdDrive extends DurableObject {
       const missing = list && this.missingChunks(list);
       if (!missing || list.reduce((t, c) => t + c[1], 0) !== f.size || (f.size > 0 && !list.length)) return err(400, "EINVAL");
       if (missing.length) return err(409, "EMISSING", { missing: [...new Set(missing)] });
+      this.gcRef(list.map((c) => c[0]));
     }
     const now = this.now();
     if (!cur) { const e = this.ensureParents(path); if (e) return err(400, e); }
@@ -597,19 +628,42 @@ export class RemotessdDrive extends DurableObject {
   // Copies the current row of path into history (it stops being current now). Content that is already in
   // a pack (a small file packed earlier and read back into the hot set keeps its pack reference) goes into
   // history in its packed form, so it is never rewritten to move it to R2 later.
+  // Inline bytes not packed yet go to vdata (one row, no index) until offload() packs them; the version row
+  // itself is written once and never rewritten. Up to INPLACE_MAX bytes stay in the version row until it
+  // expires: keeping them in SQLite for the retention window costs less than the row written to move them.
   archive(path, now, next) {
-    const bytes = this.archiveCost(path, next);
-    this.q(`INSERT INTO versions(vid,${VCOLS}) SELECT ?,path,id,version,kind,mode,size,chunks,hash,inline,CASE WHEN inline=1 AND chunks!='[]' THEN NULL ELSE data END,mtime,
-      CASE WHEN saved>0 THEN saved ELSE mtime END,?,by,cid,how,? FROM files WHERE path=? AND kind='f'`, this.newId("vidnext"), now, bytes, path);
+    const bytes = this.archiveCost(path, next), vid = this.newId("vidnext");
+    this.q(`INSERT INTO versions(vid,${VCOLS}) SELECT ?,path,id,version,kind,mode,size,chunks,hash,inline,CASE WHEN inline=1 AND chunks='[]' AND length(data)<=${INPLACE_MAX} THEN data END,mtime,
+      CASE WHEN saved>0 THEN saved ELSE mtime END,?,by,cid,how,? FROM files WHERE path=? AND kind='f'`, vid, now, bytes, path);
+    const d = this.q(`INSERT INTO vdata(vid,data) SELECT ?,data FROM files WHERE path=? AND kind='f' AND inline=1 AND chunks='[]' AND length(data)>${INPLACE_MAX} RETURNING length(data) AS n`, vid, path)[0];
+    if (d) { if (this.vold == null) this.vold = now; this.vpend += d.n; }
     this.billed(bytes);
     this.armCleanup();
     this.armOffload();
   }
+  // A version row with its bytes resolved: inline bytes still waiting in vdata, or the pack range that
+  // holds them (from the row itself, or from its pack's vrefs row).
   verRow(path, vid, version) {
     const r = vid != null
       ? this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND path=? AND kind='f'`, Number(vid), path)[0]
       : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY vid DESC LIMIT 1`, path, Number(version))[0];
-    return r && { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
+    if (!r) return r;
+    const v = { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
+    if (v.inline && v.data == null && !v.chunks.length && v.size > 0) {
+      const d = this.q("SELECT data FROM vdata WHERE vid=?", v.vid)[0];
+      if (d) v.data = d.data;
+      else { const ref = this.vref(v.vid); if (ref) v.chunks = [ref]; }
+    }
+    return v;
+  }
+  // [packKey, size, offset] of a packed version, from the vrefs row of its pack: the first row whose highest
+  // vid is at or above it (packs take pending versions in vid order, so their vid ranges don't overlap).
+  vref(vid) {
+    const r = this.q("SELECT refs FROM vrefs WHERE hi>=? ORDER BY hi LIMIT 1", vid)[0];
+    if (!r) return null;
+    const { k, v } = JSON.parse(r.refs);
+    const e = v.find((x) => x[0] === vid);
+    return e ? [k[e[1]], e[2], e[3]] : null;
   }
   // An old inline version reads the same whether its bytes are still in SQLite or already packed in R2.
   async readVersion(path, vid, version) {
@@ -677,7 +731,7 @@ export class RemotessdDrive extends DurableObject {
   // The bytes of a file row: inline, packed (chunk entries [key, size, offset] are ranges of an R2 object),
   // or chunked.
   async bytesOf(r) {
-    if (r.inline && (r.data || !r.chunks.length)) return r.data ? new Uint8Array(r.data) : new Uint8Array(0);
+    if (r.inline && (r.data || !r.chunks.length)) return r.data ? new Uint8Array(r.data) : r.size ? null : new Uint8Array(0);
     const out = new Uint8Array(r.size);
     let off = 0;
     for (const [k, n, at] of r.chunks) {
@@ -747,34 +801,38 @@ export class RemotessdDrive extends DurableObject {
   armCleanup() {
     if (this.armed) return;
     this.armed = true;
-    this.arm(false);
+    this.arm(null);
   }
-  // Moving old inline versions to R2 is due OFFLOAD_DELAY after a save; the rest of cleanup every
-  // CLEANUP_EVERY. One alarm serves both (the earlier time wins).
+  // Moving old inline versions to R2 is due OFFLOAD_DELAY after a save once PACK_MIN bytes are waiting, or
+  // PACK_WAIT after the oldest one stopped being current; packing a hot set over its budget is due
+  // OFFLOAD_DELAY after a save; the rest of cleanup every CLEANUP_EVERY. One alarm serves all (the earliest
+  // time wins). Checked in memory, so a save that finds the alarm already early enough costs nothing.
   armOffload() {
-    // Re-armed at most once per delay; a lost alarm is made up for by the next save after that.
-    if (Date.now() - (this.offloadArmed || 0) < this.offloadDelay || !this.offloadPending()) return;
-    this.offloadArmed = Date.now();
-    this.arm(true);
+    const at = this.offloadAt();
+    if (at == null || (this.alarmAt != null && this.alarmAt > Date.now() - 60_000 && this.alarmAt <= at)) return;
+    this.arm(at);
   }
-  // Old versions with their bytes still in SQLite, or a hot set over its budget.
-  offloadPending() {
-    return this.q("SELECT 1 FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL LIMIT 1", this.offvid).length > 0 || this.hot > this.hotMax;
+  // When offload() has work: old versions waiting long enough or in bulk, or a hot set over its budget.
+  offloadAt() {
+    const now = Date.now();
+    let at = this.hot > this.hotMax ? now + this.offloadDelay : Infinity;
+    if (this.vpend > 0) at = Math.min(at, this.vpend >= this.packMin ? now + this.offloadDelay : Math.max(this.vold + this.packWait, now + 1000));
+    return at === Infinity ? null : at;
   }
-  // Sets the alarm for the next cleanup (meter cleanupAt) or, sooner, for moving versions to R2.
+  offloadPending() { return this.offloadAt() != null; }
+  versionsDue(force) { return this.vpend > 0 && (force || this.vpend >= this.packMin || this.vold + this.packWait <= Date.now()); }
+  // Sets the alarm for the next cleanup (meter cleanupAt) or, sooner, for offload() (at).
   // this.alarmAt remembers the alarm this instance set, so a later time never replaces an earlier one.
-  arm(soon) {
+  arm(at) {
     const now = Date.now();
     if (this.meterOf("cleanupAt") < now) this.setMeter("cleanupAt", now + this.cleanupEvery);
-    const pending = soon || this.offloadPending();
-    const at = pending ? now + this.offloadDelay : this.meterOf("cleanupAt");
-    if (this.alarmAt != null && this.alarmAt > now - 60_000 && this.alarmAt <= at) return;
-    this.alarmAt = at;
-    this.ctx.storage.setAlarm(at).catch(() => { this.alarmAt = null; this.offloadArmed = 0; this.armed = false; });
+    const t = Math.min(at || Infinity, this.offloadAt() || Infinity, this.meterOf("cleanupAt"));
+    if (this.alarmAt != null && this.alarmAt > now - 60_000 && this.alarmAt <= t) return;
+    this.alarmAt = t;
+    this.ctx.storage.setAlarm(t).catch(() => { this.alarmAt = null; this.armed = false; });
   }
   setAlarmAt(at) { this.alarmAt = at; return this.ctx.storage.setAlarm(at); }
   async alarm() {
-    this.offloadArmed = 0;
     this.alarmAt = null;
     const now = Date.now();
     let o = { more: false };
@@ -783,68 +841,80 @@ export class RemotessdDrive extends DurableObject {
     const due = this.meterOf("cleanupAt");
     if (now >= due) { r = await this.cleanup(); this.setMeter("cleanupAt", now + this.cleanupEvery); }
     this.flushCounts();
+    const next = this.offloadAt();
     if (o.more || r.more) await this.setAlarmAt(Date.now() + 1000);
-    else if (this.offloadPending()) await this.setAlarmAt(Date.now() + this.offloadDelay);
+    else if (next != null) { await this.setAlarmAt(Math.max(Math.min(next, this.meterOf("cleanupAt")), Date.now() + 1000)); this.armed = true; }
     else if (this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
       await this.setAlarmAt(Math.max(this.meterOf("cleanupAt"), Date.now() + 1000));
       this.armed = true;
     } else this.armed = false;
   }
   // Moves the bytes of old inline versions, and of cold current small files, from SQLite to R2.
-  offload() {
+  offload(force) {
     // One at a time: an alarm and a cleanup request may both ask.
-    if (!this.offloading) this.offloading = this.offloadNow().finally(() => { this.offloading = null; });
+    if (!this.offloading) this.offloading = this.offloadNow(force).finally(() => { this.offloading = null; });
     return this.offloading;
   }
-  async offloadNow() {
+  // Packs of R2 that cleanup may have marked dead while a pack was being written: rows that would point
+  // into one of them stay as they are.
+  packsLive(keys) {
+    for (const k of keys) if (!this.q("SELECT 1 FROM chunks WHERE key=? AND dead=0", k).length) return false;
+    return true;
+  }
+  async offloadNow(force) {
     let moved = 0, packs = 0, files = 0;
     const deadline = Date.now() + ALARM_BUDGET;
     const prefix = this.chunkPrefix();
     if (!prefix || !this.env.CHUNKS) return { moved, packs, files, more: false };
-    // Old versions, a pack at a time (up to PACK_ROWS versions or PACK_BYTES).
-    // Versions are taken in vid order after the last one moved (offvid); a version left out of a full pack
-    // holds offvid below it until the next pack.
-    for (let round = 0; round < PACK_ROUNDS; round++) {
-      const rows = this.q("SELECT vid,data,chunks FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL ORDER BY vid LIMIT ?", this.offvid, PACK_ROWS);
-      if (!rows.length) {
-        const top = this.q("SELECT MAX(vid) AS m FROM versions")[0].m || 0;
-        if (top > this.offvid) { this.offvid = top; this.setMeter("offvid", top); }
-        break;
-      }
+    // Old versions waiting in vdata, in vid order, a pack at a time (up to PACK_ROWS versions or PACK_BYTES).
+    for (let round = 0; round < PACK_ROUNDS && this.versionsDue(force); round++) {
+      const rows = this.q("SELECT vid,data FROM vdata ORDER BY vid LIMIT ?", PACK_ROWS);
+      if (!rows.length) { this.pendingLoad(); break; }
       const { refs, wrote } = await this.writePack(rows, prefix);
       this.mark("offload-apply");
       packs += wrote;
-      let lost = false, mark = rows[rows.length - 1].vid;
-      rows.forEach(({ vid }, i) => { if (!refs[i]) mark = Math.min(mark, vid - 1); });
-      // Switched in slices with breaks between them, so requests don't wait for a whole pack's rows. Each row
-      // is checked again in its slice; offvid moves only after the last one.
-      for (let s0 = 0; s0 < rows.length; s0 += APPLY_SLICE) {
-        if (s0) { await breather(); this.mark("offload-apply"); }
-        this.ctx.storage.transactionSync(() => rows.slice(s0, s0 + APPLY_SLICE).forEach(({ vid }, j) => {
-          const i = s0 + j;
-          if (!refs[i]) return;
-          const row = this.q(`SELECT vid,${VCOLS},length(data) AS dl FROM versions WHERE vid=? AND data IS NOT NULL`, vid)[0];
-          if (!row) { lost = true; return; }
-          // A small value is replaced in place. A bigger one is deleted and inserted again: SQLite keeps the
-          // first few KB of a big value in the row's own b-tree page, and an UPDATE would leave those pages
-          // mostly empty but not merged.
-          if (row.dl <= INPLACE_MAX) this.q("UPDATE versions SET data=NULL,chunks=?,hash=? WHERE vid=?", refs[i].chunks, refs[i].h, vid);
-          else {
-            this.q("DELETE FROM versions WHERE vid=?", vid);
-            this.q(`INSERT INTO versions(vid,${VCOLS}) VALUES(${"?,".repeat(17)}?)`, ...[vid, ...VCOLS.split(",").map((c) => (c === "data" ? null : c === "chunks" ? refs[i].chunks : c === "hash" ? refs[i].h : row[c]))]);
-          }
-          moved++;
-        }));
+      // Only the rows before the first one left for the next pack: a vrefs row covers the vids up to its own.
+      let n = refs.findIndex((x) => !x);
+      if (n < 0) n = rows.length;
+      const ks = [], kix = new Map(), v = [];
+      for (let i = 0; i < n; i++) {
+        const [[k, sz, at]] = JSON.parse(refs[i].chunks);
+        if (!kix.has(k)) { kix.set(k, ks.length); ks.push(k); }
+        v.push([rows[i].vid, kix.get(k), sz, at]);
       }
-      if (mark > this.offvid) { this.offvid = mark; this.setMeter("offvid", mark); }
-      if (lost) this.setMeter("gc", 1);
-      if (rows.length < PACK_ROWS && refs.every(Boolean)) break;
+      const hi = n && rows[n - 1].vid;
+      const ok = n > 0 && this.ctx.storage.transactionSync(() => {
+        if (!this.packsLive(ks)) return false;
+        this.gcRef(ks);
+        // A row with this hi is left by an earlier apply that stopped half way: its references stay valid.
+        const old = this.q("SELECT refs FROM vrefs WHERE hi=?", hi)[0];
+        if (old) {
+          const o = JSON.parse(old.refs), mine = new Set(v.map((x) => x[0]));
+          for (const [vid, ki, sz, at] of o.v) if (!mine.has(vid)) { const k = o.k[ki]; if (!kix.has(k)) { kix.set(k, ks.length); ks.push(k); } v.push([vid, kix.get(k), sz, at]); }
+          v.sort((x, y) => x[0] - y[0]);
+        }
+        this.q("INSERT OR REPLACE INTO vrefs(hi,refs) VALUES(?,?)", hi, JSON.stringify({ k: ks, v }));
+        return true;
+      });
+      if (!ok) { if (n) this.setMeter("gc", 1); break; }
+      // The bytes leave SQLite in slices with breaks between them, so requests don't wait for a whole pack.
+      for (let s0 = 0; s0 < n; s0 += APPLY_SLICE) {
+        if (s0) { await breather(); this.mark("offload-apply"); }
+        this.ctx.storage.transactionSync(() => {
+          for (const { vid } of rows.slice(s0, Math.min(s0 + APPLY_SLICE, n))) {
+            const d = this.q("DELETE FROM vdata WHERE vid=? RETURNING length(data) AS n", vid)[0];
+            if (d) { this.vpend -= d.n; moved++; }
+          }
+        });
+      }
+      this.pendingOldest();
+      if (n === rows.length && rows.length < PACK_ROWS) break;
       if (Date.now() > deadline) return { moved, packs, files, more: true };
       await breather();
     }
     const f = await this.packFiles(prefix, deadline);
     files = f.files; packs += f.packs;
-    const more = this.q("SELECT 1 FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL LIMIT 1", this.offvid).length > 0 || f.more;
+    const more = this.versionsDue(force) || f.more;
     return { moved, packs, files, more };
   }
   // Packs current small files until the hot set is down to HOT_LOW of its budget. A clock hand walks the
@@ -883,9 +953,14 @@ export class RemotessdDrive extends DurableObject {
       let lost = false;
       for (let s0 = 0; s0 < got.length; s0 += APPLY_SLICE) {
         if (s0) { await breather(); this.mark("packfiles-apply"); }
+        const live = new Map();
         this.ctx.storage.transactionSync(() => got.slice(s0, s0 + APPLY_SLICE).forEach(({ id, version }, j) => {
           const i = s0 + j;
-          if (!refs[i]) return;
+          if (!refs[i] || refs[i].chunks === "[]") return;
+          const k = JSON.parse(refs[i].chunks)[0][0];
+          if (!live.has(k)) live.set(k, this.packsLive([k]));
+          if (!live.get(k)) { lost = true; return; }
+          this.gcRef([k]);
           const row = this.q("SELECT *,length(data) AS dl FROM files WHERE id=? AND version=? AND data IS NOT NULL", id, version)[0];
           if (!row) { lost = true; return; }
           // In place when small, else deleted and inserted again with the same id, as for versions above.
@@ -908,14 +983,23 @@ export class RemotessdDrive extends DurableObject {
   }
   // Writes one pack for rows ([{ data, chunks }]) and returns, per row, { h, chunks } (its new chunk list,
   // JSON) or null for a row left for the next pack. Not stored again: a row that already points into a pack
-  // with the same size (a file that came back into the hot set), content packed recently by this instance
-  // into a pack still younger than PACK_DEDUP_AGE (no index on content hashes: it would cost a row per save)
-  // and content met earlier in this pack. The pack is recorded in the chunks table before it is written
+  // with the same size (a file that came back into the hot set), content packed recently (by either packer)
+  // into a pack still younger than PACK_DEDUP_AGE (no index on content hashes: it would cost a row per save;
+  // each pack writes one packs row with its hashes instead, read back after a restart) and content met
+  // earlier in this pack. The pack is recorded in the chunks table before it is written
   // (live and young), so cleanup can't mark it in between; the caller switches its rows after the write.
   // A row that changed meanwhile leaves the pack unreferenced, and the next chunk cleanup removes it.
+  // The hashes of the most recent packs younger than PACK_DEDUP_AGE, after a restart.
+  loadPacked() {
+    this.packed = new Map();
+    const rows = this.q("SELECT key,hashes FROM packs WHERE at>? ORDER BY id DESC LIMIT 20", Date.now() - PACK_DEDUP_AGE).reverse();
+    for (const r of rows) for (const [h, n, at] of JSON.parse(r.hashes)) { this.packed.delete(h); this.packed.set(h, JSON.stringify([[r.key, n, at]])); }
+    while (this.packed.size > PACKED_MAX) this.packed.delete(this.packed.keys().next().value);
+  }
   async writePack(rows, prefix) {
     const parts = [], refs = [], byHash = new Map();
     let size = 0, full = false;
+    if (!this.packed) this.loadPacked();
     for (const r of rows) {
       const b = new Uint8Array(r.data);
       // Hashed synchronously: an await per row let thousands of requests in between, each a new event.
@@ -942,10 +1026,11 @@ export class RemotessdDrive extends DurableObject {
       this.q("INSERT INTO chunks(key,size,at,dead) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET size=excluded.size,at=excluded.at,dead=0", key, size, Date.now());
       try { await this.env.CHUNKS.put(key, pack); } catch (e) { this.q("UPDATE chunks SET dead=1,at=0 WHERE key=?", key); throw e; }
       this.st.r2Puts++; this.st.r2PutBytes += size;
-      // Remembered (in memory, up to 10,000) so the same bytes packed again soon point into this pack.
-      if (!this.packed) this.packed = new Map();
-      for (const [h, x] of byHash) { this.packed.delete(h); this.packed.set(h, JSON.stringify([[key, x.n, x.at]])); }
-      while (this.packed.size > 10000) this.packed.delete(this.packed.keys().next().value);
+      // Remembered (in memory, up to PACKED_MAX, and in packs) so the same bytes packed again soon point into this pack.
+      const now = Date.now(), hs = [];
+      for (const [h, x] of byHash) { this.packed.delete(h); this.packed.set(h, JSON.stringify([[key, x.n, x.at]])); hs.push([h, x.n, x.at]); }
+      while (this.packed.size > PACKED_MAX) this.packed.delete(this.packed.keys().next().value);
+      this.q("INSERT INTO packs(key,at,hashes) VALUES(?,?,?)", key, now, JSON.stringify(hs));
     }
     return { wrote: parts.length ? 1 : 0, refs: refs.map((x) => x && (x.chunks ? x : { h: x.h, chunks: typeof x.ref === "string" ? x.ref : JSON.stringify([[key, x.ref.n, x.ref.at]]) })) };
   }
@@ -976,14 +1061,17 @@ export class RemotessdDrive extends DurableObject {
     }
     return err(507, "ENOSPC", { error: `This drive's file index is full (${sqliteBytes.toLocaleString("en-US")} of ${sqliteLimit.toLocaleString("en-US")} bytes): it holds too many small files or folders. Delete files you no longer need, or pack many small files into an archive. Reading, deleting and moving files still work.`, index: true, sqliteBytes, sqliteLimit });
   }
+  // Keys an operation starts using while cleanup is scanning for used chunks (see cleanup()).
+  gcRef(keys) { if (this.gcScan) for (const k of keys) this.gcScan.add(k); }
   meterOf(k) { const r = this.q("SELECT v FROM meter WHERE k=?", k)[0]; return r ? r.v : 0; }
   // 1. Drop versions that stopped being current more than RETENTION ago (a file's current version is
   //    never in the versions table). 2. Mark chunks that no file or kept version lists, and that are
   //    older than CHUNK_GRACE (a younger one may belong to a commit in progress), as dead: a commit that
   //    lists a dead chunk is answered EMISSING, so the client uploads it again. 3. Delete from R2 the
-  //    chunks marked dead more than SWEEP_DELAY ago and not asked for since. Steps 1 and 2 run without a
-  //    break, so no commit runs in between; during step 3 an upload of a chunk being deleted waits for
-  //    the delete (chunkHave). Running it again does no harm.
+  //    chunks marked dead more than SWEEP_DELAY ago and not asked for since. Step 2 yields between slices
+  //    of its scan; whatever starts using an existing chunk meanwhile reports it (gcRef()), and the marking
+  //    itself runs without a break. During step 3 an upload of a chunk being deleted waits for the delete
+  //    (chunkHave). Running it again does no harm.
   //    Step 1 yields to waiting requests between slices of EXPIRE_SLICE deletes: expiring thousands of
   //    versions in one go held the object and queued every request behind it. Each slice reads and
   //    deletes its rows without a break, so two runs never delete (and un-bill) the same version.
@@ -993,31 +1081,51 @@ export class RemotessdDrive extends DurableObject {
     for (let i = 0; i < 20; i++) {
       if (i) { await breather(); this.mark("cleanup"); }
       // vid order is the order versions ended in (a version gets its vid when it stops being current).
-      const rows = this.q("SELECT vid,bytes,chunks,ended FROM versions ORDER BY vid LIMIT ?", EXPIRE_SLICE);
+      const rows = this.q("SELECT vid,bytes,chunks,ended,inline,size FROM versions ORDER BY vid LIMIT ?", EXPIRE_SLICE);
       let n = 0;
       for (const r of rows) {
         if (r.ended >= now - this.retention) break;
-        this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; n++; if (r.chunks !== "[]") chunked = true;
+        this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; n++; if (r.chunks !== "[]" || (r.inline && r.size > 0)) chunked = true;
+        if (this.vpend > 0) { const d = this.q("DELETE FROM vdata WHERE vid=? RETURNING length(data) AS n", r.vid)[0]; if (d) this.vpend -= d.n; }
       }
       expired += n;
       if (n < EXPIRE_SLICE) break;
     }
     this.billed(-freed);
+    if (expired) {
+      // A vrefs row goes once every version it covers has expired (they expire in vid order).
+      const lo = this.q("SELECT MIN(vid) AS m FROM versions")[0].m;
+      this.q("DELETE FROM vrefs WHERE hi<?", lo == null ? Number.MAX_SAFE_INTEGER : lo);
+      this.pendingOldest();
+    }
+    this.q("DELETE FROM packs WHERE at<?", now - PACK_DEDUP_AGE);
     let marked = 0, young = 0;
     if (chunked) this.setMeter("gc", 1);
-    if (this.meterOf("gc")) {
+    // The scan of what is used yields between slices. Anything that starts using an existing chunk or pack
+    // meanwhile (a commit, a clone, packing) adds its keys to the same set (gcRef()), so a row changed
+    // behind the scan can't leave a used chunk unmarked. Only one scan runs at a time.
+    if (this.meterOf("gc") && !this.gcScan) {
       const used = new Set();
-      for (const t of ["files", "versions"]) {
-        // Packed small files and versions (inline=1 with one [pack, size, offset]) hold their pack.
-        for (const r of this.q(`SELECT DISTINCT json_extract(chunks,'$[0][0]') AS k FROM ${t} WHERE kind='f' AND inline=1 AND chunks!='[]'`)) used.add(r.k);
-        for (const r of this.q(`SELECT chunks FROM ${t} WHERE kind='f' AND inline=0 AND chunks!='[]'`)) for (const c of JSON.parse(r.chunks)) used.add(c[0]);
-      }
-      for (const r of this.q("SELECT key,at FROM chunks WHERE dead=0")) {
-        if (used.has(r.key)) continue;
-        if (r.at > now - this.grace) { young++; continue; }
-        this.q("UPDATE chunks SET dead=1,at=? WHERE key=?", now, r.key); marked++;
-      }
-      if (!young) this.setMeter("gc", 0);
+      this.gcScan = used;
+      try {
+        for (const [t, id] of [["files", "id"], ["versions", "vid"]]) {
+          for (let after = -1; ;) {
+            const rows = this.q(`SELECT ${id} AS i,inline,chunks FROM ${t} WHERE ${id}>? AND kind='f' AND chunks!='[]' ORDER BY ${id} LIMIT ?`, after, MARK_SLICE);
+            // Packed small files and versions (inline=1 with one [pack, size, offset]) hold their pack.
+            for (const r of rows) { const c = JSON.parse(r.chunks); if (r.inline) used.add(c[0][0]); else for (const x of c) used.add(x[0]); }
+            if (rows.length < MARK_SLICE) break;
+            after = rows[rows.length - 1].i;
+            await breather(); this.mark("cleanup-mark");
+          }
+        }
+        for (const r of this.q("SELECT refs FROM vrefs")) for (const k of JSON.parse(r.refs).k) used.add(k);
+        for (const r of this.q("SELECT key,at FROM chunks WHERE dead=0")) {
+          if (used.has(r.key)) continue;
+          if (r.at > now - this.grace) { young++; continue; }
+          this.q("UPDATE chunks SET dead=1,at=? WHERE key=?", now, r.key); marked++;
+        }
+        if (!young) this.setMeter("gc", 0);
+      } finally { this.gcScan = null; }
     }
     const dead = this.q("SELECT key FROM chunks WHERE dead=1 AND at<? LIMIT 1000", now - this.sweepDelay).map((r) => r.key);
     let deleted = 0;
@@ -1319,7 +1427,7 @@ export default {
         if (req.method !== "POST") return out({ status: 405, errno: "EINVAL", error: "use POST" });
         return out(await stub.op(op, { ...a, vid: num(u.searchParams.get("vid")) }));
       case "cleanup":
-        return out(await stub.op("cleanup", {}));
+        return out(await stub.op("cleanup", { forget: u.searchParams.get("forget") === "1" }));
       case "search":
         return out(await stub.op("search", { path, q: u.searchParams.get("q"), mode: u.searchParams.get("in") || undefined, limit: num(u.searchParams.get("limit")) }));
       case "where":

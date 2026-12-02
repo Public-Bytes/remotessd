@@ -59,7 +59,7 @@ A missing or wrong key gets `401 {"errno":"EACCES"}`. (The MCP server answers a 
 | 429 | `EQUOTA` | The drive's request limit is reached. |
 | 500 | `EIO` | Server error. Reads are safe to retry. For a write that failed with 5xx, `stat` the file before you retry. |
 
-**Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save about 15 to 20, a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in BILLING.md. Change feed messages are free.
+**Billing.** Each request counts one operation, plus what it costs to serve beyond a plain request: two per SQLite row it writes, one per 500 rows it reads, one per R2 object a big-file read streams, ten per chunk stored in R2 and two per MB uploaded. A `stat` or small read is 1, a small save 7 to 9 (about 13 with its old version moved to R2 and expired later), a big-file read 1 plus one per chunk. Every response from a dev deployment can carry the breakdown; see "What counts as an operation" in BILLING.md. Change feed messages are free.
 
 ## Operations
 
@@ -179,10 +179,14 @@ goes where:
     20 folders took 2.
   - `list` carries the bytes of hot files only; fetch packed ones with `readmany`.
 - **Bigger files:** in R2, in content-defined chunks. SQLite holds only the chunk list.
-- **Old versions of small files:** about a minute after a version stops being current, the drive moves
-  its bytes to R2 and keeps only a small record in SQLite. They go into packs like current files, and
-  identical content packed within a day is stored once. Reading, restoring, undeleting and merging
-  against an old version work the same wherever its bytes are.
+- **Old versions of small files:** the drive moves their bytes to R2 in packs like current files and
+  keeps only a small record in SQLite. A pack is written about a minute after 256 KB of old versions
+  are waiting, or an hour after the oldest one stopped being current, whichever comes first, so a
+  drive with few saves doesn't pay an R2 write for every tiny pack. Until then the bytes are kept in
+  SQLite, as durable as the rest of the drive. An old version of 256 bytes or less keeps its bytes in
+  SQLite until it expires. Identical content packed within a day (by either the packing of old versions
+  or of cold current files, and also after the drive restarts) is stored once. Reading, restoring,
+  undeleting and merging against an old version work the same wherever its bytes are.
 - **Expired history:** 30 days after a version stopped being current, it is deleted, and so is the
   R2 data that nothing else uses (after a grace period, as for chunks). A pack stays while any current
   file or kept version points into it.
