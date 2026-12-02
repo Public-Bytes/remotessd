@@ -56,6 +56,7 @@ const RETENTION = 30 * DAY; // history kept after a version stops being current;
 const CHUNK_GRACE = DAY; // an unreferenced chunk younger than this may belong to a commit in progress; env CHUNK_GRACE_MS
 const SWEEP_DELAY = 10 * 60_000; // a chunk marked unused is deleted from R2 this long after; env CHUNK_SWEEP_MS
 const CLEANUP_EVERY = 6 * 3600_000; // env CLEANUP_EVERY_MS
+const EXPIRE_SLICE = 250; // expired versions deleted between two chances for waiting requests to run
 const OFFLOAD_DELAY = 60_000; // an inline version is moved to R2 about this long after it stops being current; env OFFLOAD_DELAY_MS
 const PACK_BYTES = 4 * 1024 * 1024; // most bytes in one pack of old inline versions
 const PACK_ROWS = 1000; // most versions in one pack
@@ -953,20 +954,23 @@ export class RemotessdDrive extends DurableObject {
   //    chunks marked dead more than SWEEP_DELAY ago and not asked for since. Steps 1 and 2 run without a
   //    break, so no commit runs in between; during step 3 an upload of a chunk being deleted waits for
   //    the delete (chunkHave). Running it again does no harm.
+  //    Step 1 yields to waiting requests between slices of EXPIRE_SLICE deletes: expiring thousands of
+  //    versions in one go held the object and queued every request behind it. Each slice reads and
+  //    deletes its rows without a break, so two runs never delete (and un-bill) the same version.
   async cleanup() {
     const now = Date.now();
     let expired = 0, freed = 0, chunked = false;
     for (let i = 0; i < 20; i++) {
       if (i) await breather();
       // vid order is the order versions ended in (a version gets its vid when it stops being current).
-      const rows = this.q("SELECT vid,bytes,chunks,ended FROM versions ORDER BY vid LIMIT 500");
+      const rows = this.q("SELECT vid,bytes,chunks,ended FROM versions ORDER BY vid LIMIT ?", EXPIRE_SLICE);
       let n = 0;
       for (const r of rows) {
         if (r.ended >= now - this.retention) break;
         this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; n++; if (r.chunks !== "[]") chunked = true;
       }
       expired += n;
-      if (n < 500) break;
+      if (n < EXPIRE_SLICE) break;
     }
     this.billed(-freed);
     let marked = 0, young = 0;
@@ -995,7 +999,7 @@ export class RemotessdDrive extends DurableObject {
         for (const k of dead) deleted += this.q("DELETE FROM chunks WHERE key=? AND dead=1 RETURNING key", k).length;
       } finally { this.sweeping = null; done(); }
     }
-    return { status: 200, expired, freed, marked, young, deleted, more: expired >= 10000 || dead.length >= 1000 };
+    return { status: 200, expired, freed, marked, young, deleted, more: expired >= 20 * EXPIRE_SLICE || dead.length >= 1000 };
   }
   // The id of a new entry: from the client's inode number (see okIno) unless another entry has it, else the next id.
   entryId(ino) { const n = okIno(Number(ino)); return n && !this.q("SELECT 1 FROM files WHERE id=?", n - 1).length ? n - 1 : this.newId("idnext"); }

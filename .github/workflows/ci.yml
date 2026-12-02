@@ -42,6 +42,9 @@ jobs:
       - name: Test the three-way text merge
         run: node do-proto/test-merge.mjs
 
+      - name: Test that history cleanup lets requests through
+        run: node do-proto/test-cleanup.mjs
+
       - name: Run the CLI
         run: node cli/remotessd.mjs --help
 
