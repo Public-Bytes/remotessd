@@ -47,9 +47,11 @@ bucket bound as `RELEASES` (`do-proto/src/releases.js`).
   release files.
 - Versioned files are served with a one-year immutable cache; `latest` pointers, `install.sh`, the update
   feeds and their signatures with a one-minute cache.
-- Range requests are supported, including up to 16 ranges in one request (`multipart/byteranges`); more
-  are refused with 400, since each range is one R2 read. The desktop app's updater asks for one range
-  per request when it downloads only the blocks that changed between versions.
+- Range requests are supported, including up to 256 ranges and 64 MB in one request
+  (`multipart/byteranges`), which is how the desktop app's updater downloads only the blocks that
+  changed between versions. Ranges in ascending order less than 64 KB apart are read from R2 as one
+  range and sliced, so such a request costs a few R2 reads. A request over either limit is refused with
+  400, and the updater then downloads the whole file.
 
 To serve `install.sh` at `https://remotessd.com/install.sh`, have the website return the same file as
 `<release base>/install.sh` (copy it at deploy time or proxy that one path).

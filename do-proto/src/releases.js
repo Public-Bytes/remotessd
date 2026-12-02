@@ -53,10 +53,12 @@ async function installScript(bucket, key, u) {
   return new Response(text, { headers: { "content-type": TYPES.sh, "cache-control": cacheOf("install.sh"), "access-control-allow-origin": "*" } });
 }
 
-// Several ranges in one request (multipart/byteranges), at most MAX_RANGES: each part is one R2 read, so
-// an unbounded list would turn one request into thousands of reads. The desktop app's updater asks for
-// one range per request (useMultipleRangeRequest: false).
-const MAX_RANGES = 16;
+// Several ranges in one request (multipart/byteranges), as the desktop app's updater asks for the blocks
+// of a differential update. Parts follow in the order asked, but runs of ascending parts less than
+// RANGE_GAP apart are read from R2 as one range and sliced, so a request costs a few R2 reads rather than
+// one per part. RANGE_MAX parts and RANGE_BYTES bytes in all bound what one request can cost; past either
+// the request is refused (400), and the updater falls back to downloading the whole file.
+const RANGE_MAX = 256, RANGE_GAP = 64 * 1024, RANGE_BYTES = 64 * 1024 * 1024;
 async function multiRange(bucket, key, rel, header) {
   const head = await bucket.head(key);
   if (!head) return new Response("not found\n", { status: 404 });
@@ -69,18 +71,39 @@ async function multiRange(bucket, key, rel, header) {
     if (start <= end) parts.push([start, end]);
   }
   if (!parts.length) return new Response(null, { status: 416, headers: { "content-range": `bytes */${size}` } });
-  if (parts.length > MAX_RANGES) return new Response(`too many ranges (at most ${MAX_RANGES})\n`, { status: 400 });
+  if (parts.length > RANGE_MAX) return new Response(`too many ranges (at most ${RANGE_MAX})\n`, { status: 400 });
+  if (parts.reduce((n, [s, e]) => n + e - s + 1, 0) > RANGE_BYTES) return new Response(`ranges too large (at most ${RANGE_BYTES} bytes in all)\n`, { status: 400 });
+  const groups = [];
+  for (const p of parts) {
+    const g = groups[groups.length - 1], last = g && g[g.length - 1];
+    if (last && p[0] > last[1] && p[0] - last[1] - 1 <= RANGE_GAP) g.push(p); else groups.push([p]);
+  }
   const boundary = "rssd" + crypto.randomUUID().replace(/-/g, "");
   const enc = new TextEncoder(), type = head.httpMetadata?.contentType || typeOf(rel);
   const { readable, writable } = new TransformStream();
   (async () => {
     const w = writable.getWriter();
     try {
-      for (const [start, end] of parts) {
-        await w.write(enc.encode(`\r\n--${boundary}\r\nContent-Type: ${type}\r\nContent-Range: bytes ${start}-${end}/${size}\r\n\r\n`));
-        const obj = await bucket.get(key, { range: { offset: start, length: end - start + 1 } });
+      for (const g of groups) {
+        const from = g[0][0], to = g[g.length - 1][1];
+        const obj = await bucket.get(key, { range: { offset: from, length: to - from + 1 } });
         const rd = obj.body.getReader();
-        for (let r; !(r = await rd.read()).done;) await w.write(r.value);
+        let buf = new Uint8Array(0), at = from; // buf holds the bytes from offset `at` read but not yet used
+        // Passes on (or with skip, drops) the next n bytes of the group's read.
+        const take = async (n, skip) => {
+          while (n > 0) {
+            if (!buf.length) { const r = await rd.read(); if (r.done) throw new Error("short read from R2"); buf = r.value; }
+            const k = Math.min(n, buf.length);
+            if (!skip) await w.write(buf.subarray(0, k));
+            buf = buf.subarray(k); at += k; n -= k;
+          }
+        };
+        for (const [start, end] of g) {
+          await take(start - at, true);
+          await w.write(enc.encode(`\r\n--${boundary}\r\nContent-Type: ${type}\r\nContent-Range: bytes ${start}-${end}/${size}\r\n\r\n`));
+          await take(end - start + 1, false);
+        }
+        rd.cancel().catch(() => {});
       }
       await w.write(enc.encode(`\r\n--${boundary}--\r\n`));
       await w.close();

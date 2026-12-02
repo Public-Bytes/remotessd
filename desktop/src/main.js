@@ -287,8 +287,7 @@ const updater = {
     if (!app.isPackaged || env.REMOTESSD_NO_UPDATES === "1") return;
     try {
       const { autoUpdater } = require("electron-updater");
-      // One range per request: the release host caps the ranges it serves in one request.
-      autoUpdater.setFeedURL({ provider: "generic", url: this.feedBase(), useMultipleRangeRequest: false });
+      autoUpdater.setFeedURL({ provider: "generic", url: this.feedBase() });
       autoUpdater.autoDownload = false; // downloaded only after the feed's signature checks out (check below)
       autoUpdater.logger = { info: log, warn: log, error: log, debug: () => {} };
       autoUpdater.on("update-downloaded", (i) => { log(`update ${i.version} downloaded; installs on quit`); });
