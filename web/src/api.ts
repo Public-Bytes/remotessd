@@ -52,10 +52,10 @@ export type Usage = { drive: string; plan: string; planName: string; seats: numb
 export type Billing = { plan: string; planName?: string; seats: number; status: string; renews: string | null; endsAt?: string | null;
   paymentFailed?: string | null; limits?: { ops: number; storage: number }; canManage?: boolean };
 export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
-export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean };
+export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null };
 
 export const api = {
-  requestLink: (email: string) => post<{ ok: boolean; expiresIn: number; testLink?: string }>("/api/auth/request", { email }, false),
+  requestLink: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; testLink?: string }>("/api/auth/request", { email, captcha: captcha || undefined }, false),
   verify: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token }, false),
   logout: () => post("/api/auth/logout"),
   deleteLink: () => post<{ ok: boolean; expiresIn: number }>("/api/account/delete-link"),

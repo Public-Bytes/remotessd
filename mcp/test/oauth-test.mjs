@@ -1,7 +1,8 @@
 // End-to-end test of OAuth sign-in on the MCP server, with this script as the OAuth client (no AI model).
 // Reads the sign-in links from the drive Worker's dev-mode log (wrangler tail), so the drive must run with
 // EMAIL_MODE=log. Needs: MCP_URL (https://<mcp worker>), DRIVE_URL, DRIVE_WORKER (name, for wrangler tail),
-// TEST_EMAIL (default oauth-test@example.com; at most 5 sign-in links per address per hour).
+// TEST_EMAIL (default oauth-test@example.com; at most 5 sign-in links per address per hour), TURNSTILE_TOKEN
+// (default: Cloudflare's test token, accepted by the test secret).
 // With TEST_KEY (the drive Worker's secret) set, the test sends no email and needs no log: it asks the drive
 // Worker for the same link the sign-in page would email (x-test-key returns it), so it also runs against a
 // deployment that sends real email (staging).
@@ -104,9 +105,12 @@ async function authorize(as, prm, client, { where = "all", folder = "", mode = "
   let link;
   if (TEST_KEY) link = await testLink(`${MCP_URL}/authorize/verify?p=${p}`);
   else {
-    r = await br.post(`${MCP_URL}/authorize/email`, { p, email: EMAIL });
+    // A new address needs a Turnstile token when the drive Worker has the check on. Cloudflare's test secret
+    // accepts its test token; against a real widget, use an address that already has an account.
+    const ts = html.includes("cf-turnstile") ? { "cf-turnstile-response": process.env.TURNSTILE_TOKEN || "XXXX.DUMMY.TOKEN.XXXX" } : {};
+    r = await br.post(`${MCP_URL}/authorize/email`, { p, email: EMAIL, ...ts });
     html = await r.text();
-    ok(r.status === 200 && html.includes("Check your email"), "authorize: sign-in link requested", r.status);
+    ok(r.status === 200 && html.includes("Check your email"), "authorize: sign-in link requested", r.status + " " + (html.match(/class="warn"[^>]*>([^<]+)/) || [])[1]);
     link = await nextLink(VERIFY_RE);
   }
   if (checks) { // the link only works in the browser that started the flow

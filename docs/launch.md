@@ -13,6 +13,7 @@ The production stack is two Workers and their storage, deployed by `scripts/depl
 | R2 bucket (release files under `releases/`, bound as `RELEASES` and served at `/releases/` and `/install.sh`) | `remotessd-releases` | |
 | KV namespace (OAuth grants and tokens) | `remotessd-mcp-oauth` | |
 | Rate limits (`AUTH_RL`, `EMAIL_RL`) | namespace ids 7301, 7302 | |
+| Turnstile widget (sign-up check for new addresses) | `remotessd-signin` | sitekey in `TURNSTILE_SITEKEY` |
 
 `scripts/deploy.sh staging` deploys the same code and the same config under `remotessd-staging-*`
 names on workers.dev (releases in `remotessd-staging-releases`), with request caps on, Stripe in test
@@ -159,15 +160,27 @@ at the edge"): no real client comes near it. Then check that normal use still pa
     curl -s -o /dev/null -w '%{http_code}\n' https://mcp.remotessd.com/mcp     # 401: the MCP server answers
     APP_URL=https://app.remotessd.com MCP_URL=https://mcp.remotessd.com BILLING=1 scripts/smoke.sh
 
-## 5. Turnstile (owner, when sign-up spam appears)
+## 5. Sign-up limits and Turnstile
 
-Sign-in and agent sign-up emails are already limited per network (`EMAIL_RL`), per address (5 a day)
-and for new addresses over the whole deployment (`NEW_EMAIL_HOURLY`). If spam gets past those, add
-Turnstile: create a widget for `app.remotessd.com` in the dashboard (Turnstile, Add widget, managed
-mode), put the site key in the web app's sign-in form, store the secret with
-`npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.production.generated.json`, and verify
-the token in `/api/auth/request`. `/api/join` is called by agents, not browsers, so it keeps relying on
-the email limits.
+New addresses must pass Turnstile on the sign-in page (web app and MCP sign-in) and are capped per
+network and per hour; people who already have an account are never held up by either (operations.md,
+"Sign-up limits"). The widget `remotessd-signin` (managed mode; hostnames remotessd.com,
+app.remotessd.com, mcp.remotessd.com) has its sitekey in `TURNSTILE_SITEKEY` in both Worker templates.
+Its secret is set once on the app Worker, never committed:
+
+    npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.production.generated.json
+
+or by putting `TURNSTILE_SECRET` in the environment of `scripts/deploy.sh production`. Then check:
+
+    curl -s https://app.remotessd.com/api/config        # "turnstileSiteKey": the widget's sitekey
+
+Deploy the app Worker before the MCP Worker: the MCP binding uses the app Worker's `McpBinding`
+entrypoint (`scripts/deploy.sh` does them in that order). Apply migration `0006_new_address_guard.sql`
+before the app Worker (deploy.sh applies migrations first).
+
+The whole account shares one Email Sending daily quota. Ask Cloudflare to raise it before launch traffic
+needs it; when it runs out, sign-in answers 503 with "We can't send sign-in emails right now; please try
+again later." instead of failing silently.
 
 ## 6. Publish the desktop apps
 

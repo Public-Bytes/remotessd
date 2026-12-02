@@ -44,7 +44,12 @@
     // and at most MAX_ACCOUNTS accounts can be created. Leave DRIVE_CAP out of production.
     "DRIVE_CAP": "250000",
     "MAX_ACCOUNTS": "20",
-    "NEW_EMAIL_HOURLY": "100",
+    "NEW_EMAIL_HOURLY": "500",
+    "NEW_EMAIL_PER_IP_HOURLY": "3",
+    // Cloudflare's test sitekey that always passes without showing anything. Pair it with the test secret
+    // 1x0000000000000000000000000000000AA (npx wrangler secret put TURNSTILE_SECRET), or leave the secret
+    // unset to turn the check off.
+    "TURNSTILE_SITEKEY": "1x00000000000000000000BB",
     // Alerts are logged only (no ALERT_EMAIL) on test deployments unless set with --var.
     "ALERT_EMAIL": ""
   },
