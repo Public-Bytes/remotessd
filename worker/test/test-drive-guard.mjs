@@ -76,6 +76,17 @@ globalThis.fetch = async () => new Response("colo=TST\n"); // the drive's colo l
   ok(l2.status === 200 && l2.size === 2, `its keys and files are there after a restart (${l2.status})`);
   const bad = await d.op("stat", { path: "/a.txt" }, { h: "nope", op: "stat", method: "GET" });
   ok(bad.status === 401 && bad.error === "unknown key", "a wrong key for an existing drive gets the same answer as a made-up drive");
+
+  // The drive's own count of wrong keys per network, which sees every request whatever isolate sent it.
+  const st = [];
+  for (let i = 0; i < 22; i++) st.push((await d.op("stat", { path: "/a.txt" }, { h: "nope" + i, ip: "198.51.100.1" })).status);
+  ok(st.indexOf(429) === 20 && st.slice(0, 20).every((x) => x === 401), `the drive answers 429 after 20 wrong keys a minute from one network (${st.indexOf(429) + 1})`);
+  const e = await d.op("stat", { path: "/a.txt" }, { h: "nope", ip: "198.51.100.1" });
+  ok(e.errno === "ERATE" && e.retry_after > 0, "with ERATE and retry_after");
+  ok((await d.op("stat", { path: "/a.txt" }, { h: "nope", ip: "203.0.113.1" })).status === 401, "another network still gets 401");
+  ok((await d.op("stat", { path: "/a.txt" }, { h: await sha(session), ip: "198.51.100.1" })).status === 200, "the right key from that network still works at the drive");
+  const ws = await d.fetch(new Request("https://x/d/-/watch", { headers: { "x-rssd-auth": JSON.stringify({ h: "nope", ip: "198.51.100.1" }) } }));
+  ok(ws.status === 429, "and the change feed counts the same way");
 }
 {
   const db = new DatabaseSync(":memory:");
@@ -151,6 +162,19 @@ const call = (drive, k, ip) => worker.fetch(new Request(`https://app.example.com
   const call2 = (k) => worker.fetch(new Request(`https://app.example.com/d/${STALE}/list?path=/`, { headers: { authorization: "Bearer " + k, "cf-connecting-ip": ip } }), shared, { waitUntil() {} });
   const a = await call2(key(STALE, "S")), b = await call2(key(STALE, "S"));
   ok(a.status === 401 && b.status === 429, `AUTH_RL over its limit blocks the drive for the network at once (${a.status}, ${b.status})`);
+}
+
+{
+  // The drive's ERATE (its exact count) makes the Worker refuse that network and drive itself.
+  let woke = 0;
+  const erate = { idFromName: (n) => n, get: () => ({ op: async () => (woke++, { status: 429, errno: "ERATE", error: "too many requests with a wrong key for this drive from your network; wait a minute", retry_after: 42 }) }) };
+  const e2 = { DRIVE: erate, DRIVES: "" };
+  const ip = "198.51.100.202";
+  const go = () => worker.fetch(new Request(`https://app.example.com/d/${STALE}/list?path=/`, { headers: { authorization: "Bearer " + key(STALE, "S"), "cf-connecting-ip": ip } }), e2, { waitUntil() {} });
+  const r1 = await go();
+  ok(r1.status === 429 && r1.headers.get("retry-after") === "42", `the drive's 429 ERATE gets a Retry-After header (${r1.headers.get("retry-after")})`);
+  const r2 = await go();
+  ok(r2.status === 429 && woke === 1, "and the Worker then answers that network and drive itself");
 }
 
 process.exit(fails ? 1 : 0);

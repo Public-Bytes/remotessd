@@ -116,6 +116,7 @@ export class AccountDrive extends BaseDrive {
     this.sqliteHard = this.sqliteMax;
     this.acctCalls = { day: "", n: 0 };
     this.attached = new WeakMap();
+    this.badKeys = new Map();
     if (this.empty) { this.acct = {}; this.keys = new Map(); this.keysById = new Map(); } else this.openAccount();
   }
   // A drive's tables are created by its first call from the service itself (signing in creates the account's
@@ -129,6 +130,18 @@ export class AccountDrive extends BaseDrive {
     this.openTables();
     this.openAccount();
     return null;
+  }
+  // Wrong keys per network (the client IP the Worker passes in auth.ip), in memory only. The Worker's own
+  // counts (src/badkey.js) are per isolate, and a client opening new connections reaches many isolates;
+  // this object sees every request for its drive, so past 20 wrong keys a minute from one network it
+  // answers 429 ERATE, which the Worker then answers itself for that network and drive.
+  badKeyCount(auth, r) {
+    if (!r || r.status !== 401 || !auth || !auth.ip) return r;
+    const now = Date.now();
+    let c = this.badKeys.get(auth.ip);
+    if (!c || c.until <= now) { c = { n: 0, until: now + 60_000 }; this.badKeys.set(auth.ip, c); if (this.badKeys.size > 1000) this.badKeys.clear(); }
+    if (++c.n <= 20) return r;
+    return err(429, "ERATE", "too many requests with a wrong key for this drive from your network; wait a minute", { retry_after: Math.ceil((c.until - now) / 1000) });
   }
   openAccount() {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
@@ -284,7 +297,7 @@ export class AccountDrive extends BaseDrive {
   async op(name, a = {}, auth) {
     this.mark(name);
     const no = this.opened(auth);
-    if (no) return no;
+    if (no) return this.badKeyCount(auth, no);
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
       if (name === "signin" && r.fresh) this.forgiveUsage();
@@ -292,10 +305,10 @@ export class AccountDrive extends BaseDrive {
         const s = this.settle();
         if (this.lastCost) this.lastCost = { ops: this.lastCost.ops + s.ops, ...s.used };
       }
-      return this.cost(r, auth);
+      return this.cost(this.badKeyCount(auth, r), auth);
     }
     const r = await this.driveOp(name, a, auth);
-    return this.cost(r, auth);
+    return this.cost(this.badKeyCount(auth, r), auth);
   }
   // Dev deployments return what a request used (_cost), for the cost measurements in docs/billing.md.
   cost(r, auth) {
@@ -391,10 +404,10 @@ export class AccountDrive extends BaseDrive {
     this.mark("watch");
     let auth = null;
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
-    const no = this.opened(auth);
+    const no = this.badKeyCount(auth, this.opened(auth));
     if (no) return Response.json(no, { status: no.status });
     let k = this.check(auth, true);
-    if (k.status) return Response.json(k, { status: k.status });
+    if (k.status) { k = this.badKeyCount(auth, k); return Response.json(k, { status: k.status }); }
     if (k.kind === "ticket") { // one use: the feed then runs as the key that asked for the ticket
       this.deleteKey(k);
       k = this.check({ h: (this.keysById.get(k.name) || {}).hash });

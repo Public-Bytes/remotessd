@@ -272,6 +272,7 @@ export default {
       if (!k) return J({ errno: "EAUTH", error: "malformed key" }, 401);
       if (drive !== "-" && drive !== k.drive) return J({ errno: "EACCES", error: "this key is for another drive" }, 403);
       drive = k.drive; auth = k.auth;
+      if (ip) auth.ip = ip; // the drive counts wrong keys per network too, in memory
       const blocked = ip ? badKeyBlock(ip, drive) : null;
       if (blocked) return blocked;
     } else if (devKey || u.pathname === "/_purge") {
@@ -332,7 +333,7 @@ export default {
         }
       } catch {}
     }
-    if (res.status === 401 && ip && tok) await badKey(env, ip, drive);
+    if ((res.status === 401 || res.status === 429) && ip && tok) res = await badKey(env, ip, drive, res);
     if (m && m[2] === "read" && u.searchParams.get("dl") === "1" && res.ok) { // download link: save as a file
       const name = (u.searchParams.get("path") || "file").split("/").filter(Boolean).pop() || "file";
       const h = new Headers(res.headers);

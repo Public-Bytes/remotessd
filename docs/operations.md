@@ -200,11 +200,19 @@ The app Worker refuses clients that keep sending wrong keys before they wake a d
 | wrong-key answers per network (client IP) and drive | 20 a minute | that drive is refused to that network for a minute | `AUTH_RL` |
 | different drives a network sends wrong keys for | 60 a minute | every drive is refused to that network for a minute | `AUTH_IP_RL` |
 
-Each Worker isolate counts on its own, so the limits hold without the bindings for a client that keeps
-reaching the same isolate. The rate-limit bindings add a count shared across the Cloudflare location; it
-is approximate and in practice lets many more requests through than its limit (measured: about 5 of 200
-quick wrong-key requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that
-is unique on the account.
+Three counts decide, and any of them blocks:
+
+- Each Worker isolate counts on its own. A client that keeps its connection open (the mount, the CLI, the
+  SDKs) keeps reaching the same isolate, so this one stops a stale client quickly and costs nothing.
+- The drive's Durable Object counts the wrong keys it sees per network, in memory only (the address is never
+  stored), so it is exact even for a client that opens a new connection for every request. Past 20 in a
+  minute it answers `429 ERATE` itself, and the isolate that gets that answer refuses the network and drive
+  from then on. The right key from that network still works at the drive. Each such request still wakes the
+  drive until every isolate it lands on has seen the refusal.
+- The rate-limit bindings add a count shared across the Cloudflare location. It is approximate and in
+  practice lets many more requests through than its limit (measured: about 5 of 200 quick wrong-key
+  requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that is unique on
+  the account.
 
 Refusals are `429 {"errno":"ERATE","retry_after":<s>}` with a `Retry-After` header, logged as `refusal`
 events. A person refused this way usually has a client with a revoked or expired key on that drive (the
