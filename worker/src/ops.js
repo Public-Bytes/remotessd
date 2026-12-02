@@ -62,10 +62,10 @@ export class RemotessdDrive extends AccountDrive {
     });
     try { this.ctx.waitUntil(p); } catch {}
   }
-  check(auth, watch) {
+  check(auth, watch, dl) {
     if (this.gone || this.acct.deleting) return err(410, "EGONE", "this account was deleted");
     if (this.acct.suspended === "1") return err(403, "ESUSPENDED", "this account is suspended; contact support");
-    return super.check(auth, watch);
+    return super.check(auth, watch, dl);
   }
   async op(name, a = {}, auth) {
     if (name.startsWith("admin_")) {

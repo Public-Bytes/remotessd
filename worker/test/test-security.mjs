@@ -2,7 +2,8 @@
 // Usage: BASE=https://... TEST_KEY=... DEV_KEY=<dev x-key> node worker/test/test-security.mjs
 // Checks: a folder-limited key can't learn other files' names or bytes (pack references, tree paging),
 // new paths can't hold "." or ".." names, a file read in a browser can't run as a page on the app's origin,
-// and clone URLs and git names are checked. The git-name checks also run without BASE.
+// download links carry a one-time ticket instead of a key, and clone URLs and git names are checked. The
+// git-name checks also run without BASE. QUICK=1 skips the 5-minute wait for a download ticket to expire.
 import { badName, goodBranch } from "../src/gitnames.js";
 
 let fails = 0;
@@ -86,6 +87,28 @@ ok(page.status === 200 && page.h.get("content-type") === "application/octet-stre
 ok(page.h.get("x-content-type-options") === "nosniff", "read answers with nosniff");
 ok(/sandbox/.test(page.h.get("content-security-policy") || ""), "read answers with a sandbox CSP", page.h.get("content-security-policy"));
 
+// --- download links: a one-time ticket for one file, never a key ---
+await write(A, "/in/dl.txt", "download me");
+const mkLink = async (p = "/in/dl.txt") => (await http("POST", "/api/links", { key: A, body: { path: p } })).j;
+const ticketOf = (l) => new URL(l.url).searchParams.get("ticket");
+const viaLink = (l, edit = (q) => q) => { const u = new URL(l.url); edit(u.searchParams); return http("GET", u.pathname + u.search); };
+const L1 = await mkLink();
+ok(/[?&]ticket=rssd_/.test(L1.url) && !/[?&]key=/.test(L1.url) && L1.expires - Date.now() <= 5 * 60 * 1000 + 1000, "a download link carries a ticket, not a key", L1.url.replace(/ticket=[^&]+/, "ticket=…"));
+const T1 = ticketOf(L1);
+ok((await d(T1, "read", { path: "/in/dl.txt" })).status === 401, "a download ticket can't be used as a bearer key");
+ok((await http("GET", `/d/-/read?path=${encodeURIComponent("/in/dl.txt")}&key=${T1}`)).status === 401, "a download ticket can't be used as ?key=");
+ok((await d(T1, "stat", { path: "/in/dl.txt" })).status === 401, "a download ticket can't stat");
+const wsOpen = (q) => new Promise((res) => { const ws = new WebSocket(BASE.replace(/^http/, "ws") + "/d/-/watch?" + q); ws.onopen = () => { ws.close(); res(true); }; ws.onerror = () => res(false); });
+ok(!(await wsOpen("ticket=" + encodeURIComponent(T1))), "a download ticket can't open the change feed");
+const other = await viaLink(L1, (q) => q.set("path", "/in/x.html"));
+ok(other.status === 403, "a download ticket can't read another file", other.j);
+ok((await viaLink(L1, (q) => q.set("version", "1"))).status === 403, "a download ticket can't read an older version");
+ok(!(await http("GET", "/api/keys", { key: A })).j.keys.some((x) => x.kind === "dlticket"), "download tickets don't show in the key list");
+const got = await viaLink(L1);
+ok(got.status === 200 && got.b.toString() === "download me" && /attachment/.test(got.h.get("content-disposition") || ""), "the download link reads its file; refused tries don't use it up", got.status);
+ok((await viaLink(L1)).status === 401, "the download link works only once");
+ok((await http("POST", "/api/links", { key: K, body: { path: "/in/dl.txt" } })).status === 403, "an agent key can't make download links");
+
 // --- clone URLs ---
 for (const url of ["https://127.0.0.1/x.git", "https://1.2.3.4/x.git", "https://git.internal/x.git", "http://example.com/x.git"]) {
   const r = await d(A, "clone", {}, { method: "POST", body: JSON.stringify({ url, path: "/c-" + run }) });
@@ -94,6 +117,19 @@ for (const url of ["https://127.0.0.1/x.git", "https://1.2.3.4/x.git", "https://
 const dots = await d(A, "clone", {}, { method: "POST", body: JSON.stringify({ url: "https://github.com/octocat/Hello-World", path: "/in/../c" }) });
 ok(dots.status === 400, "clone into a .. path is refused", dots.j);
 
+const L2 = await mkLink();
 await http("POST", "/api/auth/logout", { key: A });
+ok((await viaLink(L2)).status === 401, "a download link stops working when its session signs out");
+if (!process.env.QUICK) {
+  // A link from a second session, since the first has signed out.
+  const relink = await http("POST", "/api/auth/request", { body: { email: `sec-${run}@example.com` }, headers: { "x-test-key": TEST_KEY } });
+  const B = (await http("POST", "/api/auth/verify", { body: { token: new URL(relink.j.testLink).searchParams.get("token") } })).j.session;
+  const L4 = (await http("POST", "/api/links", { key: B, body: { path: "/in/dl.txt" } })).j;
+  console.log("waiting 5 minutes for a download link to expire (QUICK=1 skips this)");
+  await new Promise((r) => setTimeout(r, 5 * 60 * 1000 + 2000));
+  const late = await viaLink(L4);
+  ok(late.status === 401 && /expired/.test((late.j && late.j.error) || ""), "a download link expires after 5 minutes", late.j);
+  await http("POST", "/api/auth/logout", { key: B });
+}
 console.log(fails ? `${fails} FAILED` : "all passed");
 process.exit(fails ? 1 : 0);

@@ -186,14 +186,15 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   }
   // A one-time ticket, valid 60 s, for opening the change feed (watch?ticket=) without putting the key in a URL.
   if (path === "/api/watch-ticket" && req.method === "POST") return call("watch_ticket");
-  // A download link: a read-only key for one file that expires in 5 minutes. The native shells open it in
-  // the system browser; the browser app uses it too, so big files stream straight to disk.
+  // A download link: a one-time ticket for one file that expires in 5 minutes, so no key is put in a URL.
+  // The native shells open it in the system browser; the browser app uses it too, so big files stream
+  // straight to disk.
   if (path === "/api/links" && req.method === "POST") {
     const p = String((await body()).path || "");
     if (!p.startsWith("/")) return J({ errno: "EINVAL", error: "path must start with /" }, 400);
     const r = await k.stub.op("link_create", { path: p }, k.auth);
     if (r.status !== 200) return out(r);
-    const url = `${u.origin}/d/-/read?path=${encodeURIComponent(r.path)}&dl=1&key=${r.key}`;
+    const url = `${u.origin}/d/-/read?path=${encodeURIComponent(r.path)}&dl=1&ticket=${encodeURIComponent(r.ticket)}`;
     return J({ url, expires: r.expires });
   }
   return J({ errno: "ENOENT", error: "no such API" }, 404);
@@ -262,8 +263,10 @@ export default {
     if (!m && u.pathname !== "/_purge") return J({ errno: "ENOENT", error: "not found" }, 404);
     let drive = m && m[1], auth;
     // Browsers and Node's WebSocket can't set headers, so the change feed takes ?ticket= (from
-    // POST /api/watch-ticket) and, for older clients, ?key=. Download links carry a short-lived ?key=.
-    const qk = m && m[2] === "watch" ? u.searchParams.get("ticket") || u.searchParams.get("key") : m && m[2] === "read" ? u.searchParams.get("key") : null;
+    // POST /api/watch-ticket) and download links take ?ticket= (from POST /api/links). Both still take
+    // ?key= from older clients; neither query value is ever logged (src/obs.js logs paths only).
+    const qt = m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("ticket") : null;
+    const qk = qt || (m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("key") : null);
     const tok = bearer(req) || (TOKEN_RE.test(qk || "") ? qk : null);
     const ip = req.headers.get("cf-connecting-ip") || "";
     if (ip && BAD_KEY_IPS.size) {
@@ -284,6 +287,7 @@ export default {
     const over = m && OVER_LIMIT.get(drive);
     if (over && over.n >= 20 && over.until > Date.now() && (over.all || !(READ_OPS.has(m[2]) || (m[2] === "chunk" && req.method === "GET")))) return J(over.body, 429);
     if (m) { auth.op = m[2]; auth.method = req.method; }
+    if (m && m[2] === "read" && !bearer(req) && qt && tok === qt) auth.dl = true; // a download ticket may be redeemed
     // A big-file read is charged per R2 object it streams, so the drive needs the range asked for.
     if (m && m[2] === "read") auth.rng = { range: req.headers.get("range"), off: u.searchParams.get("off"), len: u.searchParams.get("len") };
     if (env.DEV === "1" && req.headers.get("x-cost") === "1") auth.cost = true; // dev: answers carry _cost

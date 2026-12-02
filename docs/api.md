@@ -361,8 +361,9 @@ From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository
 `POST /api/watch-ticket` with the key in the header, which answers `{"ticket": "rssd_...", "expires": <ms>}`,
 and open `watch?ticket=<ticket>`. A ticket works once, within 60 seconds, only for the change feed, and the
 feed then runs with the rights of the key that asked for it (its folder, and it closes when that key is
-turned off). Any session or agent key can get one. `watch?key=<key>` still works for older clients, but it
-puts the key in the URL, where proxies and logs may keep it. Each change to the drive arrives as one JSON text message. With `&batch=1`, changes made within about 25 ms arrive together: a message is then either one change or a JSON array of changes, in order. A busy drive sends far fewer messages this way; the mount and the web app use it.
+turned off). Any session or agent key can get one. `watch?key=<key>` is still accepted from older clients
+but is deprecated: it puts the key in the URL, where proxies, browser history and logs may keep it. Clients
+should use a ticket. Each change to the drive arrives as one JSON text message. With `&batch=1`, changes made within about 25 ms arrive together: a message is then either one change or a JSON array of changes, in order. A busy drive sends far fewer messages this way; the mount and the web app use it.
 
 ```json
 {"type": "commit", "path": "/docs/a.txt", "version": 4, "c": "cli", "t": 1796072610067}
@@ -580,7 +581,7 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `GET /api/version` | `{"build":"<id>","apiVersion":1}`. The build id comes from the deployed app's `build.json`. Open apps check it every 2 minutes and on focus, and reload when it changes (never during an upload). |
 | `GET /api/config` | `{"apiUrl","mcpUrl","billing"}` for the Connect screen; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. |
 | `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
-| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a read-only key limited to that file that expires in 5 minutes, and answers with `Content-Disposition: attachment`. These keys don't appear in `GET /api/keys`. |
+| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a one-time ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file once, within 5 minutes, while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file, not twice), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |
 | `DELETE /api/account {"confirm"}` | Session only. Deletes the account and all its data (see below). `confirm` must be the account's email address (case and surrounding spaces don't matter). |

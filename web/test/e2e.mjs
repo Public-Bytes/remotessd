@@ -280,9 +280,10 @@ async function run(combo) {
     await page.getByRole("button", { name: "Download" }).click();
     for (let i = 0; i < 50 && !(await page.evaluate(() => window.__opened.length)); i++) await page.waitForTimeout(100);
     const u = await page.evaluate(() => window.__opened[0]);
-    check(t("shell download opens short-lived link outside the app"), u.includes("/d/-/read?") && u.includes("dl=1"), u.replace(/key=[^&]+/, "key=…"));
+    check(t("shell download opens a one-time link outside the app, with no key in it"), u.includes("/d/-/read?") && u.includes("dl=1") && /[?&]ticket=/.test(u) && !/[?&]key=/.test(u), u.replace(/(key|ticket)=[^&]+/g, "$1=…"));
     const r = await ctx.request.get(u);
     check(t("download link bytes"), Buffer.compare(await r.body(), PNG) === 0 && /attachment/.test(r.headers()["content-disposition"] || ""));
+    check(t("download link works only once"), (await ctx.request.get(u)).status() === 401);
   } else {
     const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download" }).click()]);
     const bytes = readFileSync(await dl.path());

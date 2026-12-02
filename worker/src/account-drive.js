@@ -231,7 +231,8 @@ export class AccountDrive extends BaseDrive {
 
   // Returns the key row for a valid auth, or an error.
   // watch: the change feed is opening, the one place a watch ticket is accepted.
-  check(auth, watch) {
+  // dl: a download link is being read with ?ticket=, the one place a download ticket is accepted.
+  check(auth, watch, dl) {
     if (!auth) return err(401, "EAUTH", "missing key");
     if (auth.dev) return this.env.DEV === "1" ? { id: null, kind: "dev", scope: null, ro: 0 } : err(401, "EAUTH", "dev key not allowed");
     const k = this.keys.get(auth.h);
@@ -239,6 +240,7 @@ export class AccountDrive extends BaseDrive {
     if (k.revoked) return err(401, "EAUTH", "key turned off");
     if (k.expires && Date.now() >= k.expires) return err(401, "EAUTH", "key expired");
     if (k.kind === "ticket" && !watch) return err(401, "EAUTH", "a watch ticket only opens the change feed");
+    if (k.kind === "dlticket" && !dl) return err(401, "EAUTH", "a download ticket only works in its download link");
     return k;
   }
   // Folder scope and read-only rules. May narrow a search to the key's folder. Returns an error or null.
@@ -285,8 +287,14 @@ export class AccountDrive extends BaseDrive {
   }
   async driveOp(name, a, auth) {
     this.settle(); // anything used since the last request (an alarm, another request's await) is charged first
-    const k = this.check(auth);
+    const k = this.check(auth, false, name === "read" && !!(auth && auth.dl));
     if (k.status) return k;
+    if (k.kind === "dlticket") { // one use, for the current version of its one file
+      if (norm(a.path) !== k.scope || a.vid != null || a.version != null) return err(403, "EACCES", "this download ticket is for another file");
+      this.deleteKey(k);
+      const by = this.check({ h: (this.keysById.get(k.name) || {}).hash }); // the session that asked for it
+      if (by.status) return by;
+    }
     if (DEV_OPS.has(name) && k.kind !== "dev") return err(403, "EACCES", "internal operation");
     if (WORKER_OPS.has(name) && !a.uncounted) return err(403, "EACCES", "internal operation");
     const d = this.allow(k, name, a, auth);
@@ -569,14 +577,15 @@ export class AccountDrive extends BaseDrive {
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list":
-        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket").sort((x, y) => x.created - y.created).map(publicKey) };
-      case "link_create": { // short-lived read-only key for one file: a download link the web app opens in a browser
+        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created).map(publicKey) };
+      case "link_create": { // one-time ticket for one file, valid 5 minutes: a download link the web app opens in a browser
         const now = Date.now(), path = norm(a.path);
-        for (const x of [...this.keys.values()]) if (x.kind === "link" && x.expires < now) this.deleteKey(x);
+        // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
+        for (const x of [...this.keys.values()]) if ((x.kind === "dlticket" || x.kind === "link") && x.expires < now) this.deleteKey(x);
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
-        this.insertKey({ id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "link", name: "download link",
+        this.insertKey({ id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "dlticket", name: k.id,
           scope: path, ro: 1, expires: now + 5 * 60 * 1000, revoked: null, created: now });
-        return { status: 200, key: token, drive: this.acct.drive, path, expires: now + 5 * 60 * 1000 };
+        return { status: 200, ticket: token, drive: this.acct.drive, path, expires: now + 5 * 60 * 1000 };
       }
       case "keys_create": {
         const folder = norm(a.folder || "/");
