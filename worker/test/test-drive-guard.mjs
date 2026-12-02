@@ -2,7 +2,8 @@
 // - a drive's Durable Object creates its tables only on a call from the service itself (sign-in) or the dev
 //   key: a request with a well-formed key for a drive that doesn't exist is refused and stores nothing;
 // - wrong-key refusals are counted per network and drive (AUTH_RL), so a stale key blocks only its own drive
-//   from that network, and per network over different drives (AUTH_IP_RL).
+//   from that network, and per network over different drives; in each isolate, and with AUTH_RL and AUTH_IP_RL
+//   across the location.
 // Usage: node worker/test/test-drive-guard.mjs   (Node 22.13+ for node:sqlite)
 import { register } from "node:module";
 
@@ -134,14 +135,22 @@ const call = (drive, k, ip) => worker.fetch(new Request(`https://app.example.com
   const g = await call(GOOD, key(GOOD, "G"), ip);
   const b = await g.json();
   ok(g.status === 429 && /from your network/.test(b.error) && g.headers.get("retry-after"), "then every drive from that network gets 429 with retry-after for a minute");
-  ok(wenv.AUTH_IP_RL.n.get("badkeyip:" + ip) === 61, "each drive is counted once a minute per isolate, not per request");
+  ok(wenv.AUTH_IP_RL.n.get("badkeyip:" + ip) === 60, `AUTH_IP_RL is asked once per drive, not per request (${wenv.AUTH_IP_RL.n.get("badkeyip:" + ip)})`);
 }
 {
-  // Without the rate-limit bindings nothing is blocked (they are optional).
+  // Without the rate-limit bindings, each isolate's own count still blocks.
   const plain = { DRIVE: ns, DRIVES: "" };
-  let n429 = 0;
-  for (let i = 0; i < 30; i++) { const r = await worker.fetch(new Request(`https://app.example.com/d/${STALE}/list?path=/`, { headers: { authorization: "Bearer " + key(STALE, "S"), "cf-connecting-ip": "198.51.100.200" } }), plain, { waitUntil() {} }); if (r.status === 429) n429++; }
-  ok(n429 === 0, "without AUTH_RL and AUTH_IP_RL nothing is blocked");
+  const statuses = [];
+  for (let i = 0; i < 23; i++) statuses.push((await worker.fetch(new Request(`https://app.example.com/d/${STALE}/list?path=/`, { headers: { authorization: "Bearer " + key(STALE, "S"), "cf-connecting-ip": "198.51.100.200" } }), plain, { waitUntil() {} })).status);
+  ok(statuses.indexOf(429) === 21, `without AUTH_RL the isolate blocks after 20 wrong keys too (429 on request ${statuses.indexOf(429) + 1})`);
+}
+{
+  // A shared count that is over (another isolate saw the rest) blocks at once.
+  const shared = { DRIVE: ns, DRIVES: "", AUTH_RL: { limit: async () => ({ success: false }) } };
+  const ip = "198.51.100.201";
+  const call2 = (k) => worker.fetch(new Request(`https://app.example.com/d/${STALE}/list?path=/`, { headers: { authorization: "Bearer " + k, "cf-connecting-ip": ip } }), shared, { waitUntil() {} });
+  const a = await call2(key(STALE, "S")), b = await call2(key(STALE, "S"));
+  ok(a.status === 401 && b.status === 429, `AUTH_RL over its limit blocks the drive for the network at once (${a.status}, ${b.status})`);
 }
 
 process.exit(fails ? 1 : 0);

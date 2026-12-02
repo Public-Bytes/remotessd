@@ -193,19 +193,24 @@ A blocked client gets HTTP 429 from Cloudflare (not JSON) for 10 seconds. The mo
 
 ### Wrong keys
 
-The app Worker refuses clients that keep sending wrong keys before they wake a drive (`src/badkey.js`),
-with two optional rate-limit bindings in `wrangler.jsonc`:
+The app Worker refuses clients that keep sending wrong keys before they wake a drive (`src/badkey.js`):
 
-| binding | counts | over the limit |
-|---|---|---|
-| `AUTH_RL` (20 a minute) | wrong-key answers per network (client IP) and drive | that drive is refused to that network for a minute |
-| `AUTH_IP_RL` (60 a minute) | different drives a network sends wrong keys for, each counted once a minute | every drive is refused to that network for a minute |
+| counts | limit | over the limit | shared count (optional binding) |
+|---|---|---|---|
+| wrong-key answers per network (client IP) and drive | 20 a minute | that drive is refused to that network for a minute | `AUTH_RL` |
+| different drives a network sends wrong keys for | 60 a minute | every drive is refused to that network for a minute | `AUTH_IP_RL` |
+
+Each Worker isolate counts on its own, so the limits hold without the bindings for a client that keeps
+reaching the same isolate. The rate-limit bindings add a count shared across the Cloudflare location; it
+is approximate and in practice lets many more requests through than its limit (measured: about 5 of 200
+quick wrong-key requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that
+is unique on the account.
 
 Refusals are `429 {"errno":"ERATE","retry_after":<s>}` with a `Retry-After` header, logged as `refusal`
-events. A person locked out by `AUTH_RL` usually has a client with a revoked or expired key on that drive;
-other drives on the same network are unaffected. Rate-limit bindings count per Cloudflare location and
-are approximate, and the block lists are kept per Worker isolate, so a few more requests may reach a drive
-before every isolate refuses them. Each binding needs a `namespace_id` that is unique on the account.
+events. A person refused this way usually has a client with a revoked or expired key on that drive (the
+mount, a script, an agent); other drives on the same network are unaffected. Requests with the right key
+for that drive from that network are refused too until the minute is over, so fix or stop the stale
+client.
 
 A key with a well-formed but made-up drive id reaches a Durable Object that has never been created. It
 answers `401 EAUTH` ("unknown key", the same as a wrong key for a real drive) and stores nothing: a drive's
