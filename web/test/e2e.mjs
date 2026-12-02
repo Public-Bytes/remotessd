@@ -412,12 +412,25 @@ async function run(combo) {
   const after = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + token } });
   check(t("sign out ends the session"), after.status() === 401);
 
-  // ---- sign in again, then delete the account
+  // ---- sign in again from the website's ?plan=team link; the emailed link opens in a new tab and lands on
+  // Billing with that plan picked. Then delete the account.
   testLink = null;
+  await page.goto(APP + "/?plan=team");
+  check(t("?plan is taken off the address"), !new URL(page.url()).search.includes("plan="));
   await page.getByLabel("Email").fill(email);
   await page.getByRole("button", { name: /Email me/ }).click();
   await page.getByTestId("check-inbox").waitFor();
-  await page.goto(testLink);
+  const tab = await ctx.newPage();
+  await tab.goto(testLink);
+  await tab.getByRole("heading", { level: 1, name: "Billing" }).waitFor({ timeout: 15000 }).catch(() => {});
+  check(t("?plan=team survives the email link (new tab) and lands on Billing"), new URL(tab.url()).pathname === "/billing", tab.url());
+  if (billingOn) {
+    const focused = await tab.waitForFunction(() => document.activeElement?.closest("label")?.textContent?.startsWith("Seats"), null, { timeout: 10000 }).then(() => true, () => false);
+    check(t("…with the Team seats field focused"), focused);
+  }
+  await tab.screenshot({ path: `${SHOTS}/${name}-15-signin-plan-team.png` });
+  await tab.close();
+  await page.goto(APP + "/files");
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   await deleteFlow();
 
