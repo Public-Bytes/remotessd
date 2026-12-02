@@ -14,7 +14,9 @@ node "$(dirname "$0")/sign.mjs" verify "$SRC" >/dev/null || { echo "release fold
 WRANGLER=${WRANGLER:-npx wrangler}
 put() { $WRANGLER r2 object put "$BUCKET/$PREFIX$1" --file "$SRC/$1" --remote >/dev/null && echo "uploaded $1"; }
 cd "$SRC"
-mapfile -t files < <(find . -type f ! -name '.*' | sed 's|^\./||' | sort)
+# Hidden files and folders are never release files: wrangler writes its account cache to .wrangler/ in
+# the working directory, which is this folder.
+mapfile -t files < <(find . -type f ! -path '*/.*' | sed 's|^\./||' | sort)
 for f in "${files[@]}"; do
   case $f in install.sh | */latest | */latest.sig | */latest*.yml | */latest*.yml.sig | */latest*.json) ;; *) put "$f" ;; esac
 done

@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds remotessd-mount for macOS (arm64 and x86_64, joined with lipo) into bin/darwin-universal/.
-# Run on a Mac with Go installed. usage: scripts/prepare-mount-mac.sh [version]
+# Run on a Mac with Go installed. usage: scripts/prepare-mount-mac.sh [mount version]
+# The version is the mount's (release/build.sh), not the app's; it defaults to $RELEASE_VERSION.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-V=${1:-$(node -p 'require("./package.json").version')}
+V=${1:-${RELEASE_VERSION:?pass the mount version or set RELEASE_VERSION}}
 OUT=$HERE/bin/darwin-universal
 mkdir -p "$OUT"
 cd "$HERE/../mount"
