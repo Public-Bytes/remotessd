@@ -3,7 +3,7 @@
 // mcp/wrangler.jsonc), so staging and production differ only in the fields set here.
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, releasesBucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,
-// and for the app optionally driveCap, maxAccounts, newEmailHourly, alertEmail, rateLimitIds [auth, email].
+// and for the app optionally driveCap, maxAccounts, newEmailHourly, alertEmail, rateLimitIds [auth, email, auth per network].
 // The app keeps the template's entry (src/ops.js), cron trigger and alert thresholds.
 import { readFileSync, writeFileSync } from "node:fs";
 

@@ -12,7 +12,7 @@ The production stack is two Workers and their storage, deployed by `scripts/depl
 | R2 bucket (file chunks) | `remotessd-chunks` | |
 | R2 bucket (release files under `releases/`, bound as `RELEASES` and served at `/releases/` and `/install.sh`) | `remotessd-releases` | |
 | KV namespace (OAuth grants and tokens) | `remotessd-mcp-oauth` | |
-| Rate limits (`AUTH_RL`, `EMAIL_RL`) | namespace ids 7301, 7302 | |
+| Rate limits (`AUTH_RL`, `EMAIL_RL`, `AUTH_IP_RL`) | namespace ids 7301, 7302, 7303 | |
 
 `scripts/deploy.sh staging` deploys the same code and the same config under `remotessd-staging-*`
 names on workers.dev (releases in `remotessd-staging-releases`), with request caps on, Stripe in test

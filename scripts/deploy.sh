@@ -52,7 +52,7 @@ case $ENVNAME in
   staging)
     APP_NAME=remotessd-staging-app; MCP_NAME=remotessd-staging-mcp; BUCKET=remotessd-staging-chunks; RBUCKET=remotessd-staging-releases
     DB=remotessd-staging-db
-    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322]'
+    KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322, 7323]'
     [ -z "${STRIPE_SECRET_KEY:-}" ] || [[ $STRIPE_SECRET_KEY =~ ^(sk|rk)_test_ ]] || die "staging takes Stripe test (sandbox) keys only"
     ;;
   *) die "usage: scripts/deploy.sh staging|production" ;;

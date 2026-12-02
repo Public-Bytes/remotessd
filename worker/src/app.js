@@ -6,6 +6,7 @@
 // The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
 // its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
 import driveWorker from "./drive.js";
+import { badKey, badKeyBlock } from "./badkey.js";
 import { AccountDrive, sha, safeEq, testKeyOk, READ_OPS } from "./account-drive.js";
 import { sendEmail, brandEmail, emailGuard } from "./email.js";
 import { planFor } from "./plans.js";
@@ -35,9 +36,6 @@ async function buildId(env, u) {
 }
 const out = (r) => { const { status, ...rest } = r; return J(rest, status || 200); };
 const bearer = (req) => ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1] || null;
-// Networks that sent many requests with a wrong key recently (per isolate): answered here, without
-// waking a drive. The optional rate-limit binding AUTH_RL decides when a network is put on the list.
-const BAD_KEY_IPS = new Map();
 // Drives over their monthly limit whose clients keep sending (20 refusals in a minute in this isolate):
 // refused here for a minute without waking the drive. all: reads are over too, else only writes.
 const OVER_LIMIT = new Map();
@@ -269,16 +267,13 @@ export default {
     const qk = qt || (m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("key") : null);
     const tok = bearer(req) || (TOKEN_RE.test(qk || "") ? qk : null);
     const ip = req.headers.get("cf-connecting-ip") || "";
-    if (ip && BAD_KEY_IPS.size) {
-      const until = BAD_KEY_IPS.get(ip);
-      if (until > Date.now()) return J({ errno: "ERATE", error: "too many requests with a wrong key; wait a minute" }, 429);
-      if (until) BAD_KEY_IPS.delete(ip);
-    }
     if (tok) {
       const k = await keyStub(env, tok);
       if (!k) return J({ errno: "EAUTH", error: "malformed key" }, 401);
       if (drive !== "-" && drive !== k.drive) return J({ errno: "EACCES", error: "this key is for another drive" }, 403);
       drive = k.drive; auth = k.auth;
+      const blocked = ip ? badKeyBlock(ip, drive) : null;
+      if (blocked) return blocked;
     } else if (devKey || u.pathname === "/_purge") {
       auth = { dev: true };
     } else {
@@ -337,9 +332,7 @@ export default {
         }
       } catch {}
     }
-    if (res.status === 401 && ip && env.AUTH_RL) {
-      try { if (!(await env.AUTH_RL.limit({ key: "badkey:" + ip })).success) { BAD_KEY_IPS.set(ip, Date.now() + 60_000); if (BAD_KEY_IPS.size > 10000) BAD_KEY_IPS.clear(); } } catch {}
-    }
+    if (res.status === 401 && ip && tok) await badKey(env, ip, drive);
     if (m && m[2] === "read" && u.searchParams.get("dl") === "1" && res.ok) { // download link: save as a file
       const name = (u.searchParams.get("path") || "file").split("/").filter(Boolean).pop() || "file";
       const h = new Headers(res.headers);
