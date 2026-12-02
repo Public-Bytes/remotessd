@@ -1,7 +1,7 @@
 # remotessd
 
 Python client for [remoteSSD](https://remotessd.com), a shared drive for people and AI agents.
-Python 3.9 or later; the only dependency is [httpx](https://www.python-httpx.org/).
+Python 3.10 or later; the only dependency is [httpx](https://www.python-httpx.org/).
 
 AI agents setting up a drive for someone: follow https://remotessd.com/join.txt.
 

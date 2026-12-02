@@ -114,7 +114,7 @@ for what the mounted folder guarantees.
 
 - Node.js 22 (the CLI itself needs 20+; `watch` needs 22)
 - Go 1.24+ and FUSE 3 (`fusermount3`) for the mount, on Linux
-- Python 3.9+ for the SDK
+- Python 3.10+ for the SDK
 - A Cloudflare account with Workers Paid (Durable Objects with SQLite), R2 and D1, and
   [wrangler](https://developers.cloudflare.com/workers/wrangler/) (`npx wrangler login`)
 
