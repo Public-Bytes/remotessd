@@ -144,6 +144,21 @@ export class RemotessdDrive extends DurableObject {
     this.sqliteTotal = Number(env.SQLITE_TOTAL_MAX) || SQLITE_TOTAL_MAX;
     this.hotMax = env.HOT_BYTES != null && env.HOT_BYTES !== "" ? Number(env.HOT_BYTES) : HOT_BYTES;
     this.sql = ctx.storage.sql;
+    // Restore points: changes not recorded yet ran from pitr.first to pitr.last; busy counts changes running.
+    this.pitr = { first: 0, last: 0, busy: 0, at: 0, timer: null };
+    this.requests = 0;
+    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, r2Gets: 0, r2GetBytes: 0, chunkDedup: 0, batchItems: 0, promoted: 0, prof: {} };
+    this.profAt = 0; this.profLabel = null;
+    // Clients ping the change feed to detect a dead connection; answer without waking the object.
+    try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
+    // A subclass may leave the tables of an object that has none yet for later (see AccountDrive).
+    this.empty = this.deferTables(ctx);
+    if (!this.empty) this.openTables();
+  }
+  deferTables() { return false; }
+  // Creates or migrates the tables and loads the counters kept in them.
+  openTables() {
+    this.empty = false;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
       parent TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'f', mode INTEGER NOT NULL DEFAULT 420,
       size INTEGER NOT NULL, version INTEGER NOT NULL, chunks TEXT NOT NULL, hash TEXT, inline INTEGER NOT NULL DEFAULT 0,
@@ -161,8 +176,6 @@ export class RemotessdDrive extends DurableObject {
       CREATE TABLE IF NOT EXISTS vrefs(hi INTEGER PRIMARY KEY, refs TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS packs(id INTEGER PRIMARY KEY, key TEXT NOT NULL, at INTEGER NOT NULL, hashes TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pitr(t INTEGER PRIMARY KEY, f INTEGER NOT NULL, b TEXT NOT NULL);`);
-    // Restore points: changes not recorded yet ran from pitr.first to pitr.last; busy counts changes running.
-    this.pitr = { first: 0, last: 0, busy: 0, at: 0, timer: null };
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
     const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
@@ -185,10 +198,6 @@ export class RemotessdDrive extends DurableObject {
     if (nm) this.name = nm.v;
     const m = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
     this.requests = m ? m.v : 0;
-    this.st = { calls: 0, rowsRead: 0, rowsWritten: 0, sent: 0, ops: {}, r2Puts: 0, r2PutBytes: 0, r2Gets: 0, r2GetBytes: 0, chunkDedup: 0, batchItems: 0, promoted: 0, prof: {} };
-    this.profAt = 0; this.profLabel = null;
-    // Clients ping the change feed to detect a dead connection; answer without waking the object.
-    try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
   }
   // Schema 3 writes fewer SQLite rows per change (each row written is billed, and an index entry is a row):
   // - files_parent is gone (files_parent_path covers it), and so are versions_ended (cleanup walks versions

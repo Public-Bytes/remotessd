@@ -68,6 +68,8 @@ export class RemotessdDrive extends AccountDrive {
     return super.check(auth, watch, dl);
   }
   async op(name, a = {}, auth) {
+    const no = this.opened(auth);
+    if (no) return no;
     if (name.startsWith("admin_")) {
       if (!auth || auth.internal !== true) return err(403, "EACCES", "internal operation");
       return this.admin(name, a);

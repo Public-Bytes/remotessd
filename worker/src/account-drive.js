@@ -116,6 +116,21 @@ export class AccountDrive extends BaseDrive {
     this.sqliteHard = this.sqliteMax;
     this.acctCalls = { day: "", n: 0 };
     this.attached = new WeakMap();
+    if (this.empty) { this.acct = {}; this.keys = new Map(); this.keysById = new Map(); } else this.openAccount();
+  }
+  // A drive's tables are created by its first call from the service itself (signing in creates the account's
+  // drive) or with the dev key, never by a request with a key: a key with a made-up drive id finds an empty
+  // object, is refused like any unknown key, and leaves nothing stored.
+  deferTables(ctx) { return !ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").toArray().length; }
+  // Returns null when this call may run (creating the tables if it is the first allowed one), else the refusal.
+  opened(auth) {
+    if (!this.empty) return null;
+    if (!auth || !(auth.internal === true || (auth.dev && this.env.DEV === "1"))) return err(401, "EAUTH", "unknown key");
+    this.openTables();
+    this.openAccount();
+    return null;
+  }
+  openAccount() {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);`);
@@ -185,6 +200,7 @@ export class AccountDrive extends BaseDrive {
   arm(soon) { const before = this.alarmAt; super.arm(soon); if (this.alarmAt !== before && this.alarmAt != null) this.used.rowsWritten++; }
   setAlarmAt(at) { this.used.rowsWritten++; return super.setAlarmAt(at); }
   async alarm() {
+    if (this.empty) return;
     this.mark("alarm");
     this.used.alarms++;
     this.inAlarm = true;
@@ -267,6 +283,8 @@ export class AccountDrive extends BaseDrive {
 
   async op(name, a = {}, auth) {
     this.mark(name);
+    const no = this.opened(auth);
+    if (no) return no;
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
       if (name === "signin" && r.fresh) this.forgiveUsage();
@@ -373,6 +391,8 @@ export class AccountDrive extends BaseDrive {
     this.mark("watch");
     let auth = null;
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
+    const no = this.opened(auth);
+    if (no) return Response.json(no, { status: no.status });
     let k = this.check(auth, true);
     if (k.status) return Response.json(k, { status: k.status });
     if (k.kind === "ticket") { // one use: the feed then runs as the key that asked for the ticket
