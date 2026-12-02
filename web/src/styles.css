@@ -103,6 +103,7 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .search { position: relative; flex: 1; min-width: 180px; }
 .search input { padding-left: 36px; }
 .search svg { position: absolute; left: 11px; top: 11px; color: var(--ink-3); }
+@media (max-width: 760px) { .search { min-width: 110px; } } /* search, two icon buttons and Upload share one row at 360 px */
 .files { width: 100%; border-collapse: collapse; }
 .files th { text-align: left; font-size: 12px; font-weight: 500; color: var(--ink-3); padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .files td { padding: 0 14px; height: 50px; border-bottom: 1px solid var(--line); font-size: 14px; }

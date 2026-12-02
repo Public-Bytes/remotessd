@@ -35,6 +35,8 @@ type Dialog =
   | null;
 
 export function Files({ path }: { path: string }) {
+  // At phone width the search box shares a row with three buttons: a short placeholder fits it.
+  const narrow = useMemo(() => typeof matchMedia !== "undefined" && matchMedia("(max-width: 760px)").matches, []);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [live, setLive] = useState(false);
@@ -155,7 +157,7 @@ export function Files({ path }: { path: string }) {
       <div className="toolbar">
         <div className="search">
           <Icon n="search" />
-          <input type="search" placeholder={path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search" />
+          <input type="search" placeholder={narrow ? "Search" : path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search" />
         </div>
         <button aria-label="Clone a repository" title="Clone a Git repository into this folder" onClick={() => setDialog({ t: "clone" })}><Icon n="branch" /><span className="hide-phone">Clone a repository</span></button>
         <button aria-label="New folder" onClick={() => setDialog({ t: "mkdir" })}><Icon n="newfolder" /><span className="hide-phone">New folder</span></button>
@@ -305,7 +307,7 @@ function CloneDialog({ dir, onClose, onDone }: { dir: string; onClose: () => voi
       try {
         const j = await drive.cloneStatus(job.job);
         setJob(j);
-        if (j.state === "done") { onDone(); toast(`Cloned ${j.files} files into ${baseName(j.path)}`); onClose(); }
+        if (j.state === "done") { onDone(); toast(`Cloned ${j.files} ${j.files === 1 ? "file" : "files"} into ${baseName(j.path)}`); onClose(); }
         if (j.state === "failed") setErr(j.error || "The clone failed.");
       } catch (x) { setErr(errText(x)); }
     }, 1500);

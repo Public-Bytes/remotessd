@@ -324,6 +324,7 @@ export class CloneJob extends DurableObject {
     this.st = this.get("st") || null;
   }
   get(k) { const r = this.sql.exec("SELECT v FROM kv WHERE k=?", k).toArray()[0]; return r ? JSON.parse(r.v) : undefined; }
+  arm(at) { this.used.rowsWritten++; return this.ctx.storage.setAlarm(at); } // setting an alarm is billed as a row written
   set(k, v) { this.sql.exec("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, JSON.stringify(v)); }
   save(force) { const now = Date.now(); if (force || now - (this.savedAt || 0) > 2000) { this.savedAt = now; this.st.beat = now; this.set("st", this.st); } }
 
@@ -334,7 +335,7 @@ export class CloneJob extends DurableObject {
     if (token) this.set("token", token); // deleted when the job ends
     this.st = { job: cfg.job, state: "queued", url: cfg.url, path: cfg.path, ref: cfg.ref || null, depth: cfg.depth, created: Date.now(), attempts: 0 };
     this.save(true);
-    await this.ctx.storage.setAlarm(Date.now());
+    await this.arm(Date.now());
     return this.status();
   }
   async status() {
@@ -343,7 +344,7 @@ export class CloneJob extends DurableObject {
     // job silent: start it again from its last saved place.
     if ((s.state === "running" || s.state === "queued") && Date.now() - (s.beat || s.created) > 90_000 && !this.kicked) {
       this.kicked = true;
-      if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now());
+      if (!(await this.ctx.storage.getAlarm())) await this.arm(Date.now());
     }
     return { status: 200, ...s, ops: Math.ceil(s.ops || 0), ms: s.started ? (s.ended || Date.now()) - s.started : 0 };
   }
@@ -361,12 +362,12 @@ export class CloneJob extends DurableObject {
     try {
       if (await this.run() === "more") { // a slice ended normally: continue in a new run
         this.st.attempts = 0; this.save(true);
-        await this.ctx.storage.setAlarm(Date.now() + 50);
+        await this.arm(Date.now() + 50);
       }
     } catch (e) {
       console.log(JSON.stringify({ cloneError: String(e && e.stack || e).slice(0, 800), job: this.cfg.job }));
       const msg = String(e && e.message || e).slice(0, 300);
-      if (!e.permanent && this.st.attempts < ATTEMPTS) { this.st.phase = this.st.phase + " (retrying)"; this.st.lastError = msg; this.save(true); await this.ctx.storage.setAlarm(Date.now() + 5000 * this.st.attempts); return; }
+      if (!e.permanent && this.st.attempts < ATTEMPTS) { this.st.phase = this.st.phase + " (retrying)"; this.st.lastError = msg; this.save(true); await this.arm(Date.now() + 5000 * this.st.attempts); return; }
       await this.fail(msg);
     }
   }
