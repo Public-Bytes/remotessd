@@ -92,6 +92,10 @@ const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart
 // write outside its folder, so new entries can't have one.
 export const badPath = (p) => typeof p !== "string" || p.includes("\0") || p.split("/").some((s) => s === "." || s === "..");
 const CREATES = new Set(["commit", "mkdir", "symlink", "mknod", "revert", "undelete"]);
+// Requests that change files: each one is followed by a restore point (see pitrRecord()).
+const PITR_OPS = new Set([...CREATES, "batch", "rm", "rmdir", "mv", "attr"]);
+const PITR_KEEP = 30 * DAY; // Cloudflare keeps a Durable Object's change log this long
+const PITR_EVERY = 1000; // restore points are recorded at most this often (ms)
 const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime,CASE WHEN kind='l' THEN by END AS lby";
 // A client may name the inode number of an entry it creates, so the number it showed while the entry was
 // pending stays the same after the upload and on its next start (git compares inode numbers and ctime in
@@ -155,7 +159,10 @@ export class RemotessdDrive extends DurableObject {
       CREATE TABLE IF NOT EXISTS conf(k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS vdata(vid INTEGER PRIMARY KEY, data BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS vrefs(hi INTEGER PRIMARY KEY, refs TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS packs(id INTEGER PRIMARY KEY, key TEXT NOT NULL, at INTEGER NOT NULL, hashes TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS packs(id INTEGER PRIMARY KEY, key TEXT NOT NULL, at INTEGER NOT NULL, hashes TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pitr(t INTEGER PRIMARY KEY, f INTEGER NOT NULL, b TEXT NOT NULL);`);
+    // Restore points: changes not recorded yet ran from pitr.first to pitr.last; busy counts changes running.
+    this.pitr = { first: 0, last: 0, busy: 0, at: 0, timer: null };
     // ctime (last change of content or attributes) and atime (only ever set explicitly, as with
     // noatime; 0 = same as mtime) are added by migration, because older drives lack them.
     const cols = this.sql.exec("PRAGMA table_info(files)").toArray().map((c) => c.name);
@@ -295,8 +302,53 @@ export class RemotessdDrive extends DurableObject {
 
   // One entry point for every request, so each one is counted exactly once.
   op(name, a = {}) {
-    const r = this.op1(name, a);
-    return r && typeof r.then === "function" ? r.then((x) => ownLinks(x, a.by)) : ownLinks(r, a.by);
+    const w = PITR_OPS.has(name);
+    if (w) this.changing(1);
+    let r;
+    try { r = this.op1(name, a); } catch (e) { if (w) this.changing(-1); throw e; }
+    if (r && typeof r.then === "function") return r.then((x) => { if (w) this.changing(-1); return ownLinks(x, a.by); }, (e) => { if (w) this.changing(-1); throw e; });
+    if (w) this.changing(-1);
+    return ownLinks(r, a.by);
+  }
+
+  // Point-in-time restore. Cloudflare's getBookmarkForTime() is approximate (restores were seen to land 10
+  // to 40 s early), so after changes the drive records (time of the last change, bookmark) at most once a
+  // second, and a restore to t uses the newest record at or before t: every change that ended by then is
+  // in, nothing that started after it. Recorded by a timer after the change, so the request doesn't wait;
+  // the row is charged like any background work, and so is its delete 30 days later.
+  changing(d) {
+    const p = this.pitr, now = Date.now();
+    p.busy += d;
+    if (!p.first) p.first = now;
+    p.last = now;
+    if (d < 0) this.pitrSoon();
+  }
+  pitrSoon() {
+    const p = this.pitr;
+    if (p.timer || !p.first) return;
+    p.timer = setTimeout(() => { p.timer = null; this.pitrRecord().catch(() => {}); }, Math.max(0, p.at + PITR_EVERY - Date.now()));
+  }
+  async pitrRecord() {
+    const p = this.pitr;
+    if (!p.first || p.busy) return; // a change still running schedules the record when it ends
+    const { first, last } = p;
+    const b = await this.ctx.storage.getCurrentBookmark();
+    if (p.busy || p.last !== last) return; // a change ran meanwhile and may be in b: its end schedules again
+    p.first = 0; p.at = Date.now();
+    this.sql.exec("INSERT OR REPLACE INTO pitr(t,f,b) VALUES(?,?,?)", last, first, b);
+    this.sql.exec("DELETE FROM pitr WHERE t<?", p.at - PITR_KEEP);
+  }
+  // Picks the bookmark for time t. how: "recorded" (exact unless changes less than a second apart straddle
+  // t, then exact is false and those changes are left out) or "approximate" (before the drive's first
+  // record, Cloudflare's getBookmarkForTime()).
+  async pitrFind(t) {
+    const p = this.pitr;
+    if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+    await this.pitrRecord();
+    const rec = this.q("SELECT t,b FROM pitr WHERE t<=? ORDER BY t DESC LIMIT 1", t)[0];
+    if (!rec) return { bookmark: await this.ctx.storage.getBookmarkForTime(t), how: "approximate", at: null, exact: false };
+    const next = this.q("SELECT f FROM pitr WHERE t>? ORDER BY t LIMIT 1", t)[0];
+    return { bookmark: rec.b, how: "recorded", at: rec.t, exact: !(next && next.f <= t) && !(p.first && p.first <= t) };
   }
   op1(name, a = {}) {
     if (!this.tick(name)) return err(429, "EQUOTA");
@@ -325,7 +377,7 @@ export class RemotessdDrive extends DurableObject {
       case "rmdir": return this.rmdir(a.path, a.cid);
       case "mv": return this.rename(a.path, a.to, a.cid, a.by, a.ctime);
       case "attr": return this.attr(a.path, a);
-      case "restore": return this.restore(a.t);
+      case "restore": return this.restore(a.t, a.bookmark);
       case "versions": return this.versions(a.path, a.limit, a.before);
       case "deleted": return this.deleted(a.path, a.limit);
       case "revert": return this.revert(a.path, a.vid, a);
@@ -1307,13 +1359,21 @@ export class RemotessdDrive extends DurableObject {
     await this.ctx.storage.sync();
     return { status: 200, colo: (t.match(/colo=(\w+)/) || [])[1], syncMs: Date.now() - t0 };
   }
-  async restore(ts) {
+  // Restores the whole drive to time ts (unix ms), or to a bookmark (the undo of an earlier restore).
+  async restore(ts, bookmark) {
+    let found = { how: "bookmark", at: null, exact: true };
+    if (bookmark != null) {
+      if (typeof bookmark !== "string" || !/^[0-9a-z-]{8,200}$/i.test(bookmark)) return err(400, "EINVAL", { error: "bad bookmark" });
+    } else {
+      if (!Number.isSafeInteger(ts) || ts <= 0) return err(400, "EINVAL", { error: "give t (unix ms) or bookmark" });
+      if (ts < Date.now() - PITR_KEEP + 60_000) return err(400, "EINVAL", { error: "t is more than 30 days ago" });
+    }
     try {
-      const bookmark = await this.ctx.storage.getBookmarkForTime(ts);
+      if (bookmark == null) ({ bookmark, ...found } = await this.pitrFind(Math.min(ts, Date.now())));
       const undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
       setTimeout(() => { try { this.ctx.abort("restore"); } catch {} }, 50);
-      return { status: 200, bookmark, undo };
-    } catch (e) { return err(500, "EIO", { error: String(e).slice(0, 300) }); }
+      return { status: 200, bookmark, undo, ...found };
+    } catch (e) { return err(/invalid|bookmark/i.test(String(e)) ? 400 : 500, /invalid|bookmark/i.test(String(e)) ? "EINVAL" : "EIO", { error: String(e).slice(0, 300) }); }
   }
 }
 
@@ -1415,8 +1475,11 @@ export default {
         return out(await stub.op("mknod", { ...a, kind: u.searchParams.get("kind"), rdev: num(u.searchParams.get("rdev")) }));
       case "mv":
         return out(await stub.op("mv", { ...a, to: norm(u.searchParams.get("to")) }));
-      case "restore":
-        return out(await stub.op("restore", { t: Number(u.searchParams.get("t")) }));
+      case "restore": {
+        if (req.method !== "POST") return out({ status: 405, errno: "EINVAL", error: "use POST" });
+        const bm = u.searchParams.get("bookmark");
+        return out(await stub.op("restore", bm != null ? { bookmark: bm } : { t: Number(u.searchParams.get("t")) }));
+      }
       case "stats":
         return out(await stub.op("stats"));
       case "versions":

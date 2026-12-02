@@ -468,7 +468,7 @@ export class AccountDrive extends BaseDrive {
   // A restore rolls back the whole SQLite database, which would bring back turned-off keys and old usage.
   // So the current keys, usage and account settings are returned to the Worker, which writes them back
   // ("reapply") as soon as the drive restarts on the restored data.
-  async restore(ts) {
+  async restore(ts, bookmark) {
     this.flushUsage();
     const carry = {
       keys: this.sql.exec("SELECT * FROM keys").toArray(),
@@ -477,7 +477,7 @@ export class AccountDrive extends BaseDrive {
       meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot','idnext','vidnext','offvid')").toArray(),
       acct: this.sql.exec("SELECT k,v FROM acct").toArray(),
     };
-    const r = await super.restore(ts);
+    const r = await super.restore(ts, bookmark);
     return r.status === 200 ? { ...r, carry } : r;
   }
 
@@ -485,7 +485,10 @@ export class AccountDrive extends BaseDrive {
     const internal = auth && auth.internal === true; // set only by app.js's own calls, never from a request
     if (INTERNAL_OPS.has(name) && !internal) return err(403, "EACCES", "internal operation");
     switch (name) {
-      case "clone_apply": case "clone_end": case "clone_charge": return cloneInternal(this, name, a, WEIGHT); // from a clone job (src/clone.js)
+      case "clone_apply": case "clone_end": case "clone_charge": { // from a clone job (src/clone.js); its files get restore points like any change
+        this.changing(1);
+        try { return await cloneInternal(this, name, a, WEIGHT); } finally { this.changing(-1); }
+      }
       case "signin": { // internal: first touch of a new drive, and every sign-in. Adds a session key.
         const fresh = !this.acct.drive;
         if (fresh) {
