@@ -124,7 +124,7 @@ cat > "$OUT/settings.json" <<EOF
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
-  "newEmailHourly": null, "turnstileSiteKey": $(TURNSTILE_SITEKEY=${TURNSTILE_SITEKEY:-} node -p 'JSON.stringify(process.env.TURNSTILE_SITEKEY || "")'), "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
+  "newEmailHourly": null, "newEmailPerIpHourly": $([ "$ENVNAME" = staging ] && echo "${NEW_EMAIL_PER_IP_HOURLY:-50}" || echo null), "turnstileSiteKey": $(TURNSTILE_SITEKEY=${TURNSTILE_SITEKEY:-} node -p 'JSON.stringify(process.env.TURNSTILE_SITEKEY || "")'), "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
 EOF
 node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/worker/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
 node "$ROOT/scripts/wrangler-config.mjs" mcp "$ROOT/mcp/wrangler.jsonc" "$MCP_CFG" "$OUT/settings.json"

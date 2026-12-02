@@ -237,9 +237,12 @@ What the model leaves out, and why that is safe:
   costs a Worker request and a Durable Object request. With the rate-limit binding `AUTH_RL`, a network
   that sends 20 of those in a minute is refused at the Worker for a minute.
 - **Sign-in and agent sign-up emails.** Per address: 5 an hour and 5 a day of each kind. Per network:
-  `EMAIL_RL` (5 a minute). Addresses without an account: at most `NEW_EMAIL_HOURLY` emails an hour over the
-  whole deployment (default 100), so a flood of sign-ups for made-up addresses costs at most about $25 a
-  month in email and can't lock existing accounts out of signing in.
+  `EMAIL_RL` (20 a minute, every email). Addresses without an account also need a Turnstile check on the
+  sign-in page (when `TURNSTILE_SECRET` is set), get at most `NEW_EMAIL_PER_IP_HOURLY` emails an hour from
+  one network (default 3, sign-in links and agent sign-ups together) and at most `NEW_EMAIL_HOURLY` an hour
+  of each kind over the whole deployment (default 500). Sign-ins to existing accounts never count toward
+  those, so a flood of sign-ups for made-up addresses can't lock anyone out of signing in. Details:
+  docs/operations.md, "Sign-up limits".
 - **Many Free accounts.** Each one needs an email link clicked, and costs at most $0.86 a month (above).
   New accounts are limited by the email limits above.
 - **Floods of requests** (any path, including over-limit and bad-key requests) each cost a Worker

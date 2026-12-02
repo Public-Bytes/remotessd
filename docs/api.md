@@ -558,7 +558,7 @@ The server follows the MCP authorization spec, revision 2026-07-28, using Cloudf
 The MCP server needs a stable hostname of its own, because the OAuth issuer and the token audience are its URL. In `mcp/wrangler.jsonc`:
 
 1. Set the custom domain: `"routes": [{ "pattern": "mcp.example.com", "custom_domain": true }]`. Wrangler then creates the DNS record and certificate.
-2. Set the Worker variable `PUBLIC_URL` to `https://mcp.example.com`, and its service binding `DRIVE` to your drive Worker.
+2. Set the Worker variable `PUBLIC_URL` to `https://mcp.example.com`, and its service binding `DRIVE` to your drive Worker with `"entrypoint": "McpBinding"` (so the drive Worker knows the browser's IP for its sign-up limits). If the drive Worker has Turnstile on, set `TURNSTILE_SITEKEY` to the same sitekey and add `mcp.example.com` to the widget's hostnames.
 3. On the drive Worker, set `SIGNIN_ORIGINS` to `https://mcp.example.com`. The drive only emails sign-in links that open pages on the origins listed there.
 4. Create the KV namespace for `OAUTH_KV` (tokens, grants and client registrations; secrets are stored only as hashes).
 
@@ -655,7 +655,8 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | --- | --- |
 | `GET /api/mobile/compatibility` | Public, no cookies, CORS open (`*`). Returns `{"product":"remoteSSD","apiVersion":1,"ready":true,"build":"<id>"}`. A shell's connect screen calls it before pointing its web view at the origin. |
 | `GET /api/version` | `{"build":"<id>","apiVersion":1}`. The build id comes from the deployed app's `build.json`. Open apps check it every 2 minutes and on focus, and reload when it changes (never during an upload). |
-| `GET /api/config` | `{"apiUrl","mcpUrl","billing"}` for the Connect screen; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. |
+| `GET /api/config` | `{"apiUrl","mcpUrl","billing","turnstileSiteKey"}` for the Connect and sign-in screens; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. `turnstileSiteKey` is null when the Turnstile check is off. |
+| `POST /api/auth/request {"email","captcha"?}` | Emails a one-time sign-in link (15 minutes): `{"ok":true,"expiresIn":900}`. `captcha` is a Turnstile token; it is required (and checked) only for an address that has no account yet, when the deployment has Turnstile on: without a passing one the answer is `400 ECAPTCHA`. Refusals: `429 ERATE` (per-address, per-network and hourly sign-up limits, docs/operations.md "Sign-up limits"), `503 EUNAVAIL` when email can't be sent right now or the human check can't run, `503 EBUSY` when the service is momentarily overloaded; each carries `retry_after` (seconds) and `Retry-After`. |
 | `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
 | `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a one-time ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file once, within 5 minutes, while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file, not twice), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
@@ -685,7 +686,7 @@ Most people sign up through their agent: they paste `Read https://remotessd.com/
 
 | Request | Who | What it does |
 | --- | --- | --- |
-| `POST /api/join {"email","agent"}` | agent | Emails the person a link and a code. Returns `{"join_id","poll_secret","code","expires_in":900,"interval":5}`. `agent` is a plain name of up to 60 characters, no web addresses. 429 `ERATE` with `retry_after` after 5 requests an hour per email or 20 per IP. |
+| `POST /api/join {"email","agent"}` | agent | Emails the person a link and a code. Returns `{"join_id","poll_secret","code","expires_in":900,"interval":5}`. `agent` is a plain name of up to 60 characters, no web addresses. 429 `ERATE` with `retry_after` after 5 requests an hour per email or 20 per IP, or, for an address with no account yet, 3 an hour per network (docs/operations.md, "Sign-up limits"). 503 `EUNAVAIL` with `retry_after` when email can't be sent right now. No Turnstile. |
 | `POST /api/join/poll {"join_id","poll_secret"}` | agent | `{"status":"pending","interval","expires_in"}`, `{"status":"denied"}`, `{"status":"expired"}`, or once only `{"status":"approved","key","key_id","key_name","drive","folder","read_only","api_url","mcp_url","keys_url"}`. Afterwards `410 {"status":"used"}`. A wrong secret is `404 ENOENT`. |
 | `GET /join?token=` | person | The approval page (web app). It signs in with `POST /api/join/open {"token"}` (creating the account and drive if new; the link works once), shows the agent's name and code, and offers the whole drive or one folder, read-write or read-only. |
 | `GET /api/join/info?id=` and `POST /api/join/decide {"join_id","approve","folder","read_only"}` | person's session | Used by the approval page. Only a session of the account that owns the email can decide. |
@@ -693,5 +694,5 @@ Most people sign up through their agent: they paste `Read https://remotessd.com/
 - A request expires 15 minutes after `POST /api/join`, approved or not.
 - Only SHA-256 hashes of the link token, the poll secret and the caller's IP are stored (D1 table `joins`, migration 0003).
 - The key is made when the agent collects it, as an ordinary agent key named after the agent, so it shows in `GET /api/keys` and is turned off with `POST /api/keys/<id>/revoke`.
-- These calls aren't counted as operations. The emails they send are limited: 5 an hour and 5 a day per address, and per network with the `EMAIL_RL` binding.
+- These calls aren't counted as operations. The emails they send are limited: 5 an hour and 5 a day per address, and per network with the `EMAIL_RL` binding; emails to addresses with no account yet have tighter limits (docs/operations.md, "Sign-up limits").
 - Tests: with the `TEST_KEY` secret in `x-test-key`, `POST /api/join` also returns `testLink` and sends no email. `web/test/join-e2e.mjs` plays both sides against a deployment.
