@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks release signing end to end on this machine, with a throwaway key: sign.mjs, publish.sh's
-# refusal of unsigned folders, and the signature and https checks in install.sh and in the CLI's
-# download of remotessd-mount. Needs node, python3, openssl and curl; the CLI part also needs
-# fusermount3 and /dev/fuse (it is skipped without them). Nothing leaves 127.0.0.1.
+# refusals of unsigned folders, the signature and https checks in install.sh and in the CLI's download
+# of remotessd-mount, and install.sh's npm step (with stand-in node and npm). Needs node, python3, openssl
+# and curl; the CLI part also needs fusermount3 and /dev/fuse (it is skipped without them). Nothing leaves
+# 127.0.0.1.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
@@ -56,7 +57,7 @@ serve "$R"
 for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/" >/dev/null && break; sleep 0.1; done
 BASE=http://127.0.0.1:$PORT
 
-inst() { rm -rf "$T/bin"; env "$@" REMOTESSD_RELEASES=$BASE REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1; }
+inst() { rm -rf "$T/bin"; env REMOTESSD_NO_CLI=1 "$@" REMOTESSD_RELEASES=$BASE REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1; }
 inst REMOTESSD_RELEASE_KEY=$PUB; ok $? "install.sh installs a signed release (openssl)"
 ok $([ "$("$T/bin/remotessd-mount" -version)" = "remotessd-mount 9.9.9 -version" ]; echo $?) "installed binary is the release's"
 mkdir -p "$T/fakessl"; printf '#!/bin/sh\necho "LibreSSL 3.3.6"\n' > "$T/fakessl/openssl"; chmod +x "$T/fakessl/openssl"
@@ -85,6 +86,55 @@ serve "$R"
 env REMOTESSD_RELEASES=http://example.com REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1
 ok $(( $? == 0 )) "install.sh refuses a plain-http release host"
 grep -q "must be an https:// URL" "$T/inst.log"; ok $? "the refusal names https"
+
+# install.sh's npm step, with stand-ins: node prints FAKE_NODE_VERSION, npm records what it was asked to
+# install and creates the command there. sysbin is the system's tools without node and npm.
+chmod 755 "$T"
+mkdir -p "$T/sysbin" "$T/fake"
+for f in /usr/bin/* /bin/*; do
+  n=${f##*/}; case $n in node | npm | npx | corepack) continue ;; esac
+  [ -e "$T/sysbin/$n" ] || ln -s "$f" "$T/sysbin/$n"
+done
+printf '#!/bin/sh\necho "v$FAKE_NODE_VERSION"\n' > "$T/fake/node"
+cat > "$T/fake/npm" <<'EOF2'
+#!/bin/sh
+case $1 in
+  prefix) echo "$FAKE_NPM_PREFIX" ;;
+  install) echo "$*" >> "$FAKE_NPM_LOG"; p=$FAKE_NPM_PREFIX; [ "$3" = --prefix ] && p=$4; mkdir -p "$p/bin" && : > "$p/bin/remotessd" ;;
+  *) exit 1 ;;
+esac
+EOF2
+chmod 755 "$T/fake/node" "$T/fake/npm"
+cp "$ROOT/release/install.sh" "$T/install.sh"
+cliinst() { rm -rf "$T/bin" "$T/npmg" "$T/npm.log"; env HOME=$T/home FAKE_NODE_VERSION=22.11.0 FAKE_NPM_PREFIX=$T/npmg FAKE_NPM_LOG=$T/npm.log \
+  PATH="$T/fake:$T/sysbin" REMOTESSD_RELEASES=$BASE REMOTESSD_INSTALL_DIR=$T/bin REMOTESSD_RELEASE_KEY=$PUB "$@" sh "$T/install.sh" $CLIARGS > "$T/inst.log" 2>&1; }
+CLIARGS=
+cliinst; ok $? "install.sh with Node 22 installs the mount and the CLI"
+[ -x "$T/bin/remotessd-mount" ] && grep -qx "install -g remotessd" "$T/npm.log" && grep -q "installed $T/npmg/bin/remotessd" "$T/inst.log"; ok $? "the CLI goes into npm's global folder when that is writable"
+grep -q "remotessd login --url $BASE" "$T/inst.log" && grep -q "remotessd mount --enable" "$T/inst.log" && grep -q "$BASE/keys" "$T/inst.log" && \
+  not grep -q "install the command-line tool" "$T/inst.log"; ok $? "next steps: key, login --url, mount, mount --enable"
+cliinst PATH="$T/sysbin"; ok $? "install.sh without Node installs the mount"
+[ -x "$T/bin/remotessd-mount" ] && [ ! -e "$T/npm.log" ] && grep -q "Node.js is not installed" "$T/inst.log" && grep -q "npm install -g remotessd" "$T/inst.log"; ok $? "without Node it says how to get the CLI and runs no npm"
+cliinst FAKE_NODE_VERSION=18.19.0; ok $? "install.sh with Node 18 installs the mount"
+[ ! -e "$T/npm.log" ] && grep -q "Node.js 18.19.0 is too old" "$T/inst.log"; ok $? "with Node 18 it says Node is too old and runs no npm"
+CLIARGS=--no-cli cliinst; ok $? "install.sh --no-cli"
+[ -x "$T/bin/remotessd-mount" ] && [ ! -e "$T/npm.log" ] && grep -q -- "--no-cli" "$T/inst.log"; ok $? "--no-cli installs only the mount"
+cliinst REMOTESSD_NO_CLI=1; [ $? = 0 ] && [ ! -e "$T/npm.log" ]; ok $? "REMOTESSD_NO_CLI=1 skips npm too"
+CLIARGS=--bogus cliinst; ok $(( $? == 0 )) "install.sh refuses an unknown option"
+# Not root and npm's global folder not writable: the CLI goes to ~/.local. As root, a stand-in id says
+# uid 1000 and the global folder sits under a plain file, which nobody can create folders in.
+mkdir -p "$T/ro" "$T/u/home" "$T/fakeid"; chmod 555 "$T/ro"; : > "$T/rofile"
+upath="$T/fake:$T/sysbin"; uprefix=$T/ro/npm
+if [ "$(id -u)" = 0 ]; then
+  printf '#!/bin/sh\n[ "$1" = -u ] && { echo 1000; exit 0; }\nexec /usr/bin/id "$@"\n' > "$T/fakeid/id"; chmod 755 "$T/fakeid/id"
+  upath="$T/fakeid:$upath"; uprefix=$T/rofile/npm
+fi
+env HOME=$T/u/home FAKE_NODE_VERSION=22.11.0 FAKE_NPM_PREFIX=$uprefix FAKE_NPM_LOG=$T/u/npm.log PATH="$upath" \
+  REMOTESSD_RELEASES=$BASE REMOTESSD_INSTALL_DIR=$T/u/bin REMOTESSD_RELEASE_KEY=$PUB sh "$T/install.sh" > "$T/inst.log" 2>&1
+ok $? "install.sh as a user who can't write npm's global folder"
+grep -qx "install -g --prefix $T/u/home/.local remotessd" "$T/u/npm.log" && [ -e "$T/u/home/.local/bin/remotessd" ] && \
+  grep -q "installed $T/u/home/.local/bin/remotessd" "$T/inst.log" && grep -q "$T/u/home/.local/bin is not on your PATH" "$T/inst.log"
+ok $? "the CLI goes into ~/.local and it says how to add ~/.local/bin to PATH"
 
 clienv() { env -u REMOTESSD_MOUNT_BIN HOME=$T/home XDG_CACHE_HOME=$T/home/.cache PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
   REMOTESSD_KEY=rssd_test REMOTESSD_URL=https://example.com REMOTESSD_INSTALL_DIR=$T/bin "$@"; }

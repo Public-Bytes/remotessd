@@ -1,12 +1,15 @@
 #!/bin/sh
-# Installs remotessd-mount, the remoteSSD folder client for Linux.
+# Installs remoteSSD on Linux: remotessd-mount (the program that shows the drive as a folder) and,
+# when Node.js 20 or later is present, the remotessd command-line tool from npm.
 #
 #   curl -fsSL https://remotessd.com/install.sh | sh
+#   curl -fsSL https://remotessd.com/install.sh | sh -s -- --no-cli     # remotessd-mount only
 #
 # Settings (environment):
 #   REMOTESSD_RELEASES     release host (default https://app.remotessd.com/releases)
 #   REMOTESSD_VERSION      version to install (default: the newest)
 #   REMOTESSD_INSTALL_DIR  where to put the binary (default /usr/local/bin as root, else ~/.local/bin)
+#   REMOTESSD_NO_CLI=1     same as --no-cli: skip the npm install of the remotessd command
 #
 # mount/latest (when no version is named) and the release's SHA256SUMS must carry a valid signature by the release key below (checked with OpenSSL 3,
 # or Node.js if OpenSSL can't), and the download must match it, before anything is installed.
@@ -16,6 +19,14 @@ set -eu
 RELEASE_KEY=MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=
 
 main() {
+  no_cli=${REMOTESSD_NO_CLI:-}
+  [ "$no_cli" = 0 ] && no_cli=
+  for arg in "$@"; do
+    case $arg in
+      --no-cli) no_cli=1 ;;
+      *) fail "unknown option $arg (the only option is --no-cli)" ;;
+    esac
+  done
   base=${REMOTESSD_RELEASES:-https://app.remotessd.com/releases}
   base=${base%/}
   # Plain http only to this computer (a local test host); everything else must be https.
@@ -95,13 +106,93 @@ main() {
   esac
 
   check_fuse
-  say ""
+
+  cli=
+  if [ -n "$no_cli" ]; then
+    say ""
+    say "skipped the remotessd command-line tool (--no-cli)"
+  else
+    install_cli && cli=1
+  fi
+
   app=${base%/releases}
   login="remotessd login"
   [ "$app" = https://app.remotessd.com ] || login="remotessd login --url $app"
-  say "next: you need a drive key. Sign in to the web app and create one under Agent keys: $app/keys"
-  say "then sign in with that key and mount your drive with the remotessd command-line tool (Node 20 or later):"
-  say "  npm install -g remotessd && $login && remotessd mount"
+  say ""
+  say "next steps:"
+  n=1
+  if [ -z "$cli" ]; then
+    say "  $n. install the command-line tool (Node.js 20 or later): npm install -g remotessd"
+    n=$((n + 1))
+  fi
+  say "  $n. create a drive key: sign in to the web app and open Agent keys: $app/keys"
+  say "  $((n + 1)). $login   (paste the key when asked)"
+  say "  $((n + 2)). remotessd mount   (your drive appears at ~/remoteSSD)"
+  say "  $((n + 3)). remotessd mount --enable   (optional: mount it again at every login)"
+  [ -z "$cli_failed" ] || exit 1
+}
+
+# install_cli: installs the remotessd npm package when Node.js 20+ and npm are here; otherwise says how.
+# Returns 0 only when the command was installed. Never installs Node itself.
+cli_failed=
+install_cli() {
+  say ""
+  if ! command -v node >/dev/null 2>&1; then
+    say "Node.js is not installed, so the remotessd command-line tool was not installed."
+    node_help
+    return 1
+  fi
+  nv=$(node -v 2>/dev/null | sed 's/^v//')
+  major=${nv%%.*}
+  case $major in '' | *[!0-9]*) major=0 ;; esac
+  if [ "$major" -lt 20 ]; then
+    say "Node.js ${nv:-of unknown version} is too old for the remotessd command-line tool (it needs 20 or later), so it was not installed."
+    node_help
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    say "npm is not installed (some distributions package it apart from Node.js), so the remotessd command-line tool was not installed."
+    say "install your distribution's npm package, then run: npm install -g remotessd"
+    return 1
+  fi
+
+  # npm -g writes into <prefix>/lib/node_modules and <prefix>/bin. When those need root and we aren't
+  # root, install into ~/.local instead (the command lands in ~/.local/bin) rather than calling sudo.
+  prefix=$(npm prefix -g 2>/dev/null || true)
+  where=
+  if [ "$(id -u)" != 0 ] && { ! writable "$prefix/lib" || ! writable "$prefix/bin"; }; then
+    where=$HOME/.local
+    say "installing the remotessd command-line tool with npm into $where (the global npm folder ${prefix:-?} needs root)"
+    set -- --prefix "$where"
+  else
+    say "installing the remotessd command-line tool with npm (npm install -g remotessd)"
+    set --
+  fi
+  if ! npm install -g "$@" remotessd >"$tmp/npm.log" 2>&1; then
+    cli_failed=1
+    tail -n 20 "$tmp/npm.log" >&2
+    say "npm install failed (output above); remotessd-mount is installed. Fix the npm error, then run: npm install -g remotessd"
+    return 1
+  fi
+  bindir=${where:-$prefix}/bin
+  say "installed $bindir/remotessd"
+  case ":$PATH:" in
+    *":$bindir:"*) ;;
+    *) say "note: $bindir is not on your PATH; add it, e.g.: echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.profile" ;;
+  esac
+  return 0
+}
+
+# writable <dir>: the directory, or the nearest one above it that exists, can be written by us.
+writable() {
+  d=$1
+  while [ ! -e "$d" ] && [ "$d" != / ] && [ -n "$d" ]; do d=$(dirname "$d"); done
+  [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ]
+}
+
+node_help() {
+  say "to get it, install Node.js 20 or later (https://nodejs.org/en/download, or your distribution's"
+  say "nodejs package if it is new enough: check with node -v), then run: npm install -g remotessd"
 }
 
 # verify_sig <file> <base64 signature file>: checks an ed25519 signature by RELEASE_KEY.
