@@ -371,11 +371,15 @@ async function run(combo) {
   await page.goto(APP + "/?plan=team");
   await page.getByRole("heading", { level: 1, name: "Billing" }).waitFor();
   if (billingOn) {
-    await page.getByLabel("Seats").waitFor();
-    check(t("?plan=team opens Billing with seats focused"), await page.getByLabel("Seats").evaluate((e) => e === document.activeElement));
+    await page.getByText("Current plan").waitFor();
+    const focused = await page.waitForFunction(() => document.activeElement?.closest("label")?.textContent?.startsWith("Seats"), null, { timeout: 10000 }).then(() => true, () => false);
+    check(t("?plan=team opens Billing with seats focused"), focused);
     await shot("11c-billing-plan-team");
     await page.goto(APP + "/?plan=personal");
-    await page.waitForURL(/^https:\/\/checkout\.stripe\.com\//, { timeout: 20000 }).then(() => check(t("?plan=personal starts Stripe Checkout"), true),
+    if (mobileShell) {
+      await page.getByText("Current plan").waitFor();
+      check(t("?plan=personal in a shell points at Personal"), await page.locator("#plan-personal.want").isVisible());
+    } else await page.waitForURL(/^https:\/\/checkout\.stripe\.com\//, { timeout: 20000 }).then(() => check(t("?plan=personal starts Stripe Checkout"), true),
       () => check(t("?plan=personal starts Stripe Checkout"), false, page.url()));
     await page.goto(APP + "/files");
     await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();

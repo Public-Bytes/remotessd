@@ -36,7 +36,8 @@ export function BillingPage() {
     history.replaceState(null, "", "/billing");
     const p = PLANS.find((x) => x.id === wanted)!;
     if (current === wanted) { toast(`You're already on ${p.name}.`); setWanted(null); }
-    else if (cantPay || current !== "free") document.getElementById("plan-" + wanted)?.scrollIntoView({ block: "center" });
+    // A shell opens checkout in the system browser, which needs a click; a browser tab can go there at once.
+    else if (cantPay || current !== "free" || (inShell && !p.perSeat)) document.getElementById("plan-" + wanted)?.scrollIntoView({ block: "center" });
     else if (!p.perSeat) { setWanted(null); act(p.id, () => api.checkout(p.id, 1)); }
     else { seatsRef.current?.scrollIntoView({ block: "center" }); seatsRef.current?.focus(); }
   }, [wanted, b.data, b.error, cfg.data, cfg.error]);
