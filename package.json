@@ -1,0 +1,19 @@
+{
+  "name": "remotessd-repo",
+  "private": true,
+  "description": "Shared checks for the remoteSSD repository. Each part keeps its own dependencies; this file has none.",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs",
+    "test:desktop": "node desktop/test/update-check.mjs",
+    "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help'",
+    "test:release": "bash release/test-release.sh",
+    "test:python": "python3 -m pytest -q python/tests/test_offline.py",
+    "test:mount": "cd mount && go vet ./... && go test ./...",
+    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release",
+    "test:offline": "npm run test:js && npm run test:python && npm run test:mount",
+    "build:web": "cd web && npm ci --no-audit --no-fund && npm run build"
+  }
+}

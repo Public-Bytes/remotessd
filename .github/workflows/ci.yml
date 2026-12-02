@@ -27,34 +27,16 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Check JavaScript syntax
-        run: |
-          for f in worker/src/*.js mcp/src/*.js cli/remotessd.mjs desktop/src/*.js worker/*.mjs mcp/test/*.mjs web/test/*.mjs desktop/test/*.mjs; do
-            node --check "$f"
-          done
+      - name: Check JavaScript and shell syntax
+        run: npm run check
 
-      - name: Check shell script syntax
-        run: |
-          for f in $(git ls-files '*.sh'); do
-            if head -1 "$f" | grep -q bash; then bash -n "$f"; else sh -n "$f"; fi
-          done
-
-      - name: Test the three-way text merge
-        run: node worker/test/test-merge.mjs
-
-      - name: Test that history cleanup lets requests through
-        run: node worker/test/test-cleanup.mjs
-
-      - name: Run the CLI
-        run: node cli/remotessd.mjs --help
+      - name: Offline tests (Worker, desktop update check, CLI, release signing)
+        run: npm run test:js
 
   web:
     name: Web app build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -66,19 +48,13 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: Type-check and build
-        run: npm run build
+      - name: Install dependencies, type-check and build
+        run: npm run build:web
 
   mount:
     name: Mount (Go)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: mount
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -89,13 +65,11 @@ jobs:
           go-version-file: mount/go.mod
           cache-dependency-path: mount/go.sum
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Unit tests
-        run: go test ./...
+      - name: Vet and unit tests
+        run: npm run test:mount
 
       - name: Build
+        working-directory: mount
         run: go build -o remotessd-mount .
 
   python:
@@ -119,4 +93,4 @@ jobs:
         run: python -m pip install ./python pytest
 
       - name: Offline tests
-        run: python -m pytest -q python/tests/test_offline.py
+        run: npm run test:python

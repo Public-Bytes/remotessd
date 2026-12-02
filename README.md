@@ -120,16 +120,19 @@ for what the mounted folder guarantees.
 
 ## Build and test locally
 
-[CI](.github/workflows/ci.yml) runs the checks that need no deployment on every push and pull request.
+The root `package.json` holds the checks that need no deployment. It has no dependencies, and
+[CI](.github/workflows/ci.yml) runs the same scripts on every push and pull request.
 
 ```sh
-# Worker syntax check and the merge unit test
-for f in worker/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f"; done
-node worker/test/test-merge.mjs
+npm run check          # syntax of every JavaScript and shell file
+npm run test:offline   # Worker, desktop, CLI and release-signing tests, the Python SDK and the Go mount
+npm run build:web      # type-check and build the web app (output in web/dist, served by the drive Worker)
+```
 
-# Web app
-(cd web && npm ci && npm run build)          # output in web/dist, served by the drive Worker
+`test:offline` runs `test:js`, `test:python` (needs `pip install -e python pytest`) and `test:mount`
+(needs Go); each can also be run on its own. Building and running the other parts:
 
+```sh
 # Desktop app (Linux): run it, or package an AppImage and .deb (see docs/desktop.md)
 (cd desktop && npm ci && npm run check && REMOTESSD_MOUNT_BIN=../mount/remotessd-mount npm start)
 
@@ -137,13 +140,10 @@ node worker/test/test-merge.mjs
 (cd mcp && npm ci)
 
 # FUSE mount
-(cd mount && go vet ./... && go test ./... && go build -o remotessd-mount .)
+(cd mount && go build -o remotessd-mount .)
 
 # CLI
 node cli/remotessd.mjs --help
-
-# Python SDK and its offline tests
-pip install -e python pytest && pytest -q python/tests/test_offline.py
 ```
 
 The other tests run against a deployed drive (see below) and are configured with environment variables;

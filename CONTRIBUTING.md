@@ -24,9 +24,10 @@ The [source map](README.md#source-map) says where each part lives, and
 [Build and test locally](README.md#build-and-test-locally) lists the checks.
 
 1. Create a branch from `main`.
-2. Run the checks that apply to your change. [CI](.github/workflows/ci.yml) runs the ones that need no
-   deployment: JavaScript and shell syntax, the merge unit test, the web build, `go vet` and `go test`
-   in `mount/`, the Python SDK's offline tests and the CLI.
+2. Run `npm run check`, `npm run test:offline` and, for web changes, `npm run build:web` from the
+   repository root. [CI](.github/workflows/ci.yml) runs the same scripts: JavaScript and shell syntax,
+   the Worker, desktop, CLI and release-signing tests, the web build, `go vet` and `go test` in
+   `mount/`, and the Python SDK's offline tests.
 3. Changes to the drive, the mount or a client should also pass the matching tests against a dev
    deployment (see the table in the README). Describe what you ran in the pull request.
 4. Update the README or the page in [`docs/`](docs/) when behavior, an API or a setting changes, and
