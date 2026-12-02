@@ -2,6 +2,9 @@
 // Reads the sign-in links from the drive Worker's dev-mode log (wrangler tail), so the drive must run with
 // EMAIL_MODE=log. Needs: MCP_URL (https://<mcp worker>), DRIVE_URL, DRIVE_WORKER (name, for wrangler tail),
 // TEST_EMAIL (default oauth-test@example.com; at most 5 sign-in links per address per hour).
+// With TEST_KEY (the drive Worker's secret) set, the test sends no email and needs no log: it asks the drive
+// Worker for the same link the sign-in page would email (x-test-key returns it), so it also runs against a
+// deployment that sends real email (staging).
 //   node test/oauth-test.mjs
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -20,10 +23,19 @@ const b64url = (b) => Buffer.from(b).toString("base64url");
 let log = "";
 // Only the sign-in emails are asked for (a server-side filter): an unfiltered tail drops events when
 // requests come in bursts.
-const tail = spawn("npx", ["wrangler@4", "tail", DRIVE_WORKER, "--format", "json", "--search", "sign-in link"], { stdio: ["ignore", "pipe", "pipe"] });
-tail.stdout.on("data", (d) => { log += d; });
-tail.stderr.on("data", (d) => { log += d; });
-const tails = [tail];
+const TEST_KEY = process.env.TEST_KEY;
+const tail = TEST_KEY ? null : spawn("npx", ["wrangler@4", "tail", DRIVE_WORKER, "--format", "json", "--search", "sign-in link"], { stdio: ["ignore", "pipe", "pipe"] });
+tail?.stdout.on("data", (d) => { log += d; });
+tail?.stderr.on("data", (d) => { log += d; });
+const tails = tail ? [tail] : [];
+// TEST_KEY mode: the sign-in link for `next` (or a plain one), straight from the drive Worker.
+async function testLink(next) {
+  const r = await fetch(`${DRIVE_URL}/api/auth/request`, { method: "POST", headers: { "content-type": "application/json", "x-test-key": TEST_KEY },
+    body: JSON.stringify({ email: EMAIL, next }) });
+  const j = await r.json();
+  if (!j.testLink) throw new Error("no testLink: " + JSON.stringify(j));
+  return j.testLink;
+}
 const seen = new Set();
 async function nextLink(re) {
   for (let i = 0; i < 60; i++) {
@@ -89,10 +101,14 @@ async function authorize(as, prm, client, { where = "all", folder = "", mode = "
   let html = await r.text();
   ok(r.status === 200 && html.includes(client.client_name), "authorize: sign-in page names the client");
   const p = field(html, "p");
-  r = await br.post(`${MCP_URL}/authorize/email`, { p, email: EMAIL });
-  html = await r.text();
-  ok(r.status === 200 && html.includes("Check your email"), "authorize: sign-in link requested", r.status);
-  const link = await nextLink(VERIFY_RE);
+  let link;
+  if (TEST_KEY) link = await testLink(`${MCP_URL}/authorize/verify?p=${p}`);
+  else {
+    r = await br.post(`${MCP_URL}/authorize/email`, { p, email: EMAIL });
+    html = await r.text();
+    ok(r.status === 200 && html.includes("Check your email"), "authorize: sign-in link requested", r.status);
+    link = await nextLink(VERIFY_RE);
+  }
   if (checks) { // the link only works in the browser that started the flow
     const other = await fetch(link, { redirect: "manual" });
     ok((await other.text()).includes("different browser"), "authorize: the emailed link is refused in another browser (no cookie)");
@@ -128,7 +144,7 @@ const status = async (token) => (await fetch(`${MCP_URL}/mcp`, { method: "POST",
 const refresh = (as, client, rt) => fetch(as.token_endpoint, { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: rt, client_id: client.client_id }) });
 
 try {
-  await sleep(8000); // let wrangler tail connect
+  if (tail) await sleep(8000); // let wrangler tail connect
   const { prm, as } = await discover();
   const run = "/oauth-" + Date.now();
 
@@ -137,7 +153,8 @@ try {
   const ta = await authorize(as, prm, A, { checks: true });
   let ca = await mcp(ta.access_token);
   const tools = (await ca.listTools()).tools.map((t) => t.name);
-  ok(tools.length === 8, "MCP with OAuth token: tools/list", tools.join(","));
+  const want = ["list_files", "read_file", "write_file", "safe_write_file", "move", "delete", "make_folder", "search"];
+  ok(want.every((t) => tools.includes(t)), "MCP with OAuth token: tools/list", tools.join(","));
   let r = await ca.t("write_file", { path: `${run}/shared/a.md`, content: "inside\n" });
   ok(!r.isError, "MCP with OAuth token: write_file", r.text);
   r = await ca.t("write_file", { path: `${run}/private.md`, content: "outside\n" });
@@ -169,8 +186,8 @@ try {
 
   // ---- the person's own session, to look at and revoke keys
   const br = new Browser();
-  await br.go(`${DRIVE_URL}/api/auth/request`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: EMAIL }) });
-  const dl = new URL(await nextLink(DIRECT_RE));
+  if (!TEST_KEY) await br.go(`${DRIVE_URL}/api/auth/request`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: EMAIL }) });
+  const dl = new URL(TEST_KEY ? await testLink() : await nextLink(DIRECT_RE));
   const v = await (await fetch(`${DRIVE_URL}/api/auth/verify`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: dl.searchParams.get("token") }) })).json();
   const S = { authorization: `Bearer ${v.session}`, "content-type": "application/json" };
   let keys = (await (await fetch(`${DRIVE_URL}/api/keys`, { headers: S })).json()).keys;
@@ -183,7 +200,7 @@ try {
   // ---- 3. refresh
   let rr = await refresh(as, A, ta.refresh_token);
   const ta2 = await rr.json();
-  ok(rr.status === 200 && ta2.access_token && ta2.refresh_token && ta2.refresh_token !== ta.refresh_token, "refresh: new access token and rotated refresh token", rr.status);
+  ok(rr.status === 200 && ta2.access_token && ta2.refresh_token && ta2.refresh_token !== ta.refresh_token, "refresh: new access token and rotated refresh token", rr.status + " " + JSON.stringify(ta2).slice(0, 200));
   ca = await mcp(ta2.access_token);
   r = await ca.t("read_file", { path: `${run}/private.md` });
   ok(!r.isError, "refresh: the new access token works");

@@ -98,7 +98,7 @@ cat > "$OUT/settings.json" <<EOF
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
-  "newEmailHourly": $([ "$ENVNAME" = staging ] && echo 10 || echo null) }
+  "newEmailHourly": null }
 EOF
 node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/do-proto/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
 node "$ROOT/scripts/wrangler-config.mjs" mcp "$ROOT/mcp/wrangler.jsonc" "$MCP_CFG" "$OUT/settings.json"

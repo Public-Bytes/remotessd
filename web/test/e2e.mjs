@@ -291,13 +291,16 @@ async function run(combo) {
   check(t("usage shows operations and storage against the plan"), /Operations in/.test(usageText) && /of 1,000,000/.test(usageText) && /Storage/.test(usageText));
   await shot("10-usage");
 
-  // ---- billing: real routes without Stripe secrets -> plan shown, buying "not available"; checkout answers 503
+  // ---- billing. Without Stripe secrets: plan shown, buying "not available", checkout answers 503.
+  // With Stripe (test mode, e.g. staging): checkout answers with a Stripe Checkout page.
+  const billingOn = (await (await ctx.request.get(`${APP}/api/config`)).json()).billing;
   await nav("Billing");
-  await page.getByTestId("billing-unavailable").waitFor();
+  if (!billingOn) await page.getByTestId("billing-unavailable").waitFor();
   await page.getByText("Current plan").waitFor();
   const billText = await page.locator(".page").textContent();
   const co = await ctx.request.post(`${APP}/api/billing/checkout`, { headers: { authorization: "Bearer " + token }, data: { plan: "personal", seats: 1 } });
-  check(t("billing shows plan from GET /api/billing; checkout unavailable (503) without Stripe"), /Current plan/.test(billText) && /Free/.test(billText) && co.status() === 503, `checkout ${co.status()}`);
+  const coOk = billingOn ? co.status() === 200 && /^https:\/\/checkout\.stripe\.com\//.test((await co.json()).url || "") : co.status() === 503;
+  check(t(`billing shows plan from GET /api/billing; checkout ${billingOn ? "opens Stripe Checkout" : "unavailable (503) without Stripe"}`), /Current plan/.test(billText) && /Free/.test(billText) && coOk, `checkout ${co.status()}`);
   await shot("11-billing");
   // ---- billing routes missing (404) -> the same clear "not available" state
   await page.route("**/api/billing", (r) => r.fulfill({ status: 404, json: { errno: "ENOENT", error: "no such API" } }));
