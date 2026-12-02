@@ -52,4 +52,4 @@ if [ "$WHERE" = mount ]; then
 fi
 step grep-cold grep -r --include=*.ts -l "export function" .
 step grep-warm grep -r --include=*.ts -l "export function" .
-[ "$WHERE" = local ] && rm -rf "$D"
+if [ "$WHERE" = local ]; then rm -rf "$D"; fi
