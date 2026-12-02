@@ -44,7 +44,8 @@ ok(r.status === 200 && r.j.results.every((x) => x.status === 200), "batch of 7 i
 ok(u1 - u0 > items.length * 5, `batch with ${items.length} items counts what they write (more than ${items.length * 5})`, { delta: u1 - u0 });
 r = await d(RW, "tree", { path: "/" });
 let u2 = await ops(S);
-ok(r.status === 200 && r.j.entries.length === 7 && u2 - u1 >= 2 && u2 - u1 <= 3, "tree of the drive = about 1 operation", { n: r.j && r.j.entries.length, delta: u2 - u1 });
+// Plus 2 when the restore point recorded after the batch is charged in this window.
+ok(r.status === 200 && r.j.entries.length === 7 && u2 - u1 >= 2 && u2 - u1 <= 5, "tree of the drive = about 1 operation", { n: r.j && r.j.entries.length, delta: u2 - u1 });
 r = await d(RW, "readmany", {}, { method: "POST", body: { paths: ["/proj/a/f0.txt", "/proj/a/f1.txt", "/proj/a/f2.txt"] } });
 let u3 = await ops(S);
 ok(r.status === 200 && r.j.files.length === 3 && u3 - u2 >= 2 && u3 - u2 <= 3, "readmany of 3 files = about 1 operation", { n: r.j && r.j.files.length, delta: u3 - u2 });
