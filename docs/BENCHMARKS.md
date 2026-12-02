@@ -257,3 +257,146 @@ python3 mount/test/visibility.py "$MOUNT_A/vis" "$MOUNT_B/vis" 40   # with both 
 ```
 
 Results are appended to `$WORK/bench.txt`, one line per step.
+
+## Load
+
+How the drive service behaves with many accounts at once and with many agents on one drive. The load
+comes from Cloudflare itself: a load-generator Worker (`do-proto/loadtest/gen.js`) whose Durable
+Objects act as virtual clients and call the drive Worker through a service binding, so the numbers
+are not limited by the machine that starts the test. Measured in December 2026 on the production code
+(accounts, keys, metering, file history, packing of small files to R2, change feed), deployed with the
+dev configuration so the test sign-in path could create accounts.
+
+Latency is measured by the virtual clients from sending a request until its answer is fully read.
+Neither the client nor the drive is near a user, so the numbers show the drive's own behaviour, not
+what a person on a home connection sees (add their round trip to the nearest Cloudflare location).
+
+### Many accounts
+
+200 accounts, each signed up through the sign-in API and given its own drive with 20 small files.
+Two clients per drive (400 in all) and three change-feed sockets per drive (600 in all). 1,000
+requests per second in total for 4 minutes (240,000 requests), started on a fixed schedule whatever
+the answers took. The mix: 70 % reads (stat 25 %, list 20 %, read 15 %, readmany 5 %, stats 5 %),
+20 % saves (single small files of 0.5–4 KB, 14 %, and batches of four files, 6 %), 5 % renames and
+deletes, 5 % history (versions 3 %, revert 1 %, undelete 1 %).
+
+| Operation | Requests | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- |
+| stat | 59,861 | 13 ms | 28 ms | 46 ms |
+| read (small file) | 35,890 | 13 ms | 28 ms | 46 ms |
+| readmany (4 files) | 12,004 | 13 ms | 30 ms | 51 ms |
+| list | 48,073 | 18 ms | 79 ms | 231 ms |
+| stats | 11,998 | 31 ms | 46 ms | 56 ms |
+| write (small file) | 33,407 | 33 ms | 48 ms | 62 ms |
+| batch (4 files) | 14,444 | 38 ms | 53 ms | 65 ms |
+| mv | 6,121 | 33 ms | 48 ms | 59 ms |
+| rm | 6,070 | 33 ms | 48 ms | 62 ms |
+| versions | 7,289 | 13 ms | 28 ms | 46 ms |
+| revert | 2,477 | 83 ms | 164 ms | 220 ms |
+| undelete | 2,366 | 87 ms | 172 ms | 220 ms |
+| **all** | 240,000 | 20 ms | 51 ms | 135 ms |
+
+- **No errors:** no 5xx, no 429, no `EBUSY`, no Durable Object "overloaded" answers, no thrown
+  requests. (187 answers of 404 and 35 of 409 were a client asking about a file another client of the
+  same drive had just moved or deleted.)
+- **Change feed:** all 600 sockets stayed connected and received 321,462 change messages; from the
+  drive sending a change to a client receiving it, p50 2 ms, p99 31 ms.
+- **list is the slowest read** because a listing carries the contents of the small files in the folder
+  (up to 2 MB), and the clients kept adding files: by the end a folder held a few hundred files.
+- **revert and undelete** read the old version's bytes, which by then had usually been moved to an R2
+  pack, so they include an R2 read.
+- The p99 of all requests was 69 ms in the first minute and 169 ms after it, as folders grew and the
+  background work of moving old versions to R2 started (60 s after a file's first overwrite).
+
+### One drive, many agents
+
+One account on the Team plan with 300 agent keys and 30 change-feed sockets, on a drive seeded with
+4,000 small files and a version of each. Each agent worked mostly in its own folder, with 30 % of its
+requests on 200 shared files. The mix: 70 % reads (stat 30 %, list 20 %, read 15 %, readmany 5 %),
+23 % saves (single files 18 %, batches of four 5 %), 4 % renames and deletes, 3 % history. Each agent
+had at most two requests in flight (600 in all); a request due while its agent was at that limit was
+skipped and counted. The offered rate went up every 15 seconds. The test drive's Durable Object ran
+in another region than the virtual clients, which adds about 100 ms to every request (the p50 at low
+load below).
+
+| Offered | Served per second | p50 | p99 | Errors |
+| --- | --- | --- | --- | --- |
+| 400/s, no sockets | 400 | 100 ms | 270 ms | 0 |
+| 500/s | 488 | 108 ms | 330 ms | 0 |
+| 1,000/s | 880 | 170 ms | 520 ms | 0 |
+| 1,500/s | 1,010 | 330 ms | 650 ms | 0 |
+| 2,000/s | 960 | 410 ms | 810 ms | 0 |
+| 2,500/s | 920 | 520 ms | 1.0 s | 0 |
+| 3,000/s | 890 | 650 ms | 810 ms | 0 |
+
+(Per-second medians over each step.)
+
+- **One drive serves about 1,000 operations per second with this mix.** Past that, requests wait
+  longer instead of failing: at three times the drive's capacity there were still no errors, no
+  `EBUSY`, no 429 and no "overloaded" answers, and the agents' own limit of two requests in flight
+  kept the queue bounded.
+- The earlier prototype measured 1,300–1,700 operations per second on one drive with a lighter mix
+  and no accounts, metering, history or packing. The difference here is mostly the heavier work per
+  request: listings that carry file contents, every save writing a version, the change feed sending
+  each change to 30 sockets (their messages arrived about 1 s after the change at saturation), and
+  the background work below.
+- A drive shared by a team stays below its ceiling while its agents together send fewer than about
+  1,000 requests a second. A mount sends far fewer than one request per file operation (stat, list and
+  read results are cached and kept fresh by the change feed), so this is a high number of agents.
+
+### Background work under load
+
+During the one-drive test the drive was deployed with short timers, so the work that normally runs
+every few hours ran every minute: moving old versions to R2 15 seconds after they stopped being
+current, packing small files once more than 3 MB of them were in SQLite, and expiring history after 2
+minutes. The cleanup was also started by hand several times during the run.
+
+- Under load, one cleanup call took 0.4–1.8 s (most of it R2 writes, during which other requests
+  run). At the drive's ceiling the per-second p99 rose briefly from about 0.8 s to 1.3–1.6 s around
+  two of six cleanups and not around the others.
+- At 400 requests per second, expiring 10,000 old versions in one cleanup (8.8 s, with packing) raised
+  the per-second p99 from about 150 ms to 260–410 ms for a few seconds; p50 did not move. Version
+  expiry deleted its rows in one uninterrupted stretch, so every request that arrived meanwhile
+  waited for it. It now yields to waiting requests every 250 versions; in the same test afterwards
+  (5,000 versions expired in one call) the p99 stayed at its usual level.
+- No background step caused errors or a stall of more than about a second.
+
+### Metering under load
+
+Every request the drive answered was counted exactly once: on all 200 drives of the many-accounts test
+the drive's own request count matched the clients' count of answered requests exactly (240,600
+including the change-feed connections), and on the hot drive it matched to within 6 of 112,368.
+
+The operations billed for the requests themselves (the cost each answer reports in dev mode) were
+1.14 million for the many-accounts test; the drives billed 1.50 million. The difference is the
+background work the drives did meanwhile: moving the old versions of overwritten files into R2 packs
+costs about 8 operations per version (rewriting the row and its index entry) plus 10 per pack written.
+On the hot drive the same share was 37 %. A save that overwrites a small file therefore costs its
+request plus about 8 operations later.
+
+Usage is kept in memory and written every 200 operations and within 30 seconds of the last request;
+an eviction in between loses at most that much (less than 200 operations per drive). A redeploy
+during the load test did not restart the drives mid-run, so no such loss was observed.
+
+### Cost of the test
+
+About 2.8 million billed operations (around $1.40 at list prices) plus Durable Object time: roughly
+$1.60 for sign-ups, seeding, the runs and the checks.
+
+### Running it
+
+```sh
+# deploy the drive Worker (do-proto/wrangler.dev.jsonc) and the load generator with a service binding
+# TARGET to it and the secrets LOAD_KEY, TEST_KEY, ADMIN_KEY, DEV_KEY (see do-proto/loadtest/gen.js)
+export GEN_URL=https://<load generator> LOAD_KEY=... STATE=/tmp/loadtest-state.json
+node do-proto/loadtest/run.mjs signup '{"n":200}'
+node do-proto/loadtest/run.mjs seed '{"files":20}'
+node do-proto/loadtest/run.mjs accounts '{"rate":1000,"secs":240,"clients":40,"sockets":3}'
+node do-proto/loadtest/run.mjs signup '{"n":1,"seed":"hot"}'
+node do-proto/loadtest/run.mjs hotsetup '{"agents":300,"seats":3}'
+node do-proto/loadtest/run.mjs hot '{"agents":300,"clients":30,"sockets":30,"steps":[[500,15],[1000,15],[1500,15]]}'
+```
+
+The many-accounts run costs about $2.30 per million requests at list prices with this write-heavy
+mix; estimate before running. The drive's `__stats` endpoint (admin key) gives each drive's request
+count and billed operations before and after, for the metering comparison.
