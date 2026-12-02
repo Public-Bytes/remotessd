@@ -84,7 +84,11 @@ globalThis.fetch = async () => new Response("colo=TST\n"); // the drive's colo l
   const e = await d.op("stat", { path: "/a.txt" }, { h: "nope", ip: "198.51.100.1" });
   ok(e.errno === "ERATE" && e.retry_after > 0, "with ERATE and retry_after");
   ok((await d.op("stat", { path: "/a.txt" }, { h: "nope", ip: "203.0.113.1" })).status === 401, "another network still gets 401");
-  ok((await d.op("stat", { path: "/a.txt" }, { h: await sha(session), ip: "198.51.100.1" })).status === 200, "the right key from that network still works at the drive");
+  ok((await d.op("stat", { path: "/a.txt" }, { h: await sha(session), ip: "198.51.100.1" })).status === 429, "then even the right key from that network is refused for the minute (a lucky guess learns nothing)");
+  ok((await d.op("stat", { path: "/a.txt" }, { h: await sha(session), ip: "203.0.113.1" })).status === 200, "the right key from another network works");
+  d.badKeys.get("198.51.100.1").until = Date.now() - 1; // the minute is over
+  ok((await d.op("stat", { path: "/a.txt" }, { h: await sha(session), ip: "198.51.100.1" })).status === 200, "after the minute the right key works again from that network");
+  for (let i = 0; i < 21; i++) await d.op("stat", { path: "/a.txt" }, { h: "nope" + i, ip: "198.51.100.1" });
   const ws = await d.fetch(new Request("https://x/d/-/watch", { headers: { "x-rssd-auth": JSON.stringify({ h: "nope", ip: "198.51.100.1" }) } }));
   ok(ws.status === 429, "and the change feed counts the same way");
 }

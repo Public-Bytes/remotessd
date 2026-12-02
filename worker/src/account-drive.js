@@ -134,13 +134,18 @@ export class AccountDrive extends BaseDrive {
   // Wrong keys per network (the client IP the Worker passes in auth.ip), in memory only. The Worker's own
   // counts (src/badkey.js) are per isolate, and a client opening new connections reaches many isolates;
   // this object sees every request for its drive, so past 20 wrong keys a minute from one network it
-  // answers 429 ERATE, which the Worker then answers itself for that network and drive.
+  // refuses every key from that network until the minute is over (429 ERATE, so a guess that happens to be
+  // right is refused too), and the Worker then answers that network and drive itself.
   badKeyCount(auth, r) {
     if (!r || r.status !== 401 || !auth || !auth.ip) return r;
     const now = Date.now();
     let c = this.badKeys.get(auth.ip);
     if (!c || c.until <= now) { c = { n: 0, until: now + 60_000 }; this.badKeys.set(auth.ip, c); if (this.badKeys.size > 1000) this.badKeys.clear(); }
-    if (++c.n <= 20) return r;
+    return ++c.n > 20 ? this.badKeyOver(auth) : r;
+  }
+  badKeyOver(auth) {
+    const c = auth && auth.ip && this.badKeys.get(auth.ip), now = Date.now();
+    if (!c || c.n <= 20 || c.until <= now) return null;
     return err(429, "ERATE", "too many requests with a wrong key for this drive from your network; wait a minute", { retry_after: Math.ceil((c.until - now) / 1000) });
   }
   openAccount() {
@@ -296,7 +301,7 @@ export class AccountDrive extends BaseDrive {
 
   async op(name, a = {}, auth) {
     this.mark(name);
-    const no = this.opened(auth);
+    const no = this.badKeyOver(auth) || this.opened(auth);
     if (no) return this.badKeyCount(auth, no);
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
@@ -404,7 +409,7 @@ export class AccountDrive extends BaseDrive {
     this.mark("watch");
     let auth = null;
     try { auth = JSON.parse(req.headers.get("x-rssd-auth")); } catch {}
-    const no = this.badKeyCount(auth, this.opened(auth));
+    const no = this.badKeyCount(auth, this.badKeyOver(auth) || this.opened(auth));
     if (no) return Response.json(no, { status: no.status });
     let k = this.check(auth, true);
     if (k.status) { k = this.badKeyCount(auth, k); return Response.json(k, { status: k.status }); }

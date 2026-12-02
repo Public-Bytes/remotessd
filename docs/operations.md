@@ -206,9 +206,9 @@ Three counts decide, and any of them blocks:
   SDKs) keeps reaching the same isolate, so this one stops a stale client quickly and costs nothing.
 - The drive's Durable Object counts the wrong keys it sees per network, in memory only (the address is never
   stored), so it is exact even for a client that opens a new connection for every request. Past 20 in a
-  minute it answers `429 ERATE` itself, and the isolate that gets that answer refuses the network and drive
-  from then on. The right key from that network still works at the drive. Each such request still wakes the
-  drive until every isolate it lands on has seen the refusal.
+  minute it refuses every key from that network, the right one included, with `429 ERATE` until the minute
+  is over, and each isolate that gets that answer refuses the network and drive itself from then on. Each
+  such request still wakes the drive until every isolate it lands on has seen the refusal.
 - The rate-limit bindings add a count shared across the Cloudflare location. It is approximate and in
   practice lets many more requests through than its limit (measured: about 5 of 200 quick wrong-key
   requests refused), so it only ever blocks sooner. Each binding needs a `namespace_id` that is unique on
