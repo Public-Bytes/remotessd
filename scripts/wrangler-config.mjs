@@ -3,7 +3,8 @@
 // mcp/wrangler.jsonc), so staging and production differ only in the fields set here.
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,
-// and for the app optionally driveCap, maxAccounts, newEmailHourly, rateLimitIds [auth, email].
+// and for the app optionally driveCap, maxAccounts, newEmailHourly, alertEmail, rateLimitIds [auth, email].
+// The app keeps the template's entry (src/ops.js), cron trigger and alert thresholds.
 import { readFileSync, writeFileSync } from "node:fs";
 
 // JSONC: drop // and /* */ comments outside strings, then trailing commas.
@@ -50,6 +51,7 @@ if (kind === "app") {
   if (s.driveCap) c.vars.DRIVE_CAP = String(s.driveCap);
   if (s.maxAccounts != null) c.vars.MAX_ACCOUNTS = String(s.maxAccounts);
   if (s.newEmailHourly != null) c.vars.NEW_EMAIL_HOURLY = String(s.newEmailHourly);
+  if (s.alertEmail) c.vars.ALERT_EMAIL = s.alertEmail;
   if (s.rateLimitIds) c.ratelimits.forEach((r, i) => { r.namespace_id = String(s.rateLimitIds[i]); });
   for (const b of c.r2_buckets) b.bucket_name = s.bucket;
   Object.assign(c.d1_databases[0], { database_name: s.db, database_id: s.dbId });

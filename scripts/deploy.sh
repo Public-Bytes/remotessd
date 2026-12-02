@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys the whole remoteSSD service for one environment from a clean checkout:
-#   the app Worker (do-proto: web app, account API, drives, server-side clone, releases), its D1 database,
-#   R2 bucket and rate limits; the MCP Worker (mcp) and its OAuth KV namespace; Stripe products, portal and
+#   the app Worker (do-proto, entry src/ops.js: web app, account API, drives, server-side clone, releases,
+#   health check, metrics and the alert cron), its D1 database and migrations, R2 bucket and rate limits; the MCP Worker (mcp) and its OAuth KV namespace; Stripe products, portal and
 #   webhook; the Linux mount release files and install.sh in R2. Then it smoke-tests the result.
 #
 #   scripts/deploy.sh staging       workers.dev, request caps on, separate resources (remotessd-staging-*)
@@ -16,6 +16,9 @@
 #   STRIPE_WEBHOOK_SECRET optional: the webhook signing secret, if you have it. Without it, a webhook endpoint
 #                        is created (or, when one exists but the Worker has no secret, replaced).
 #   TEST_KEY             staging only: x-test-key returns sign-in links in the answer instead of emailing them
+#   LOG_SALT             salt of the email hashes in logs and deletion records (docs/OPERATIONS.md). Unset: a
+#                        random one is created on the first deploy and kept afterwards.
+#   ALERT_EMAIL          where operator alerts go (docs/OPERATIONS.md); unset keeps them in the logs only
 #   RELEASE_VERSION      mount version to build and publish (e.g. 0.1.0); unset skips the release step
 #   GO                   Go toolchain for the release build (default: go)
 #   APP_URL, MCP_URL     override the public URLs (staging: derived from the account's workers.dev subdomain)
@@ -98,7 +101,7 @@ cat > "$OUT/settings.json" <<EOF
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
-  "newEmailHourly": null }
+  "newEmailHourly": null, "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
 EOF
 node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/do-proto/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
 node "$ROOT/scripts/wrangler-config.mjs" mcp "$ROOT/mcp/wrangler.jsonc" "$MCP_CFG" "$OUT/settings.json"
@@ -115,11 +118,15 @@ fi
 [ -f "$ROOT/web/dist/index.html" ] || die "web/dist is missing; build the web app"
 
 # Secrets go to Wrangler in a file readable only by this user, removed on exit.
+SECRETS=$($W secret list --name "$APP_NAME" --format json 2>/dev/null || true)
+has_secret() { json "v.some(s => s.name === '$1') ? 'yes' : ''" <<<"$SECRETS" | grep -q yes; }
+# A new salt would change every email hash in logs and deletion records, so an existing one is kept.
+if [ -z "${LOG_SALT:-}" ] && ! has_secret LOG_SALT; then LOG_SALT=$(node -p 'require("crypto").randomBytes(32).toString("hex")'); fi
 WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
 if [ -n "${STRIPE_SECRET_KEY:-}" ] && [ "${SKIP_STRIPE:-}" != 1 ]; then
   say "stripe ($( [[ $STRIPE_SECRET_KEY =~ _live_ ]] && echo LIVE || echo sandbox))"
   HOOK=$APP_URL/api/billing/webhook
-  if [ -z "$WEBHOOK_SECRET" ] && $W secret list --name "$APP_NAME" --format json 2>/dev/null | json "v.some(s => s.name === 'STRIPE_WEBHOOK_SECRET') ? 'yes' : ''" | grep -q yes; then
+  if [ -z "$WEBHOOK_SECRET" ] && has_secret STRIPE_WEBHOOK_SECRET; then
     KEEP_HOOK_SECRET=1
   fi
   if [ -z "$WEBHOOK_SECRET" ] && [ -z "${KEEP_HOOK_SECRET:-}" ]; then
@@ -131,9 +138,9 @@ if [ -n "${STRIPE_SECRET_KEY:-}" ] && [ "${SKIP_STRIPE:-}" != 1 ]; then
   echo "portal $(json 'v.portal.id' < "$OUT/stripe.json"); webhook $(json 'v.webhook.id + (v.webhook.created ? " created" : " kept")' < "$OUT/stripe.json")"
   [ -n "$WEBHOOK_SECRET" ] || WEBHOOK_SECRET=$(json 'v.webhook.secret || ""' < "$OUT/stripe.json")
 fi
-WEBHOOK_SECRET=$WEBHOOK_SECRET node -e '
+WEBHOOK_SECRET=$WEBHOOK_SECRET LOG_SALT=${LOG_SALT:-} node -e '
   const e = process.env, s = { ADMIN_KEY: e.ADMIN_KEY };
-  for (const k of ["TEST_KEY", "STRIPE_SECRET_KEY"]) if (e[k]) s[k] = e[k];
+  for (const k of ["TEST_KEY", "STRIPE_SECRET_KEY", "LOG_SALT"]) if (e[k]) s[k] = e[k];
   if (e.WEBHOOK_SECRET) s.STRIPE_WEBHOOK_SECRET = e.WEBHOOK_SECRET;
   require("fs").writeFileSync(process.argv[1], JSON.stringify(s), { mode: 0o600 });
   console.log("secrets: " + Object.keys(s).join(", "));' "$OUT/secrets.json"

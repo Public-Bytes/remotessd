@@ -57,6 +57,10 @@ it passes secrets to Wrangler in a temporary file readable only by you and remov
     set +o history
     export ADMIN_KEY=$(openssl rand -hex 32)       # store it in your password manager
     read -rs STRIPE_SECRET_KEY && export STRIPE_SECRET_KEY   # sk_live_... or rk_live_...
+    export ALERT_EMAIL=ops@example.com             # where operator alerts go (docs/OPERATIONS.md)
+
+`LOG_SALT` (the salt of email hashes in logs and deletion records) is created by the first deploy and
+kept on later ones. Set it yourself only to carry one over from another deployment.
 
 Never set `TEST_KEY` or `DEV` in production; the script refuses `TEST_KEY` there, and a test-mode
 Stripe key.
@@ -65,10 +69,13 @@ Stripe key.
 
     RELEASE_VERSION=0.1.0 scripts/deploy.sh production
 
-This creates or finds the D1 database, R2 bucket and KV namespace; applies D1 migrations; creates the
+This creates or finds the D1 database, R2 bucket and KV namespace; applies D1 migrations (including
+`0004_ops.sql`, the operator tables); creates the
 Stripe products, prices, portal configuration and webhook endpoint (and stores the webhook's signing
-secret on the Worker); builds the web app; deploys both Workers with their custom domains; builds the
-mount binaries and publishes them and `install.sh` to R2; and smoke-tests both addresses.
+secret on the Worker); builds the web app; deploys both Workers with their custom domains, the app
+Worker with `src/ops.js` as its entry (health check, metrics, account admin) and the alert cron every
+10 minutes; builds the mount binaries and publishes them and `install.sh` to R2; and smoke-tests both
+addresses, including `/__health` and the admin metrics.
 
 The custom domains (`app.remotessd.com`, `mcp.remotessd.com`) are created by the deploy itself, as
 Workers custom domains: Cloudflare adds the DNS records and certificates. **(owner)** If a DNS record
@@ -79,6 +86,30 @@ certificate can take a few minutes; until then the smoke test may fail on TLS. R
 
 Running the deploy again is safe. If the webhook endpoint exists but its signing secret is lost,
 the script replaces the endpoint so Stripe issues a new secret.
+
+### Operations (see [OPERATIONS.md](OPERATIONS.md))
+
+1. Check health and metrics:
+
+       curl -fsS https://app.remotessd.com/__health
+       curl -fsS -H "x-admin-key: $ADMIN_KEY" "https://app.remotessd.com/api/admin/metrics?hours=1" | head -c 300
+
+2. Check the alert rules, then test delivery to `ALERT_EMAIL` once: deploy with a threshold that is
+   sure to fire, send, and deploy again without it (OPERATIONS.md, "Alerts").
+
+       curl -fsS -X POST -H "x-admin-key: $ADMIN_KEY" -H 'content-type: application/json' -d '{"send":false}' \
+         https://app.remotessd.com/api/admin/alerts/check
+
+3. **(owner)** Turn on the Cloudflare usage-based billing notifications and an external uptime monitor
+   on `/__health` (OPERATIONS.md, "Cloudflare dashboard notifications to turn on").
+4. Deploy the status page: set `TARGETS` in `status/wrangler.jsonc`, then `cd status && npx wrangler deploy`.
+5. Backups: check the chunk bucket has no expiring lifecycle rule, and schedule the daily D1 export:
+
+       (cd do-proto && ops/r2-lifecycle-check.sh remotessd-chunks)
+       (cd do-proto && BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db)
+
+6. Put the deletion promise in the privacy policy (OPERATIONS.md, "What is kept, and for how long").
+   People delete their own account under Account in the web app (or `DELETE /api/account`).
 
 ## 4. WAF rate-limiting rule (owner)
 
@@ -210,6 +241,9 @@ sign-in links in the API answer instead of emailing them):
 | install.sh | `curl -fsSL $APP/install.sh \| REMOTESSD_INSTALL_DIR=$(mktemp -d) sh` (a deployment's install.sh installs from that deployment) |
 | Checkout, webhook and portal | `cd do-proto && BASE=$APP TEST_KEY=$TEST_KEY EMAIL=buyer-<date>@example.com STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... node test-checkout.mjs` |
 | Real email | one `POST $APP/api/auth/request` without the test key, to an inbox you read |
+| Operator features (health, metrics, alerts, suspend, admin delete, self-service delete) | `cd do-proto && BASE=$APP ADMIN_KEY=$ADMIN_KEY TEST_KEY=$TEST_KEY node test-operations.mjs` |
+| Account deletion in the web app | `cd web && APP=$APP TEST_KEY=$TEST_KEY ONLY=delete node test/e2e.mjs` |
+| Deleting a paying account cancels and deletes its Stripe customer | `test-checkout.mjs` as above, with `SELF_DELETE=1` |
 | Request meter | `curl -H "x-admin-key: $ADMIN_KEY" $APP/__stats` |
 
 Each address gets at most 5 sign-in links an hour, so use a fresh test address for each run.

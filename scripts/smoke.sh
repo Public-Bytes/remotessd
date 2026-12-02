@@ -13,6 +13,7 @@ check() { # name, command...
 has() { grep -q -- "$1" <<<"$2" || { echo "missing \"$1\" in: ${2:0:200}"; return 1; }; }
 get() { curl -fsS --max-time 20 "$@"; }
 
+check "health" has '{"ok":true}' "$(get "$APP/__health" || true)"
 check "web app page" has 'id="root"' "$(get "$APP/" || true)"
 cfg=$(get "$APP/api/config" || true)
 check "api config" has "\"apiUrl\":\"$APP\"" "$cfg"
@@ -26,8 +27,11 @@ if [ -n "${RELEASE_VERSION:-}" ]; then
   check "mount SHA256SUMS" has "remotessd-mount-linux-amd64" "$(get "$APP/releases/mount/$RELEASE_VERSION/SHA256SUMS" || true)"
 fi
 check "drive needs a key" has '"errno":"EAUTH"' "$(curl -sS --max-time 20 "$APP/d/-/stat?path=/" || true)"
+check "drive answers are inert" has "sandbox" "$(curl -sS --max-time 20 -D - -o /dev/null "$APP/d/-/stat?path=/" || true)"
+check "admin API needs the key" has "401" "$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$APP/api/admin/metrics" || true)"
 if [ -n "${ADMIN_KEY:-}" ]; then
-  check "request meter" has '"requests":' "$(curl -fsS --max-time 60 -H "x-admin-key: $ADMIN_KEY" "$APP/__stats" || true)"
+  check "request meter" has '"workerRequests":' "$(curl -fsS --max-time 60 -H "x-admin-key: $ADMIN_KEY" "$APP/__stats" || true)"
+  check "operator metrics" has '"totals":' "$(curl -fsS --max-time 30 -H "x-admin-key: $ADMIN_KEY" "$APP/api/admin/metrics?hours=1" || true)"
 fi
 check "mcp oauth metadata" has '"authorization_endpoint"' "$(get "$MCP/.well-known/oauth-authorization-server" || true)"
 check "mcp asks for auth" has "401" "$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -X POST "$MCP/mcp" -H 'content-type: application/json' -d '{}' || true)"
