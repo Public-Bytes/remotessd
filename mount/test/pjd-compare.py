@@ -15,6 +15,10 @@ UNSUPPORTED_MACOS = {"fifos", "sockets", "long paths", "permission bits"}
 # mknod/08.t makes a block device (checks 16-20) and a character device (21-25) with a helper that reports
 # no result, then expects EEXIST; without device files the name is free and the mknod succeeds.
 DEVICE_FOLLOW_ON = {("mknod/08.t", n) for n in range(16, 26)}
+# The files that test {PATH_MAX} (an entire path of the longest length allowed, and one byte longer). pjdfstest
+# doesn't print the path, so on a Mac these are recognised by file.
+LONG_PATH_FILES = {"rename/02.t"} | {t + "/03.t" for t in ("chflags", "chmod", "chown", "ftruncate", "link",
+    "mkdir", "mkfifo", "mknod", "open", "rmdir", "symlink", "truncate", "unlink")}
 # Causes read from a step's result rather than from what the step does: after an earlier failure in the same
 # file they are more likely its consequence.
 WEAK = {"fifos", "sockets", "permission bits", "file flags (chflags)", "timestamps", "atime"}
@@ -52,6 +56,7 @@ def main(mount_out, local_out, macos=False):
     kinds = collections.Counter(); first = {}; bad = []
     for (f, n), d in sorted(only.items()):
         c = None if (f, n) in DEVICE_FOLLOW_ON else direct(f, d)
+        if c is None and macos and f in LONG_PATH_FILES: c = "long paths"
         if c in WEAK and f in first: c = None  # e.g. a mkfifo over a name a refused step left behind
         if c: first.setdefault(f, c); kinds[(c, "direct")] += 1
         elif (f, n) in DEVICE_FOLLOW_ON: c = "device files"; kinds[(c, "follow-on")] += 1

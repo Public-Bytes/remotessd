@@ -597,7 +597,8 @@ func (i *nfsInfo) Sys() any {
 	if id == 0 {
 		id = 1 // the root's attributes carry no inode number
 	}
-	return &nfsfile.FileInfo{Nlink: i.a.Nlink, UID: i.a.Uid, GID: i.a.Gid, Fileid: id}
+	return &nfsfile.FileInfo{Nlink: i.a.Nlink, UID: i.a.Uid, GID: i.a.Gid, Fileid: id,
+		Atime: time.Unix(int64(i.a.Atime), int64(i.a.Atimensec)), Ctime: time.Unix(int64(i.a.Ctime), int64(i.a.Ctimensec))}
 }
 
 // nfsHandler maps NFS file handles to files. A handle names a file by its file id (the inode number

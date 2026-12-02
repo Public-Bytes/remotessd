@@ -123,9 +123,16 @@ func ToFileAttribute(info os.FileInfo, filePath string) *FileAttribute {
 
 	f.Filesize = uint64(info.Size())
 	f.Used = uint64(info.Size())
-	f.Atime = ToNFSTime(info.ModTime())
-	f.Mtime = f.Atime
-	f.Ctime = f.Atime
+	f.Mtime = ToNFSTime(info.ModTime())
+	f.Atime, f.Ctime = f.Mtime, f.Mtime
+	if a := file.GetInfo(info); a != nil {
+		if !a.Atime.IsZero() {
+			f.Atime = ToNFSTime(a.Atime)
+		}
+		if !a.Ctime.IsZero() {
+			f.Ctime = ToNFSTime(a.Ctime)
+		}
+	}
 	return &f
 }
 
