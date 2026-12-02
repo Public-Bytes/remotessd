@@ -4,6 +4,8 @@
   "description": "Command-line client for remoteSSD, a shared drive for people and AI agents",
   "keywords": ["remotessd", "drive", "storage", "cli", "agents"],
   "homepage": "https://remotessd.com",
+  "repository": { "type": "git", "url": "https://github.com/Public-Bytes/remotessd", "directory": "cli" },
+  "bugs": { "url": "https://github.com/Public-Bytes/remotessd/issues" },
   "type": "module",
   "bin": { "remotessd": "remotessd.mjs" },
   "files": ["remotessd.mjs", "README.md", "LICENSE", "NOTICE"],
