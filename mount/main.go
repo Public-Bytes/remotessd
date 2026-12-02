@@ -198,9 +198,35 @@ type API struct {
 	bulk                  *http.Client // chunk transfers, on their own connections so small requests don't queue behind them
 	sem                   chan struct{}
 	cnt                   *Counters
+	keyDrive              atomic.Value // the drive's own name, when drive is "-" (see chunkPrefix)
 	// Uploads a program is waiting for (a lock file's content). While there are any, background
 	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
 	urgent atomic.Int32
+}
+
+// chunkPrefix is the start of the drive's chunk keys: its own name. A key for one drive may name it "-"
+// in requests, but chunk keys always carry the real name, so it is asked for once (GET /api/me).
+func (a *API) chunkPrefix() string {
+	if a.drive != "-" {
+		return a.drive
+	}
+	if v, ok := a.keyDrive.Load().(string); ok {
+		return v
+	}
+	req, _ := http.NewRequest("GET", a.base+"/api/me", nil)
+	setAuth(req.Header, a.key)
+	if res, err := a.hc.Do(req); err == nil {
+		var me struct {
+			Drive string `json:"drive"`
+		}
+		err = json.NewDecoder(res.Body).Decode(&me)
+		res.Body.Close()
+		if err == nil && res.StatusCode == 200 && me.Drive != "" {
+			a.keyDrive.Store(me.Drive)
+			return me.Drive
+		}
+	}
+	return a.drive // the upload is refused and tried again later
 }
 
 // holdBulk waits, up to a minute, while an upload someone waits for is running.
@@ -2949,8 +2975,9 @@ func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int
 	f.cnt.misc("ms_chunking", time.Since(t0).Milliseconds())
 	list := make([]Chunk, len(pieces))
 	byKey := map[string]cdcPiece{}
+	prefix := f.api.chunkPrefix()
 	for i, pc := range pieces {
-		list[i] = Chunk{f.api.drive + "/c/" + pc.Hash, pc.Len}
+		list[i] = Chunk{prefix + "/c/" + pc.Hash, pc.Len}
 		byKey[list[i].Key] = pc
 	}
 	hdr["f"] = map[string]any{"size": size, "chunks": list}
