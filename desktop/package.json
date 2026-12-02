@@ -1,7 +1,7 @@
 {
   "name": "remotessd-desktop",
   "productName": "remoteSSD",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "remoteSSD desktop app: your drive as a folder, with sign-in, status and updates",
   "homepage": "https://remotessd.com",
   "author": {

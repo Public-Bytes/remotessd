@@ -1,5 +1,23 @@
 # Release notes
 
+## Mount 0.2.2 and desktop 0.1.2
+
+The mount (`remotessd-mount`, from `install.sh`) is at 0.2.2 and the desktop app, which bundles it, at
+0.1.2; the CLI stays at 0.2.4 and the Python SDK at 0.2.2.
+
+**More reliable mounts on macOS.** A file's NFS handle now names it by its file id instead of its path:
+handles stay valid across renames, moves and uploads, go stale only when the file is deleted or
+replaced, and survive a restart of the mount.
+
+- File handles and paths are read in full even when they straddle a network read; before, a handle cut
+  short was refused as stale, and `git clone` with a parallel checkout failed on a few files.
+- Errors keep their meaning over NFS: `ENOTEMPTY`, `ENAMETOOLONG`, `EFBIG` and others are no longer
+  reported as an I/O error.
+- `ctime` and `atime` are reported as the drive keeps them, and a truncate advances `ctime`.
+- An unmount made from outside (`umount`, ejecting in Finder) is noticed: the mount finishes uploading
+  its journal and exits, as it does on a signal.
+- Deletion records older than 12 months and expired sign-in rows are purged by the drive's scheduled cleanup.
+
 ## 0.2.4
 
 The CLI is at 0.2.4 and the desktop app at 0.1.1; the Python SDK stays at 0.2.2 and the mount at 0.2.1.

@@ -23,7 +23,7 @@ the Apple developer account. Everything else is a command, run from the reposito
 
 The commands below use two settings. Set them once per shell:
 
-    export RELEASE_VERSION=0.2.1     # the mount version being published (CHANGELOG.md, release/build.sh)
+    export RELEASE_VERSION=0.2.2     # the mount version being published (CHANGELOG.md, release/build.sh)
     set -a; . ./.env; set +a          # RELEASE_SIGNING_KEY: the production key, never in the repository; see step 0.4
 
 ## 0. Before launch day
@@ -171,7 +171,7 @@ refuses a folder with an unsigned or wrongly signed feed. The desktop version is
 
 Build, sign and notarize as described in [desktop.md](desktop.md), then sign the feed and publish:
 
-    cd desktop && npm ci && sh scripts/prepare-mount-mac.sh && npm run dist:mac
+    cd desktop && npm ci && sh scripts/prepare-mount-mac.sh "$RELEASE_VERSION" && npm run dist:mac
     # notarize and staple the DMG, update its entry in dist/latest-mac.yml (desktop.md, Notarization)
     mkdir -p ../dist/desktop-mac/desktop/mac
     cp dist/*.dmg dist/*.dmg.blockmap dist/*.zip dist/*.zip.blockmap dist/latest-mac.yml ../dist/desktop-mac/desktop/mac/
