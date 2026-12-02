@@ -104,7 +104,8 @@ opens it. So by default a link is shown as a link only if its target is relative
 drive: any `..` parts come first and climb no higher than the drive's top folder (`../lib/x` from a
 subfolder, `node_modules/.bin/tool` links). Any other link, absolute (`/home/me/.bashrc`) or climbing
 out of the drive, is shown as a small read-only file whose content is the link's text, and the mount
-logs it. The drive keeps the link unchanged, so it is a link again on a computer that mounts with
+logs it. Making such a link on the mount (`ln -s /etc/hosts x`) is refused with `EPERM`, since it
+would turn into a file at once. The drive keeps links unchanged, so it is a link again on a computer that mounts with
 `-symlinks=all`, which shows every link as it is; use that only for a drive no one else writes to.
 
 The mount is `nodev` and `nosuid`, so a device node or setuid file on the drive never acts as one, and

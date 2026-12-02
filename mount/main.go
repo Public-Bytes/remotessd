@@ -2601,6 +2601,12 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 		return nil, syscall.ENAMETOOLONG
 	}
 	p := join(n.path(), name)
+	// Such a link would show as a file, and the kernel wants the link it asked for; refusing it
+	// is clearer than a link that turns into a file a moment later.
+	if !n.f.allLinks && !linkInside(p, target) {
+		log.Printf("refused link %s -> %q: it points outside the drive (-symlinks=all allows it)", p, target)
+		return nil, syscall.EPERM
+	}
 	var m *Meta
 	if n.f.j != nil {
 		if _, e := n.f.lookup(p); e == 0 {
@@ -2619,8 +2625,7 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	}
 	n.f.setEntry(p, m)
 	n.f.touchDir(n.path())
-	v, _ := n.f.view(p, m)
-	return n.newChild(ctx, v, out), 0
+	return n.newChild(ctx, m, out), 0
 }
 
 // Mknod makes a fifo, socket or device node. The drive keeps only the entry; opening a fifo or

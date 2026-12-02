@@ -47,6 +47,7 @@ Each prints `PASS ...` or `FAIL ...` on its last line and exits non-zero on fail
 | `suite.sh` | Runs the tests below on fresh mounts. Add `RO_KEY`, `NET_USER` and `SUITE_LONG=1` for the ones that need them. |
 | `mounts.sh up\|down\|fresh` | Starts or stops `MOUNT_A` and `MOUNT_B`. |
 | `writeback-smoke.sh` | Write-back basics: pending files read and list at once, atomic saves, deletes, folder renames, lock files, chmod, symlinks, all visible on the other mount after `sync`. |
+| `links.sh` | Links made through the API that leave the drive show as read-only files, links inside work, device nodes are refused, the mount is nodev and nosuid, and the control endpoint is a private socket. |
 | `smoke.sh` | A quick real workload (clone, npm install, grep) on one mount, with its counters. |
 | `crash.sh <seconds>` | `kill -9` of the mount while a writer saves files; after a restart every save that returned is there and whole, on this mount and the other. |
 | `journal-damage.sh truncate\|corrupt` | Power-loss simulation: the end of the journal is cut or a byte flipped; replay skips only the damaged record and never uploads wrong content. |

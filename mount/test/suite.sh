@@ -9,6 +9,7 @@ echo "load $(loadavg)"
 t() { local name=$1; shift; echo "== $name"; "$@" 2>&1 | tail -n "${TAIL:-12}"; [ "${PIPESTATUS[0]}" = 0 ] || FAILED="$FAILED $name"; }
 FAILED=""
 t writeback-smoke "$T/writeback-smoke.sh" "s$R"
+t links "$T/links.sh"
 t git-lock "$T/git-lock.sh"
 t sqlite python3 "$T/sqlite.py" "$MOUNT_A/sqlite-$R"
 t conflict "$T/conflict.sh"
