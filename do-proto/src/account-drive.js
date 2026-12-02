@@ -264,15 +264,19 @@ export class AccountDrive extends BaseDrive {
     }
     if (d) { this.lastCost = { ops: 1, ...this.settle().used }; return d; }
     a.by = k.id || k.kind;
-    const r = name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
+    const below = name === "tree" && k.scope && ancestorOf(norm(a.path), k.scope);
+    const r = below ? await this.treeDown(norm(a.path), k.scope, a)
+      : name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
     this.lastCost = { ops: (a.uncounted ? 0 : 1) + s.ops, ...s.used };
     if (r.status === 200 && (name === "versions" || name === "deleted")) {
       for (const v of [r.current, ...(r.versions || []), ...(r.files || [])]) if (v && v.by) v.byName = this.keyName(v.by);
     }
+    // A packed small file's pack also holds other files' bytes: a key limited to a folder never learns its name.
+    if (k.scope && r && r.pack) delete r.pack;
     // A listing of a folder above the key's folder shows only the way down to it.
-    if ((name === "list" || name === "tree") && k.scope && r.status === 200 && ancestorOf(a.path, k.scope)) {
+    if (name === "list" && k.scope && r.status === 200 && ancestorOf(a.path, k.scope)) {
       r.entries = r.entries.filter((e) => k.scope === e.path || k.scope.startsWith(e.path + "/") || e.path.startsWith(k.scope + "/"));
     }
     if (name === "stats") Object.assign(r, { month: this.month, monthOps: this.monthOps, bytes: this.bytes });
@@ -296,6 +300,23 @@ export class AccountDrive extends BaseDrive {
       case "list": for (const e of r.entries || []) u.mb += b64len(e.data) / MB; break;
       case "readmany": for (const f of r.files || []) u.mb += b64len(f.data) / MB; break;
     }
+  }
+  // A tree walk from a folder above a scoped key's folder: the folders on the way down to it, then the
+  // tree of the key's folder, paged by its own cursor. Walking the whole drive and filtering would page by
+  // (and so reveal) paths outside the folder.
+  async treeDown(dir, scope, a) {
+    const top = this.row(dir);
+    if (!top) return { status: 404, errno: "ENOENT" };
+    if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
+    const after = Array.isArray(a.after) && typeof a.after[0] === "string" && (a.after[0] === scope || a.after[0].startsWith(scope + "/")) ? a.after : null;
+    const way = [];
+    if (!after) {
+      for (let p = scope; p !== dir && p !== "/"; p = p.slice(0, p.lastIndexOf("/")) || "/") way.unshift(p);
+      for (let i = 0; i < way.length; i++) { const e = this.row(way[i]); if (!e || e.kind !== "d") { way.length = i; break; } way[i] = { ...e, parent: way[i].slice(0, way[i].lastIndexOf("/")) || "/" }; }
+    }
+    const sub = way.length && way[way.length - 1].path === scope ? await this.tree(scope, after, a.limit, a.data) : { status: 200, entries: [], next: null };
+    if (sub.status !== 200) return sub;
+    return { status: 200, dir: top, entries: [...way, ...sub.entries], next: sub.next };
   }
   // Clients send only "ping", which the runtime answers without waking the object. Anything else wakes
   // it (billed), so the socket is closed instead.

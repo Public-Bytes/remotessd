@@ -77,6 +77,10 @@ const VCOLS = "path,fid,version,kind,mode,size,chunks,hash,inline,data,mtime,sav
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+// A name no local file system can hold ("." or "..", a NUL) would let a client that copies the drive to disk
+// write outside its folder, so new entries can't have one.
+export const badPath = (p) => typeof p !== "string" || p.includes("\0") || p.split("/").some((s) => s === "." || s === "..");
+const CREATES = new Set(["commit", "mkdir", "symlink", "mknod", "revert", "undelete"]);
 const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime";
 // A packed small file is still inline to clients: its pack reference stays internal.
 const meta = (r) => r && { ...r, chunks: r.inline ? [] : JSON.parse(r.chunks), inline: !!r.inline };
@@ -226,6 +230,7 @@ export class RemotessdDrive extends DurableObject {
     if (!this.tick(name)) return err(429, "EQUOTA");
     this.st.calls++;
     if (a.drive && a.drive !== this.name) { this.name = a.drive; this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('name',?)", a.drive); }
+    if ((CREATES.has(name) && badPath(a.path)) || (name === "mv" && badPath(a.to))) return err(400, "EINVAL", { error: "a path may not contain . or .. as a name, or a NUL" });
     switch (name) {
       case "tick": return { status: 200 };
       case "chunkhave": return this.chunkHave(a.key, a.size);
@@ -415,10 +420,11 @@ export class RemotessdDrive extends DurableObject {
   }
   async batchItems(items, by, results) {
     for (const it of (items || []).slice(0, BATCH_MAX)) {
-      const path = norm(it.path);
+      const path = norm(it && it.path);
       let r;
       try {
-        if (it.op === "commit") {
+        if (badPath(path)) r = err(400, "EINVAL", { error: "a path may not contain . or .. as a name, or a NUL" });
+        else if (it.op === "commit") {
           const o = { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, cid: it.cid, replace: it.replace, merge: it.merge, by };
           r = this.needsMerge(path, o) ? await this.save(path, it.f, o) : this.ctx.storage.transactionSync(() => this.commit(path, it.f, o));
         }
