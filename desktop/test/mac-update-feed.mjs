@@ -25,7 +25,7 @@ const otherSig = sign(null, Buffer.concat([Buffer.from("remotessd-release deskto
 
 let serve = null; const requests = [];
 const srv = createServer((req, res) => {
-  requests.push(req.url);
+  requests.push(req.url); if (process.env.DEBUG) console.log(new Date().toISOString(), "GET", req.url);
   const body = serve?.[req.url.replace(/\?.*$/, "")];
   if (body === undefined) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { "content-type": "text/plain" }); res.end(body);
@@ -44,17 +44,20 @@ async function run(files) {
     args: [`--user-data-dir=${join(home, "userData")}`],
     env: { ...process.env, HOME: home, REMOTESSD_RELEASES: base, REMOTESSD_NO_KEYRING: "1", REMOTESSD_MOUNT_DIR: join(home, "remoteSSD") },
   });
-  app.process().stdout.on("data", (b) => lines.push(...b.toString().split("\n")));
-  let out = "nothing";
-  for (let i = 0; i < 150; i++) {
-    if (requests.some((u) => !u.startsWith(`${yml}`))) { out = "downloading"; break; }
-    const err = lines.find((l) => / update check: /.test(l));
-    if (err) { out = err.replace(/^.* update check: /, ""); break; }
+  const proc = app.process();
+  proc.stdout.on("data", (b) => lines.push(...b.toString().split("\n")));
+  // stdout reaches the pipe in blocks, so the app's log is read after it has quit.
+  let downloading = false;
+  for (let i = 0; i < (Number(process.env.WAIT_S) || 30) * 5; i++) {
+    if (requests.some((u) => !u.startsWith(yml))) { downloading = true; break; }
     await sleep(200);
   }
   await app.evaluate(({ app }) => app.quit()).catch(() => {});
-  await Promise.race([new Promise((r) => app.process().once("exit", r)), sleep(10000)]);
-  if (app.process().exitCode === null) app.process().kill();
+  if (proc.exitCode === null) await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(10000)]);
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+  if (process.env.DEBUG) console.log(lines.filter(Boolean).join("\n"));
+  const err = lines.find((l) => / update check: /.test(l));
+  const out = downloading ? "downloading" : err ? err.replace(/^.* update check: /, "") : "nothing";
   return out;
 }
 
