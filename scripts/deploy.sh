@@ -148,7 +148,7 @@ if [ -n "${RELEASE_VERSION:-}" ] && [ "${SKIP_RELEASE:-}" != 1 ]; then
   say "release $RELEASE_VERSION"
   if [ "$(curl -fsS "$APP_URL/releases/mount/latest" 2>/dev/null)" = "$RELEASE_VERSION" ] &&
      curl -fsS -o /dev/null "$APP_URL/releases/mount/$RELEASE_VERSION/SHA256SUMS" 2>/dev/null &&
-     curl -fsS "$APP_URL/install.sh" 2>/dev/null | cmp -s - "$ROOT/release/install.sh"; then
+     curl -fsS "$APP_URL/install.sh" 2>/dev/null | cmp -s - <(sed "s#https://app.remotessd.com/releases#$APP_URL/releases#g" "$ROOT/release/install.sh"); then
     echo "mount $RELEASE_VERSION and install.sh already published"
   else
     "$ROOT/release/build.sh" "$RELEASE_VERSION" "$OUT/releases" | sed 's|  .*/| |'
