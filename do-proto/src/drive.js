@@ -49,6 +49,7 @@ const LIST_BYTES_MAX = 2 * 1024 * 1024; // and up to this many bytes in total pe
 const READMANY_BYTES = 4 * 1024 * 1024; // most bytes returned by one readmany request
 const TREE_PAGE = 10000; // most entries returned by one tree request
 const BATCH_MAX = 1000; // most items in one batch request
+const BATCH_SLICE = 50; // batch items run between two chances for other requests to run
 const BATCH_BYTES = 8 * 1024 * 1024; // most body bytes in one batch request
 const DAY = 86400_000;
 const RETENTION = 30 * DAY; // history kept after a version stops being current; env VERSION_RETENTION_MS overrides (tests)
@@ -96,6 +97,11 @@ const b64 = (b) => Buffer.from(b).toString("base64");
 const ROOT = { id: 0, path: "/", kind: "d", mode: 0o755, size: 0, version: 0, chunks: [], hash: null, inline: false, mtime: 0, ctime: 0, atime: 0 };
 const SPECIAL = ["p", "s", "c", "b"]; // fifo, socket, char device, block device (rdev kept in size)
 const err = (status, errno, extra) => ({ status, errno, ...extra });
+// Lets requests waiting for the object run between slices of background work (the alarm holds nothing
+// while it awaits a timer).
+const breather = () => new Promise((r) => setTimeout(r, 0));
+const SLICE_ROWS = 10000; // most rows background work reads before it lets waiting requests run
+const ALARM_BUDGET = 15_000; // background work one alarm does before it sets the next one (ms, wall time)
 
 export class RemotessdDrive extends DurableObject {
   constructor(ctx, env) {
@@ -412,29 +418,37 @@ export class RemotessdDrive extends DurableObject {
     return { status: 200, dir: d, entries, next: rows.length === n ? [last.parent, last.path] : null };
   }
   // Several changes in one request, applied in order. Each item gets its own result (one failing
-  // item does not undo the others). Every item's SQLite writes happen in this one synchronous
-  // call, so they are committed together and the response leaves only after they are durable.
+  // item does not undo the others). Items run in slices (see batchItems); the response leaves only
+  // after every item's writes are durable.
   // Items: { op: "commit", path, ifVersion, mode, mtime, ctime, ino, f: { size, data, hash } | { size, chunks } }
   //        { op: "mkdir", path, mode, ino } (succeeds if the folder already exists, like mkdir -p)
   // A commit item with `merge` whose base is out of date waits for its merge (which may read R2), so
   // other requests can run between such items.
   async batch(items, by) {
     const results = [];
-    // The items share one time, so a folder that gets many new entries has its mtime written once.
-    this.batchAt = Date.now(); this.touched = new Set();
-    try { await this.batchItems(items, by, results); } finally { this.batchAt = null; this.touched = null; }
+    // The items share one time, so a folder that gets many new entries has its mtime written once (per slice).
+    const at = Date.now(), touched = new Set();
+    const enter = () => { this.batchAt = at; this.touched = touched; }, leave = () => { this.batchAt = null; this.touched = null; };
+    try { await this.batchItems(items, by, results, enter, leave); } finally { leave(); }
     this.st.batchItems += results.length;
     return { status: 200, results };
   }
-  async batchItems(items, by, results) {
-    for (const it of (items || []).slice(0, BATCH_MAX)) {
+  // Items run BATCH_SLICE at a time, and requests waiting for the object run in between: a batch of 1,000
+  // new files would otherwise hold it for about a second, and a few of them in a row for many seconds.
+  async batchItems(items, by, results, enter, leave) {
+    const list = (items || []).slice(0, BATCH_MAX);
+    for (let i = 0; i < list.length; i++) {
+      if (i && i % BATCH_SLICE === 0) { leave(); await breather(); }
+      enter();
+      const it = list[i];
       const path = norm(it && it.path);
       let r;
       try {
         if (badPath(path)) r = err(400, "EINVAL", { error: "a path may not contain . or .. as a name, or a NUL" });
         else if (it.op === "commit") {
           const o = { ifVersion: it.ifVersion, mode: it.mode, mtime: it.mtime, atime: it.atime, ctime: it.ctime, ino: it.ino, cid: it.cid, replace: it.replace, merge: it.merge, by };
-          r = this.needsMerge(path, o) ? await this.save(path, it.f, o) : this.ctx.storage.transactionSync(() => this.commit(path, it.f, o));
+          if (this.needsMerge(path, o)) { leave(); r = await this.save(path, it.f, o); }
+          else r = this.ctx.storage.transactionSync(() => this.commit(path, it.f, o));
         }
         else if (it.op === "mkdir") {
           const cur = this.q("SELECT kind FROM files WHERE path=?", path)[0];
@@ -750,6 +764,7 @@ export class RemotessdDrive extends DurableObject {
   }
   async offloadNow() {
     let moved = 0, packs = 0, files = 0;
+    const deadline = Date.now() + ALARM_BUDGET;
     const prefix = this.chunkPrefix();
     if (!prefix || !this.env.CHUNKS) return { moved, packs, files, more: false };
     // Old versions, a pack at a time (up to PACK_ROWS versions or PACK_BYTES).
@@ -785,8 +800,10 @@ export class RemotessdDrive extends DurableObject {
       });
       if (lost) this.setMeter("gc", 1);
       if (rows.length < PACK_ROWS && refs.every(Boolean)) break;
+      if (Date.now() > deadline) return { moved, packs, files, more: true };
+      await breather();
     }
-    const f = await this.packFiles(prefix);
+    const f = await this.packFiles(prefix, deadline);
     files = f.files; packs += f.packs;
     const more = this.q("SELECT 1 FROM versions WHERE vid>? AND inline=1 AND data IS NOT NULL LIMIT 1", this.offvid).length > 0 || f.more;
     return { moved, packs, files, more };
@@ -798,7 +815,7 @@ export class RemotessdDrive extends DurableObject {
   // nothing to pack rests for PACK_REST, so a hot set of only recent files isn't scanned over and over. Candidates are packed in path order, so the files of one folder share
   // packs and a later read of the folder needs few R2 requests. The row keeps its id (the inode number)
   // and everything but its bytes.
-  async packFiles(prefix) {
+  async packFiles(prefix, deadline = Infinity) {
     let files = 0, packs = 0, more = false;
     const low = this.hotMax * HOT_LOW;
     if (Date.now() < (this.packRest || 0)) return { files, packs, more };
@@ -806,7 +823,8 @@ export class RemotessdDrive extends DurableObject {
     for (let round = 0; round < 16 && this.hot > low; round++) {
       let need = this.hot - low;
       const pick = [];
-      for (let laps = 0; need > 0 && pick.length < PACK_ROWS && steps < 50 && laps < 2; steps++) {
+      for (let laps = 0, read = 0; need > 0 && pick.length < PACK_ROWS && steps < 50 && laps < 2; steps++) {
+        if ((read += SWEEP_ROWS) > SLICE_ROWS) { read = 0; await breather(); }
         if (!this.hand) this.hand = { id: 0, since: Date.now() - this.offloadDelay, lap: Date.now() };
         const rows = this.q("SELECT id,length(data) AS n,used FROM files WHERE id>? AND data IS NOT NULL AND kind='f' ORDER BY id LIMIT ?", this.hand.id, SWEEP_ROWS);
         if (!rows.length) { this.hand = { id: 0, since: Math.min(this.hand.lap, Date.now() - this.offloadDelay), lap: Date.now() }; laps++; continue; }
@@ -841,6 +859,7 @@ export class RemotessdDrive extends DurableObject {
       });
       if (lost) this.setMeter("gc", 1);
       more = true;
+      if (Date.now() > deadline) break;
     }
     if (more) more = this.hot > low && steps < 50;
     return { files, packs, more };
@@ -923,6 +942,7 @@ export class RemotessdDrive extends DurableObject {
     const now = Date.now();
     let expired = 0, freed = 0, chunked = false;
     for (let i = 0; i < 20; i++) {
+      if (i) await breather();
       // vid order is the order versions ended in (a version gets its vid when it stops being current).
       const rows = this.q("SELECT vid,bytes,chunks,ended FROM versions ORDER BY vid LIMIT 500");
       let n = 0;
