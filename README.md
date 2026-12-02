@@ -170,7 +170,18 @@ Each test file's header describes its variables in detail.
 
 ## Deploy to your own Cloudflare account
 
-There are two wrangler configs per Worker:
+`scripts/deploy.sh staging|production` does everything below in one idempotent run: it creates or finds
+the D1 database, R2 bucket and KV namespace, applies migrations, sets secrets from environment variables,
+sets up Stripe, builds and deploys both Workers, publishes the Linux release files and smoke-tests the
+result. `staging` deploys to `workers.dev` under `remotessd-staging-*` names with request caps on.
+The header of the script lists its settings; [docs/LAUNCH.md](docs/LAUNCH.md) is the production checklist.
+
+```sh
+export ADMIN_KEY=$(openssl rand -hex 32) TEST_KEY=$(openssl rand -hex 32)   # keep both
+STRIPE_SECRET_KEY=sk_test_... RELEASE_VERSION=0.1.0 scripts/deploy.sh staging
+```
+
+The manual steps follow. There are two wrangler configs per Worker:
 
 - `wrangler.jsonc`: production template (custom domains, real email, no dev shortcuts).
 - `wrangler.dev.jsonc`: a dev/test deployment on `workers.dev` with `DEV=1`: sign-in links go to the Worker
