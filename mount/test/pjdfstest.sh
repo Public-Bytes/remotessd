@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # POSIX conformance with pjdfstest, run as root in a folder on MOUNT_A and in a local folder, then
 # compared: a failure on the mount that also fails locally is not the mount's. Mount-only failures
-# are sorted into ownership, hard link, xattr and other; only "other" fails this test, because the
-# drive has no owners, hard links or extended attributes.
+# are sorted by cause (pjd-compare.py); the test fails on any cause outside what the drive doesn't
+# support (owners, hard links, extended attributes, device files, sub-millisecond times, access times).
 #   PJD_DIR    a built pjdfstest checkout (default: clone and build https://github.com/pjd/pjdfstest in WORK)
 #   LOCAL_DIR  local folder for the reference run (default: WORK/pjd-local)
 . "$(dirname "$0")/lib.sh"

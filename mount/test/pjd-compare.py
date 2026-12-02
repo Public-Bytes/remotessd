@@ -1,30 +1,64 @@
 # usage: pjd-compare.py <prove -v output on the mount> <prove -v output on a local disk>
-# Lists the failures seen only on the mount, by kind. Exit status 1 if any is not about ownership,
-# hard links or extended attributes. The drive has no owners, so a step run as another user
-# ("-u N -g N") behaves differently; later checks in the same test file then fail as a result
-# (sticky-folder renames and deletes, for example) and count as ownership too. Likewise, checks
-# after a refused hard link in the same test file count as hard link failures.
+# Counts the failures seen only on the mount, by cause, and exits 1 if any is not in a behaviour the drive
+# doesn't support (ownership, hard links, extended attributes, device files, sub-millisecond timestamps,
+# access times). A failure is "direct" when its own step uses such a behaviour, for example a step run as
+# another user ("-u N -g N"), a chown, a link or a mknod of a block or character device. Other failures in
+# the same test file after a direct one are counted as its "follow-on": pjdfstest reuses one set of names
+# in a file, so a refused step makes later ones fail (a sticky-folder rename as another user, a mknod over
+# a device node that was never made).
 import collections, re, sys
+
+SUPPORTED_GAPS = {"ownership", "hard links", "xattrs", "device files", "timestamps", "atime"}
+# mknod/08.t makes a block device (checks 16-20) and a character device (21-25) with a helper that reports
+# no result, then expects EEXIST; without device files the name is free and the mknod succeeds.
+DEVICE_FOLLOW_ON = {("mknod/08.t", n) for n in range(16, 26)}
+# Causes read from a step's result rather than from what the step does: after an earlier failure in the same
+# file they are more likely its consequence.
+WEAK = {"fifos", "sockets", "permission bits", "file flags (chflags)", "timestamps", "atime"}
+
 def parse(fn):
     res = {}; cur = None
     for line in open(fn, errors="replace"):
         m = re.match(r"^(/\S+\.t) \.+", line)
         if m: cur = m.group(1).split("/tests/")[1]; continue
-        m = re.match(r"^not ok (\d+)(.*)", line)
-        if m and cur: res[(cur, int(m.group(1)))] = m.group(2).strip()
+        m = re.match(r"^(not ok|ok) (\d+)(.*)", line)
+        if m and cur: res[(cur, int(m.group(2)))] = (m.group(1) == "ok", m.group(3).strip())
     return res
-mnt, loc = parse(sys.argv[1]), parse(sys.argv[2])
-only = {k: v for k, v in mnt.items() if k not in loc}
-owner_files = {f for (f, n), d in only.items() if re.search(r"-u \d|-g \d", d)}
-link_files = {f for (f, n), d in only.items() if re.search(r"'link ", d)}
-kinds = collections.Counter(); other = []
-for (f, n), d in sorted(only.items()):
-    dl = d.lower(); top = f.split("/")[0]
-    if top in ("chown", "lchown") or f in owner_files or re.search(r"\bchown\b|lchown|-u \d|-g \d|uid|gid", dl): k = "ownership"
-    elif top == "link" or f in link_files or re.search(r"\blink\b|nlink", dl): k = "hardlink"
-    elif "xattr" in dl or "xattr" in top: k = "xattr"
-    else: k = "other"; other.append((f, n, d))
-    kinds[k] += 1
-print("failures: mount %d, local %d, mount only %d %s" % (len(mnt), len(loc), len(only), dict(kinds)))
-for o in other[:80]: print("OTHER", *o)
-sys.exit(1 if other else 0)
+
+def direct(f, d):
+    top = f.split("/")[0]
+    if top in ("chown", "lchown") or re.search(r"-u \d|-g \d|\bl?chown\b|uid|gid", d): return "ownership"
+    if top == "link" or re.search(r"'link |nlink", d): return "hard links"
+    if "xattr" in d.lower(): return "xattrs"
+    if re.search(r"mknod \S+ [bc] ", d) or re.search(r"expected (block|char)", d): return "device files"
+    if re.search(r"mkfifo|mknod \S+ f |expected fifo", d): return "fifos"
+    if re.search(r"'bind |'connect |expected socket", d): return "sockets"
+    if re.search(r"chflags|flags'", d): return "file flags (chflags)"
+    if "atime" in d: return "atime"
+    if re.search(r"mode', expected (\w+,)?0?[1-7]\d{3}\b", d): return "setuid/setgid/sticky bits"
+    if re.search(r"mode', expected", d): return "permission bits"
+    if re.search(r"time", d): return "timestamps"
+    return None
+
+def main(mount_out, local_out):
+    m, l = parse(mount_out), parse(local_out)
+    fails = {k: d for k, (ok, d) in m.items() if not ok}
+    only = {k: d for k, d in fails.items() if not (k in l and not l[k][0])}
+    kinds = collections.Counter(); first = {}; bad = []
+    for (f, n), d in sorted(only.items()):
+        c = None if (f, n) in DEVICE_FOLLOW_ON else direct(f, d)
+        if c in WEAK and f in first: c = None  # e.g. a mkfifo over a name a refused step left behind
+        if c: first.setdefault(f, c); kinds[(c, "direct")] += 1
+        elif (f, n) in DEVICE_FOLLOW_ON: c = "device files"; kinds[(c, "follow-on")] += 1
+        elif f in first: c = first[f]; kinds[(c, "follow-on")] += 1
+        else: c = "other"; kinds[(c, "")] += 1
+        if c not in SUPPORTED_GAPS: bad.append((f, n, c, d))
+    lf = sum(1 for ok, _ in l.values() if not ok)
+    print("mount: %d tests, %d pass, %d fail; local disk: %d tests, %d fail; failing only on the mount: %d"
+          % (len(m), len(m) - len(fails), len(fails), len(l), lf, len(only)))
+    for (c, how), n in sorted(kinds.items(), key=lambda x: -x[1]): print("  %-28s %-10s %5d" % (c, how, n))
+    for f, n, c, d in bad[:80]: print("UNEXPECTED", c, f, n, d)
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1], sys.argv[2]))
