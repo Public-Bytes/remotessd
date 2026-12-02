@@ -197,7 +197,8 @@ Approximate SQLite cost, measured on a test drive:
 | --- | --- |
 | A file or folder (metadata, 20 to 40-character path) | about 350 to 480 (measured: 476 per file over 100,000 packed source files of 3 KB on average) |
 | A file in the hot set | the same, plus its bytes (at most 1 GB in all) |
-| A kept version of a small file, after its bytes moved to R2 | about 630 |
+| A kept version of a small file, after its bytes moved to R2 | about 400 (measured: 340 to 390, its share of its pack's references included) |
+| A kept version of 256 bytes or less | the same, plus its bytes |
 | A kept version of a big file | about 630, plus about 90 per chunk (a 100 MB file has about 100 chunks) |
 
 The drive's limit is the metadata: at 8 GB of SQLite not counting the hot set (`SQLITE_SOFT_MAX`) the

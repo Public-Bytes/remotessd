@@ -816,7 +816,7 @@ export class RemotessdDrive extends DurableObject {
   offloadAt() {
     const now = Date.now();
     let at = this.hot > this.hotMax ? now + this.offloadDelay : Infinity;
-    if (this.vpend > 0) at = Math.min(at, this.vpend >= this.packMin ? now + this.offloadDelay : Math.max(this.vold + this.packWait, now + 1000));
+    if (this.vpend > 0) at = Math.min(at, this.vpend >= this.packMin ? now + this.offloadDelay : Math.max(this.vold + this.packWait, now + this.offloadDelay));
     return at === Infinity ? null : at;
   }
   offloadPending() { return this.offloadAt() != null; }
