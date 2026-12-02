@@ -1,6 +1,6 @@
 // remotessd-mount: a Linux FUSE mount for a remoteSSD drive.
 //
-// It talks to the drive Worker's HTTP and WebSocket API (do-proto/src/drive.js). Reads go through
+// It talks to the drive Worker's HTTP and WebSocket API (worker/src/drive.js). Reads go through
 // these caches:
 //   - a content cache on disk, keyed by content hash (inline files by sha256, big files by chunk key),
 //     which never needs to be checked again because content under a hash never changes;

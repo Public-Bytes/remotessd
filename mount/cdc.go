@@ -1,7 +1,7 @@
 package main
 
 // Content-defined chunking (FastCDC with normalized chunking, 32-bit gear hash), the same as
-// do-proto/src/cdc.js. A cut point depends only on the last 32 bytes before it, so inserting or
+// worker/src/cdc.js. A cut point depends only on the last 32 bytes before it, so inserting or
 // deleting bytes changes only the chunks around the edit, and the chunks after it keep their hashes.
 
 import (

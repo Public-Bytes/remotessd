@@ -1,6 +1,6 @@
 # Billing (Stripe)
 
-Paid plans are sold with Stripe Checkout and managed in the Stripe customer portal. The Worker (`do-proto/src/billing.js`) talks to Stripe's REST API with `fetch` and checks webhook signatures with Web Crypto. It has no Stripe library.
+Paid plans are sold with Stripe Checkout and managed in the Stripe customer portal. The Worker (`worker/src/billing.js`) talks to Stripe's REST API with `fetch` and checks webhook signatures with Web Crypto. It has no Stripe library.
 
 | Plan | Price | Limits per month |
 | --- | --- | --- |
@@ -8,7 +8,7 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 | Personal | $15/month | 10M operations, 500 GB |
 | Team | $40 per seat per month, seats = quantity | 20M operations and 1 TB per seat |
 
-The limits live in `do-proto/src/plans.js`. The prices live in `do-proto/billing/stripe-setup.mjs`. Each
+The limits live in `worker/src/plans.js`. The prices live in `worker/billing/stripe-setup.mjs`. Each
 plan also limits the drive's SQLite index (file names, folders and the hot set of small files' bytes,
 held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. SQLite storage costs
 about 13 times what R2 storage does, so it has its own limit. The hot set is held to half of it (and at
@@ -43,7 +43,7 @@ the rows the drive writes for it are counted there. The
 month's total keeps the fractions; `GET /api/usage` rounds it up. On a dev deployment (`DEV=1`), a
 request with the header `x-cost: 1` returns the breakdown as `_cost` (in `x-meta` for a read).
 
-Measured on a dev deployment (`do-proto/test-metering.mjs` checks the rules; the numbers below come from
+Measured on a dev deployment (`worker/test/test-metering.mjs` checks the rules; the numbers below come from
 one run of every operation type, read from the `_cost` of each answer):
 
 | Operation | Operations counted | SQLite rows read / written | R2 writes / reads |
@@ -275,7 +275,7 @@ Every call except the webhook needs the person's session key (`Authorization: Be
 
 ## Launch steps for production (run by a person)
 
-Use a shell where nothing is logged, and don't paste keys into files in the repo. `$PROD_CONFIG` is the production wrangler config (`do-proto/wrangler.jsonc`). `$PROD_URL` is the production Worker URL, for example `https://app.remotessd.com`. `$PROD_DB` is the production D1 database name.
+Use a shell where nothing is logged, and don't paste keys into files in the repo. `$PROD_CONFIG` is the production wrangler config (`worker/wrangler.jsonc`). `$PROD_URL` is the production Worker URL, for example `https://app.remotessd.com`. `$PROD_DB` is the production D1 database name.
 
 ### 1. Decide two Stripe account settings first
 
@@ -285,7 +285,7 @@ Use a shell where nothing is logged, and don't paste keys into files in the repo
 ### 2. Create the products, prices and portal configuration
 
 ```sh
-cd do-proto
+cd worker
 read -rs STRIPE_SECRET_KEY && export STRIPE_SECRET_KEY   # paste the live secret key sk_live_..., nothing is echoed
 node billing/stripe-setup.mjs --return-url "$PROD_URL/account" --webhook "$PROD_URL/api/billing/webhook"
 ```
@@ -350,7 +350,7 @@ Disable the webhook endpoint in the Dashboard. Plans then stay as they are until
 
 ## Testing (sandbox)
 
-`do-proto/test-billing.mjs` runs the full flow against a dev-mode Worker (`do-proto/wrangler.dev.jsonc`) with the sandbox keys:
+`worker/test/test-billing.mjs` runs the full flow against a dev-mode Worker (`worker/wrangler.dev.jsonc`) with the sandbox keys:
 - checkout with 4242
 - the upgrade and its limits
 - a switch to Team and seat changes

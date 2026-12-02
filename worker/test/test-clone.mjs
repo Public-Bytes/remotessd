@@ -1,5 +1,5 @@
 // Server-side clone test against a deployed drive.
-//   DRIVE_URL=https://... DRIVE_KEY=<key> [DRIVE=main] [REPO=https://github.com/octocat/Hello-World] node test-clone.mjs
+//   DRIVE_URL=https://... DRIVE_KEY=<key> [DRIVE=main] [REPO=https://github.com/octocat/Hello-World] node worker/test/test-clone.mjs
 // Clones REPO into a new folder, checks the job, the tree and the .git files, refuses a second clone into
 // the same folder, then downloads the folder and runs `git status` and `git fsck` on the copy (if git is
 // installed). Leaves the folder on the drive.

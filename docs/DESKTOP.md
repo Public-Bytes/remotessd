@@ -37,7 +37,7 @@ desktop/mac/remoteSSD-<version>-universal.dmg  what people download and open
 Any static file host works, and every client requires `https://` (plain `http://` is accepted only for
 `127.0.0.1` and `localhost`, for local tests). The drive Worker can serve it from R2: requests to
 `/releases/<path>` and `/install.sh` are answered from objects named `<RELEASES_PREFIX><path>` in the
-bucket bound as `RELEASES` (`do-proto/src/releases.js`).
+bucket bound as `RELEASES` (`worker/src/releases.js`).
 
 - **Production setup:** `RELEASES` is a bucket of its own (`remotessd-releases` in `wrangler.jsonc`),
   holding nothing but release files. The development config binds it to the test chunk bucket.
@@ -63,7 +63,7 @@ release/build.sh 0.1.0                        # into dist/releases
 (cd desktop && npm ci && sh scripts/prepare-mount.sh && npm run dist:x64 && npm run dist:arm64)
 mkdir -p dist/releases/desktop/linux && cp desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/latest-linux*.yml dist/releases/desktop/linux/
 RELEASE_SIGNING_KEY=/path/to/release-signing.key node release/sign.mjs sign dist/releases
-(cd do-proto && ../release/publish.sh ../dist/releases <bucket>)
+(cd worker && ../release/publish.sh ../dist/releases <bucket>)
 ```
 
 - `release/build.sh` builds `remotessd-mount` for linux amd64 and arm64 with `CGO_ENABLED=0`,
@@ -102,7 +102,7 @@ the Mac app checks signatures with Node's crypto.
 `release/test-release.sh` checks all of it locally with a throwaway key: signing, `publish.sh`'s
 refusals, and `install.sh` and the CLI against a test host on 127.0.0.1 serving a good release, a
 release signed by another key, a replaced binary with matching but unsigned sums, an older release's
-sums under a newer version, and a plain-http host. `do-proto/test-releases.mjs` checks the release
+sums under a newer version, and a plain-http host. `worker/test/test-releases.mjs` checks the release
 route (prefix, path checks, range limit) and `desktop/test/update-check.mjs` the app's feed check.
 
 ### Launch step: the production signing key

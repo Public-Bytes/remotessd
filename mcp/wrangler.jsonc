@@ -1,4 +1,4 @@
-// remoteSSD MCP server, production template. It reaches the drive Worker (../do-proto, wrangler.jsonc) through
+// remoteSSD MCP server, production template. It reaches the drive Worker (../worker, wrangler.jsonc) through
 // the service binding DRIVE, so the two must be deployed in the same Cloudflare account.
 //
 // One-time setup:

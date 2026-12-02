@@ -1,5 +1,5 @@
 // Accounts, keys and limits tests against a drive Worker deployed in dev mode (wrangler.dev.jsonc).
-// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node test-accounts.mjs [all|signup|revoke|limited|quota|agentundo|ticket|restore|expiry]
+// Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... DRIVE_KEY=<dev x-key> node worker/test/test-accounts.mjs [all|signup|revoke|limited|quota|agentundo|ticket|restore|expiry]
 // Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
 // from the Worker log (`wrangler tail --format json > $TAIL`), where the dev email sender writes them.
 // VERIFY_SSH=<host> clicks the link for the first account from that host, so its drive is placed near that host.

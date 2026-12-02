@@ -100,7 +100,7 @@ for what the mounted folder guarantees.
 
 | Area | Start here |
 | --- | --- |
-| Drive Worker and Durable Object | [`do-proto/src/drive.js`](do-proto/src/drive.js) is the drive (file tree, chunks, history, change feed); [`do-proto/src/app.js`](do-proto/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app; [`do-proto/src/ops.js`](do-proto/src/ops.js) is the Worker entry and adds the health check, operator metrics, alerts and account admin. D1 migrations are in [`do-proto/migrations-accounts/`](do-proto/migrations-accounts/); backup and bucket checks in [`do-proto/ops/`](do-proto/ops/). |
+| Drive Worker and Durable Object | [`worker/src/drive.js`](worker/src/drive.js) is the drive (file tree, chunks, history, change feed); [`worker/src/app.js`](worker/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app; [`worker/src/ops.js`](worker/src/ops.js) is the Worker entry and adds the health check, operator metrics, alerts and account admin. D1 migrations are in [`worker/migrations-accounts/`](worker/migrations-accounts/); backup and bucket checks in [`worker/ops/`](worker/ops/); tests in [`worker/test/`](worker/test/). |
 | Mount | [`mount/`](mount/): `remotessd-mount` in Go, with the on-disk cache, write-back journal and the same chunking as the Worker (`cdc.go`). [`mount/test/`](mount/test/README.md) has the integration suite and benchmarks. |
 | CLI | [`cli/remotessd.mjs`](cli/remotessd.mjs): a dependency-free Node CLI. See [`cli/README.md`](cli/README.md). |
 | Python SDK | [`python/remotessd/`](python/remotessd/). See [`python/README.md`](python/README.md). |
@@ -124,8 +124,8 @@ for what the mounted folder guarantees.
 
 ```sh
 # Worker syntax check and the merge unit test
-for f in do-proto/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f"; done
-node do-proto/test-merge.mjs
+for f in worker/src/*.js mcp/src/*.js cli/remotessd.mjs; do node --check "$f"; done
+node worker/test/test-merge.mjs
 
 # Web app
 (cd web && npm ci && npm run build)          # output in web/dist, served by the drive Worker
@@ -155,13 +155,13 @@ The other tests run against a deployed drive (see below) and are configured with
 | `pytest -q python/tests/test_sdk.py` | `REMOTESSD_URL`, `REMOTESSD_KEY` |
 | `node mcp/test/mcp-test.mjs` | `MCP_URL`, `REMOTESSD_URL`, `REMOTESSD_KEY` |
 | `node mcp/test/oauth-test.mjs` | `MCP_URL`, `DRIVE_URL`, `DRIVE_WORKER` (a dev-mode drive) |
-| `node do-proto/test-accounts.mjs` | `BASE`, `TAIL`, `ADMIN_KEY`, `DRIVE_KEY` (dev mode) |
-| `node do-proto/test-ops.mjs` | `BASE`, `TEST_KEY` |
-| `node do-proto/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment; for the history packing parts a short `OFFLOAD_DELAY_MS` and `PACK_WAIT_MS` (and a small `HOT_BYTES` for the dedupe-across-packers part) |
-| `node do-proto/test-metering.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), `ADMIN_KEY`, `TEST_KEY` |
-| `node do-proto/test-capacity.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), with a small `HOT_BYTES` and `OFFLOAD_DELAY_MS` on the deployment |
-| `node do-proto/test-clone.mjs` | `DRIVE_URL`, `DRIVE_KEY`; optionally `REPO` |
-| `node do-proto/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
+| `node worker/test/test-accounts.mjs` | `BASE`, `TAIL`, `ADMIN_KEY`, `DRIVE_KEY` (dev mode) |
+| `node worker/test/test-ops.mjs` | `BASE`, `TEST_KEY` |
+| `node worker/test/test-versions.mjs` | `BASE`, `TEST_KEY`; for the cleanup part also `DEV_KEY` and `RETENTION_MS`, with a short `VERSION_RETENTION_MS` on the deployment; for the history packing parts a short `OFFLOAD_DELAY_MS` and `PACK_WAIT_MS` (and a small `HOT_BYTES` for the dedupe-across-packers part) |
+| `node worker/test/test-metering.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), `ADMIN_KEY`, `TEST_KEY` |
+| `node worker/test/test-capacity.mjs` | `BASE`, `DRIVE_KEY` (dev `KEY`), with a small `HOT_BYTES` and `OFFLOAD_DELAY_MS` on the deployment |
+| `node worker/test/test-clone.mjs` | `DRIVE_URL`, `DRIVE_KEY`; optionally `REPO` |
+| `node worker/test/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
 | `node web/test/e2e.mjs`, `node web/test/join-e2e.mjs` | `APP` or `BASE`, `TEST_KEY` (and Playwright) |
 | `xvfb-run -a node desktop/test/e2e.mjs` | `APP`, `TEST_KEY` (dev mode), Playwright from `web/`, FUSE |
 | `mount/test/*` (crash, journal damage, network loss, git, SQLite, atomic saves, big files, pjdfstest, benchmarks; see `mount/test/README.md`) | `DRIVE_URL`, `DRIVE_KEY`, `DRIVE`, and two mount points `MOUNT_A`/`MOUNT_B` |
@@ -191,10 +191,10 @@ The manual steps follow. There are two wrangler configs per Worker:
 Resource IDs in both are placeholders (`<your D1 database id>`, `<your KV namespace id>`); fill them in with
 the output of the create commands below. Replace the `remotessd.com` hostnames with your own domain.
 
-### 1. Drive Worker (`do-proto/`)
+### 1. Drive Worker (`worker/`)
 
 ```sh
-cd do-proto
+cd worker
 npx wrangler r2 bucket create remotessd-chunks
 npx wrangler d1 create remotessd-db                       # copy database_id into wrangler.jsonc
 npx wrangler d1 migrations apply remotessd-db --remote
@@ -237,7 +237,7 @@ and set its `KEY` and `TEST_KEY` secrets too.
 
 ## Configuration
 
-### Drive Worker (`do-proto/`)
+### Drive Worker (`worker/`)
 
 | Name | Kind | Meaning |
 | --- | --- | --- |

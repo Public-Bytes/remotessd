@@ -1,7 +1,7 @@
 // Checks of the mount's drive operations behind accounts: metering of batch, tree and readmany;
 // where is internal; read-only and folder-scope cover batch, tree, readmany, mknod, chunk and write;
 // big API writes are split on the server; chunk lists are [key, size] and commits check their chunks.
-// Usage: BASE=https://... TEST_KEY=... node test-ops.mjs
+// Usage: BASE=https://... TEST_KEY=... node worker/test/test-ops.mjs
 import { createHash, randomBytes } from "node:crypto";
 
 const BASE = process.env.BASE, TEST_KEY = process.env.TEST_KEY;

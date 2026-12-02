@@ -565,7 +565,7 @@ In the web app it is Account → Delete account: type the account's email to con
 
 ## Agent sign-up (`/join.txt` and `/api/join`)
 
-Most people sign up through their agent: they paste `Read https://remotessd.com/join.txt and follow it.` into it. `join.txt` (source: `do-proto/src/join.txt`) tells the agent to ask only for the person's email and then run a device-style flow, so the agent never sees the emailed link. The app serves its own copy at `/join.txt` with `PUBLIC_URL` (or its own origin) as the API address; the website's copy is rendered with `sh do-proto/render-join-txt.sh` (production addresses).
+Most people sign up through their agent: they paste `Read https://remotessd.com/join.txt and follow it.` into it. `join.txt` (source: `worker/src/join.txt`) tells the agent to ask only for the person's email and then run a device-style flow, so the agent never sees the emailed link. The app serves its own copy at `/join.txt` with `PUBLIC_URL` (or its own origin) as the API address; the website's copy is rendered with `sh worker/render-join-txt.sh` (production addresses).
 
 | Request | Who | What it does |
 | --- | --- | --- |

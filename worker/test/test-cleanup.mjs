@@ -1,6 +1,6 @@
 // Offline check that the history cleanup (drive.js cleanup(), step 1) lets waiting requests run between
 // slices instead of holding the Durable Object until every expired version is deleted.
-// Usage: node test-cleanup.mjs
+// Usage: node worker/test/test-cleanup.mjs
 import { register } from "node:module";
 
 register("data:text/javascript," + encodeURIComponent(`
@@ -8,7 +8,7 @@ export async function resolve(s, c, next) {
   if (s === "cloudflare:workers") return { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
   return next(s, c);
 }`));
-const { RemotessdDrive } = await import("./src/drive.js");
+const { RemotessdDrive } = await import("../src/drive.js");
 
 let fails = 0;
 const ok = (c, m) => { console.log(`${c ? "PASS" : "FAIL"} ${m}`); if (!c) fails++; };

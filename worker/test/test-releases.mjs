@@ -1,6 +1,6 @@
 // The /releases route (src/releases.js) against an in-memory stand-in for an R2 bucket; runs locally:
-//   node do-proto/test-releases.mjs
-import { releases } from "./src/releases.js";
+//   node worker/test/test-releases.mjs
+import { releases } from "../src/releases.js";
 
 let fails = 0;
 const ok = (c, name, extra) => { console.log(`${c ? "PASS" : "FAIL"} ${name}${c || extra === undefined ? "" : " " + JSON.stringify(extra)}`); if (!c) fails++; };

@@ -3,7 +3,7 @@ import { api, ApiError } from "../api";
 import { inShell, openExternal } from "../shell";
 import { Icon, fmtNum, toast, useAsync } from "../ui";
 
-// Plans as shown to people. Limits come from the server; prices are set in Stripe (do-proto/billing/stripe-setup.mjs).
+// Plans as shown to people. Limits come from the server; prices are set in Stripe (worker/billing/stripe-setup.mjs).
 const PLANS = [
   { id: "free", name: "Free", price: "$0", per: "", ops: 1_000_000, storage: "10 GB", blurb: "Try it with one drive." },
   { id: "personal", name: "Personal", price: "$15", per: "/ month", ops: 10_000_000, storage: "500 GB", blurb: "For one person and their agents." },

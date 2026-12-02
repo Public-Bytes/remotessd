@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 
 const BASE = process.env.BASE, TEST_KEY = process.env.TEST_KEY;
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "../../cli/remotessd.mjs");
-const DO = join(dirname(fileURLToPath(import.meta.url)), "../../do-proto");
+const DO = join(dirname(fileURLToPath(import.meta.url)), "../../worker");
 const run = Date.now().toString(36);
 let pass = 0, fail = 0;
 const ok = (c, m, extra = "") => { c ? pass++ : fail++; console.log(`${c ? "PASS" : "FAIL"} ${m}${!c && extra ? "  " + extra : ""}`); };

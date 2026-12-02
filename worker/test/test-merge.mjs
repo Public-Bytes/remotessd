@@ -1,5 +1,5 @@
-// Unit test of the three-way merge (src/merge.js). Usage: node test-merge.mjs
-import { merge3 } from "./src/merge.js";
+// Unit test of the three-way merge (src/merge.js). Usage: node worker/test/test-merge.mjs
+import { merge3 } from "../src/merge.js";
 const E = (s) => new TextEncoder().encode(s), D = (b) => b == null ? null : new TextDecoder().decode(b);
 let f = 0; const t = (name, got, want) => { const ok = got === want; if (!ok) f++; console.log(ok ? "ok  " : "FAIL", name, ok ? "" : JSON.stringify({ got, want })); };
 const base = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";

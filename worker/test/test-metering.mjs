@@ -1,6 +1,6 @@
 // Metering tests against a dev deployment (wrangler.dev.jsonc): operations weighted by what they cost,
 // change-feed limits, the over-limit allowance for account calls, and the email guards.
-// Usage: BASE=https://... DRIVE_KEY=<dev KEY> ADMIN_KEY=... TEST_KEY=... node test-metering.mjs
+// Usage: BASE=https://... DRIVE_KEY=<dev KEY> ADMIN_KEY=... TEST_KEY=... node worker/test/test-metering.mjs
 // Needs DRIVES to include "main", and accounts may be created (MAX_ACCOUNTS of at least 3).
 import { createHash, randomBytes } from "node:crypto";
 

@@ -1,6 +1,6 @@
 // Drive capacity: current small files move from SQLite to R2 packs once they are cold, and everything
 // still works on packed files. Runs with the deployment's dev key on a drive of its own.
-// Usage: BASE=https://... DRIVE_KEY=<dev x-key> [DRIVE=capN] [N=20000] node test-capacity.mjs
+// Usage: BASE=https://... DRIVE_KEY=<dev x-key> [DRIVE=capN] [N=20000] node worker/test/test-capacity.mjs
 // The deployment needs a small HOT_BYTES (e.g. 200000) and OFFLOAD_DELAY_MS (e.g. 2000), and short
 // CHUNK_GRACE_MS / CHUNK_SWEEP_MS so cleanup runs within the test.
 // GUARD=1 runs only the soft-limit check, against a deployment with SQLITE_SOFT_MAX about 3000000.

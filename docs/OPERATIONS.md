@@ -1,6 +1,6 @@
 # Operating remoteSSD
 
-This guide is for whoever runs a remoteSSD deployment. It covers how to tell when the service breaks, how to tell when costs climb, and how to recover. It assumes the deployment described in `do-proto/wrangler.jsonc`: one Worker with the web app, the API and the drives, one Durable Object per drive, file contents in R2 and accounts in D1.
+This guide is for whoever runs a remoteSSD deployment. It covers how to tell when the service breaks, how to tell when costs climb, and how to recover. It assumes the deployment described in `worker/wrangler.jsonc`: one Worker with the web app, the API and the drives, one Durable Object per drive, file contents in R2 and accounts in D1.
 
 All admin endpoints take the `ADMIN_KEY` secret in the `x-admin-key` header. In the examples, `$APP` is the deployment's URL (for example `https://app.example.com`) and `$ADMIN` is the admin key.
 
@@ -156,10 +156,10 @@ npx wrangler d1 time-travel info remotessd-db
 npx wrangler d1 time-travel info remotessd-db --timestamp 2026-12-01T10:00:00Z
 ```
 
-`do-proto/ops/d1-backup.sh` records the current bookmark and writes a full SQL export (gzip, mode 600) to `./backups` (gitignored). With `BACKUP_BUCKET` set it also stores the export in that R2 bucket. It deletes local exports older than 30 days. Run it daily from a trusted machine or CI:
+`worker/ops/d1-backup.sh` records the current bookmark and writes a full SQL export (gzip, mode 600) to `./backups` (gitignored). With `BACKUP_BUCKET` set it also stores the export in that R2 bucket. It deletes local exports older than 30 days. Run it daily from a trusted machine or CI:
 
 ```
-cd do-proto
+cd worker
 BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db
 ```
 
@@ -170,7 +170,7 @@ An export blocks other queries while it runs (seconds for a small database), so 
 The drive deletes chunks itself once no file or kept version uses them and the 30-day window has passed. An R2 lifecycle rule that expires or moves objects would silently break files and restores.
 
 ```
-cd do-proto
+cd worker
 ops/r2-lifecycle-check.sh remotessd-chunks
 ```
 

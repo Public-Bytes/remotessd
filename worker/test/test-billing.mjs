@@ -1,6 +1,6 @@
 // Billing tests against a deployed remoteSSD Worker in dev mode, with the Stripe sandbox (test mode keys only).
 // Usage: BASE=https://... TEST_KEY=... ADMIN_KEY=... STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... \
-//        WEBHOOK_SECRET=whsec_... node test-billing.mjs [all|<test> ...]
+//        WEBHOOK_SECRET=whsec_... node worker/test/test-billing.mjs [all|<test> ...]
 // Sign-in links come back in the answer with the Worker's TEST_KEY (x-test-key). Without TEST_KEY they are read
 // from the Worker log instead (`wrangler tail --format json > $TAIL`), as in test-accounts.mjs.
 //

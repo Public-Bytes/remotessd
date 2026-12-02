@@ -1,9 +1,9 @@
 // Security regression tests against a drive Worker deployed in dev mode (wrangler.dev.jsonc).
-// Usage: BASE=https://... TEST_KEY=... DEV_KEY=<dev x-key> node test-security.mjs
+// Usage: BASE=https://... TEST_KEY=... DEV_KEY=<dev x-key> node worker/test/test-security.mjs
 // Checks: a folder-limited key can't learn other files' names or bytes (pack references, tree paging),
 // new paths can't hold "." or ".." names, a file read in a browser can't run as a page on the app's origin,
 // and clone URLs and git names are checked. The git-name checks also run without BASE.
-import { badName, goodBranch } from "./src/gitnames.js";
+import { badName, goodBranch } from "../src/gitnames.js";
 
 let fails = 0;
 const ok = (c, m, extra) => { console.log(`${c ? "ok  " : "FAIL"} ${m}${extra !== undefined && !c ? "  " + JSON.stringify(extra) : ""}`); if (!c) fails++; };

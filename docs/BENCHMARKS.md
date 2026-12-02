@@ -21,7 +21,7 @@ version history with merging on the drive.
 
 The near drive was created by its first request from the client, which is how a real drive gets placed
 near its owner. The drive service ran on `workers.dev` with the dev configuration
-(`do-proto/wrangler.dev.jsonc`); each benchmark run used a new, empty drive.
+(`worker/wrangler.dev.jsonc`); each benchmark run used a new, empty drive.
 
 ## Method
 
@@ -261,7 +261,7 @@ Results are appended to `$WORK/bench.txt`, one line per step.
 ## Load
 
 How the drive service behaves with many accounts at once and with many agents on one drive. The load
-comes from Cloudflare itself: a load-generator Worker (`do-proto/loadtest/gen.js`) whose Durable
+comes from Cloudflare itself: a load-generator Worker (`worker/loadtest/gen.js`) whose Durable
 Objects act as virtual clients and call the drive Worker through a service binding, so the numbers
 are not limited by the machine that starts the test. Measured in December 2026 on the production code
 (accounts, keys, metering, file history, packing of small files to R2, change feed), deployed with the
@@ -430,15 +430,15 @@ $1.60 for sign-ups, seeding, the runs and the checks.
 ### Running it
 
 ```sh
-# deploy the drive Worker (do-proto/wrangler.dev.jsonc) and the load generator with a service binding
-# TARGET to it and the secrets LOAD_KEY, TEST_KEY, ADMIN_KEY, DEV_KEY (see do-proto/loadtest/gen.js)
+# deploy the drive Worker (worker/wrangler.dev.jsonc) and the load generator with a service binding
+# TARGET to it and the secrets LOAD_KEY, TEST_KEY, ADMIN_KEY, DEV_KEY (see worker/loadtest/gen.js)
 export GEN_URL=https://<load generator> LOAD_KEY=... STATE=/tmp/loadtest-state.json
-node do-proto/loadtest/run.mjs signup '{"n":200}'
-node do-proto/loadtest/run.mjs seed '{"files":20}'
-node do-proto/loadtest/run.mjs accounts '{"rate":1000,"secs":240,"clients":40,"sockets":3}'
-node do-proto/loadtest/run.mjs signup '{"n":1,"seed":"hot"}'
-node do-proto/loadtest/run.mjs hotsetup '{"agents":300,"seats":3}'
-node do-proto/loadtest/run.mjs hot '{"agents":300,"clients":30,"sockets":30,"steps":[[500,15],[1000,15],[1500,15]]}'
+node worker/loadtest/run.mjs signup '{"n":200}'
+node worker/loadtest/run.mjs seed '{"files":20}'
+node worker/loadtest/run.mjs accounts '{"rate":1000,"secs":240,"clients":40,"sockets":3}'
+node worker/loadtest/run.mjs signup '{"n":1,"seed":"hot"}'
+node worker/loadtest/run.mjs hotsetup '{"agents":300,"seats":3}'
+node worker/loadtest/run.mjs hot '{"agents":300,"clients":30,"sockets":30,"steps":[[500,15],[1000,15],[1500,15]]}'
 ```
 
 The many-accounts run costs about $2.30 per million requests at list prices with this write-heavy

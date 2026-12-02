@@ -1,5 +1,5 @@
 // File history, single-file undo, merging of concurrent saves, and the 30-day cleanup, over HTTP.
-// Usage: BASE=https://... TEST_KEY=... [DEV_KEY=...] [RETENTION_MS=...] node test-versions.mjs
+// Usage: BASE=https://... TEST_KEY=... [DEV_KEY=...] [RETENTION_MS=...] node worker/test/test-versions.mjs
 // The cleanup part runs only with DEV_KEY (the deployment's dev KEY) and a short VERSION_RETENTION_MS on the
 // deployment (RETENTION_MS here, at most 10 minutes); it waits for the retention to pass.
 // The part on old small-file versions moved to R2 needs DEV_KEY, a short OFFLOAD_DELAY_MS (a few seconds) and

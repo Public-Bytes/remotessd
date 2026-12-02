@@ -9,7 +9,7 @@ import (
 )
 
 // The Go and JS chunkers must cut at the same places. CDC_SAMPLE is a file; CDC_CUTS holds the
-// "offset,length" lines that do-proto/src/cdc.js gives for it.
+// "offset,length" lines that worker/src/cdc.js gives for it.
 func TestMatchesJS(t *testing.T) {
 	f, want := os.Getenv("CDC_SAMPLE"), os.Getenv("CDC_CUTS")
 	if f == "" {

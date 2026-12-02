@@ -1,7 +1,7 @@
 // Checkout and portal on a deployment with real Stripe test-mode billing and no dev mode (staging), as a
 // rehearsal before a launch. Test-mode keys only.
 //   BASE=https://... TEST_KEY=... EMAIL=buyer@example.com STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... \
-//     node test-checkout.mjs
+//     node worker/test/test-checkout.mjs
 // Signs EMAIL in (TEST_KEY returns the link), opens a Checkout session for Personal and pays it the way the hosted
 // page does (payment page API, test card token tok_visa), waits for the real webhook to move the account to
 // Personal, opens a portal session, cancels at the period end (the change the portal makes) and checks the

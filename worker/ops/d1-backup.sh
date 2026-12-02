@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Backs up the accounts database (D1): records the Time Travel bookmark for now and writes a full SQL
 # export. With BACKUP_BUCKET set, the export is also stored in that R2 bucket under d1/.
-# Usage: ops/d1-backup.sh [-c wrangler.jsonc] [database-name]      (run from do-proto/)
+# Usage: ops/d1-backup.sh [-c wrangler.jsonc] [database-name]      (run from worker/)
 # Env:   OUT_DIR (default ./backups), BACKUP_BUCKET (optional R2 bucket for off-site copies)
 # Restore: see docs/OPERATIONS.md, "Restore the accounts database".
 set -euo pipefail

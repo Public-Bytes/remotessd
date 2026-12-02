@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Writes the Wrangler config for one environment from the production templates (do-proto/wrangler.jsonc and
+// Writes the Wrangler config for one environment from the production templates (worker/wrangler.jsonc and
 // mcp/wrangler.jsonc), so staging and production differ only in the fields set here.
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, releasesBucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,

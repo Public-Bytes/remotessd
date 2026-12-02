@@ -29,7 +29,7 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
-          for f in do-proto/src/*.js mcp/src/*.js cli/remotessd.mjs desktop/src/*.js do-proto/*.mjs mcp/test/*.mjs web/test/*.mjs desktop/test/*.mjs; do
+          for f in worker/src/*.js mcp/src/*.js cli/remotessd.mjs desktop/src/*.js worker/*.mjs mcp/test/*.mjs web/test/*.mjs desktop/test/*.mjs; do
             node --check "$f"
           done
 
@@ -40,10 +40,10 @@ jobs:
           done
 
       - name: Test the three-way text merge
-        run: node do-proto/test-merge.mjs
+        run: node worker/test/test-merge.mjs
 
       - name: Test that history cleanup lets requests through
-        run: node do-proto/test-cleanup.mjs
+        run: node worker/test/test-cleanup.mjs
 
       - name: Run the CLI
         run: node cli/remotessd.mjs --help

@@ -22,7 +22,7 @@ the Apple developer account. Everything else is a command.
 ## 0. Before launch day
 
 1. **(owner)** Email Sending is enabled for the sending domain, and the sender address in
-   `do-proto/wrangler.jsonc` (`EMAIL_FROM`, `send_email.allowed_sender_addresses`) is on it:
+   `worker/wrangler.jsonc` (`EMAIL_FROM`, `send_email.allowed_sender_addresses`) is on it:
 
        npx wrangler email sending list remotessd.com
 
@@ -44,7 +44,7 @@ In the live Stripe account:
 
 1. **Managed Payments.** Decide whether Stripe acts as merchant of record. The Worker turns Managed
    Payments off on its Checkout sessions unless the Worker var `MANAGED_PAYMENTS` is `on`. To use it,
-   add `"MANAGED_PAYMENTS": "on"` to `vars` in `do-proto/wrangler.jsonc` before step 3, and do the
+   add `"MANAGED_PAYMENTS": "on"` to `vars` in `worker/wrangler.jsonc` before step 3, and do the
    live purchase in step 9. Products already carry the SaaS tax codes it needs.
 2. **Failed payments.** Settings, Billing, Subscriptions and emails: set the retry schedule, choose
    "cancel the subscription" when retries fail, and turn on the failed-payment emails.
@@ -111,8 +111,8 @@ the script replaces the endpoint so Stripe issues a new secret.
 4. Deploy the status page: set `TARGETS` in `status/wrangler.jsonc`, then `cd status && npx wrangler deploy`.
 5. Backups: check the chunk bucket has no expiring lifecycle rule, and schedule the daily D1 export:
 
-       (cd do-proto && ops/r2-lifecycle-check.sh remotessd-chunks)
-       (cd do-proto && BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db)
+       (cd worker && ops/r2-lifecycle-check.sh remotessd-chunks)
+       (cd worker && BACKUP_BUCKET=remotessd-backups ops/d1-backup.sh remotessd-db)
 
 6. Put the deletion promise in the privacy policy (OPERATIONS.md, "What is kept, and for how long").
    People delete their own account under Account in the web app (or `DELETE /api/account`).
@@ -137,7 +137,7 @@ Sign-in and agent sign-up emails are already limited per network (`EMAIL_RL`), p
 and for new addresses over the whole deployment (`NEW_EMAIL_HOURLY`). If spam gets past those, add
 Turnstile: create a widget for `app.remotessd.com` in the dashboard (Turnstile, Add widget, managed
 mode), put the site key in the web app's sign-in form, store the secret with
-`npx wrangler secret put TURNSTILE_SECRET -c do-proto/wrangler.production.generated.json`, and verify
+`npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.production.generated.json`, and verify
 the token in `/api/auth/request`. `/api/join` is called by agents, not browsers, so it keeps relying on
 the email limits.
 
@@ -178,7 +178,7 @@ The marketing site is deployed from its own repository. Before deploying it:
 
 1. Render `join.txt` with the production addresses and publish it on the site as `/join.txt`:
 
-       sh do-proto/render-join-txt.sh > join.txt
+       sh worker/render-join-txt.sh > join.txt
        grep -c 'https://app.remotessd.com' join.txt
 
 2. Point the site's links at `https://app.remotessd.com` (sign in, pricing checkout),
@@ -243,11 +243,11 @@ sign-in links in the API answer instead of emailing them):
 | CLI from npm | `REMOTESSD_URL=$APP REMOTESSD_KEY=rssd_... npx -y remotessd ls /` |
 | Python SDK from PyPI | `pip install remotessd`, then `REMOTESSD_URL=$APP REMOTESSD_KEY=rssd_... python -c 'import remotessd; print(remotessd.Drive().list("/"))'` |
 | MCP with OAuth | `cd mcp && MCP_URL=$MCP DRIVE_URL=$APP TEST_KEY=$TEST_KEY TEST_EMAIL=oauth-<date>@example.com node test/oauth-test.mjs` |
-| Server-side clone | `cd do-proto && DRIVE_URL=$APP DRIVE_KEY=rssd_... node test-clone.mjs` |
+| Server-side clone | `cd worker && DRIVE_URL=$APP DRIVE_KEY=rssd_... node test/test-clone.mjs` |
 | install.sh | `curl -fsSL $APP/install.sh \| REMOTESSD_INSTALL_DIR=$(mktemp -d) sh` (a deployment's install.sh installs from that deployment) |
-| Checkout, webhook and portal | `cd do-proto && BASE=$APP TEST_KEY=$TEST_KEY EMAIL=buyer-<date>@example.com STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... node test-checkout.mjs` |
+| Checkout, webhook and portal | `cd worker && BASE=$APP TEST_KEY=$TEST_KEY EMAIL=buyer-<date>@example.com STRIPE_SECRET_KEY=sk_test_... STRIPE_PUB_KEY=pk_test_... node test/test-checkout.mjs` |
 | Real email | one `POST $APP/api/auth/request` without the test key, to an inbox you read |
-| Operator features (health, metrics, alerts, suspend, admin delete, self-service delete) | `cd do-proto && BASE=$APP ADMIN_KEY=$ADMIN_KEY TEST_KEY=$TEST_KEY node test-operations.mjs` |
+| Operator features (health, metrics, alerts, suspend, admin delete, self-service delete) | `cd worker && BASE=$APP ADMIN_KEY=$ADMIN_KEY TEST_KEY=$TEST_KEY node test/test-operations.mjs` |
 | Account deletion in the web app | `cd web && APP=$APP TEST_KEY=$TEST_KEY ONLY=delete node test/e2e.mjs` |
 | Deleting a paying account cancels and deletes its Stripe customer | `test-checkout.mjs` as above, with `SELF_DELETE=1` |
 | Request meter | `curl -H "x-admin-key: $ADMIN_KEY" $APP/__stats` |

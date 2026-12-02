@@ -3,7 +3,7 @@
 # restore window; an R2 rule that expires or moves objects would break files and restores.
 # Passes when no rule deletes objects or changes their storage class. A rule that only aborts
 # incomplete multipart uploads is fine (and recommended).
-# Usage: ops/r2-lifecycle-check.sh [-c wrangler.jsonc] [bucket]     (run from do-proto/)
+# Usage: ops/r2-lifecycle-check.sh [-c wrangler.jsonc] [bucket]     (run from worker/)
 set -euo pipefail
 CONFIG=wrangler.jsonc
 if [ "${1:-}" = "-c" ]; then CONFIG=$2; shift 2; fi

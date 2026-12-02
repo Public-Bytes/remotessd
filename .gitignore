@@ -57,7 +57,7 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Database exports (do-proto/ops/d1-backup.sh)
+# Database exports (worker/ops/d1-backup.sh)
 backups/
 
 # Generated deploy configs (scripts/deploy.sh)

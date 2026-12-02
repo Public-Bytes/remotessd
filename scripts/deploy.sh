@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploys the whole remoteSSD service for one environment from a clean checkout:
-#   the app Worker (do-proto, entry src/ops.js: web app, account API, drives, server-side clone, releases,
+#   the app Worker (worker/, entry src/ops.js: web app, account API, drives, server-side clone, releases,
 #   health check, metrics and the alert cron), its D1 database and migrations, R2 buckets (chunks, and
 #   release files in a bucket of their own) and rate limits; the MCP Worker (mcp) and its OAuth KV
 #   namespace; Stripe products, portal and webhook; the signed Linux mount release files and install.sh in
@@ -106,7 +106,7 @@ else echo "kv $KV exists"; fi
 [ -n "$KV_ID" ] || die "could not create or find KV namespace $KV"
 
 say "config"
-APP_CFG=$ROOT/do-proto/wrangler.$ENVNAME.generated.json
+APP_CFG=$ROOT/worker/wrangler.$ENVNAME.generated.json
 MCP_CFG=$ROOT/mcp/wrangler.$ENVNAME.generated.json
 cat > "$OUT/settings.json" <<EOF
 { "env": "$ENVNAME", "appName": "$APP_NAME", "mcpName": "$MCP_NAME", "bucket": "$BUCKET", "releasesBucket": "$RBUCKET",
@@ -116,12 +116,12 @@ cat > "$OUT/settings.json" <<EOF
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
   "newEmailHourly": null, "alertEmail": $(node -p 'JSON.stringify(process.env.ALERT_EMAIL || "")') }
 EOF
-node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/do-proto/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
+node "$ROOT/scripts/wrangler-config.mjs" app "$ROOT/worker/wrangler.jsonc" "$APP_CFG" "$OUT/settings.json"
 node "$ROOT/scripts/wrangler-config.mjs" mcp "$ROOT/mcp/wrangler.jsonc" "$MCP_CFG" "$OUT/settings.json"
 echo "wrote ${APP_CFG#$ROOT/} and ${MCP_CFG#$ROOT/}"
 
 say "d1 migrations"
-(cd "$ROOT/do-proto" && quiet $W d1 migrations apply "$DB" --remote -y -c "$APP_CFG")
+(cd "$ROOT/worker" && quiet $W d1 migrations apply "$DB" --remote -y -c "$APP_CFG")
 
 if [ "${SKIP_WEB:-}" != 1 ]; then
   say "web app"
@@ -144,9 +144,9 @@ if [ -n "${STRIPE_SECRET_KEY:-}" ] && [ "${SKIP_STRIPE:-}" != 1 ]; then
   fi
   if [ -z "$WEBHOOK_SECRET" ] && [ -z "${KEEP_HOOK_SECRET:-}" ]; then
     # No secret to keep: replace any endpoint for this URL, so Stripe hands out a new signing secret.
-    node "$ROOT/do-proto/billing/stripe-setup.mjs" --delete-webhook "$HOOK" >/dev/null 2>&1 || true
+    node "$ROOT/worker/billing/stripe-setup.mjs" --delete-webhook "$HOOK" >/dev/null 2>&1 || true
   fi
-  node "$ROOT/do-proto/billing/stripe-setup.mjs" --return-url "$APP_URL/billing" --webhook "$HOOK" > "$OUT/stripe.json"
+  node "$ROOT/worker/billing/stripe-setup.mjs" --return-url "$APP_URL/billing" --webhook "$HOOK" > "$OUT/stripe.json"
   json 'v.products.map(p => `${p.plan}: ${p.price} (${p.lookup_key}, ${p.amount})`).join("\n")' < "$OUT/stripe.json"; echo
   echo "portal $(json 'v.portal.id' < "$OUT/stripe.json"); webhook $(json 'v.webhook.id + (v.webhook.created ? " created" : " kept")' < "$OUT/stripe.json")"
   [ -n "$WEBHOOK_SECRET" ] || WEBHOOK_SECRET=$(json 'v.webhook.secret || ""' < "$OUT/stripe.json")
@@ -159,7 +159,7 @@ WEBHOOK_SECRET=$WEBHOOK_SECRET LOG_SALT=${LOG_SALT:-} node -e '
   console.log("secrets: " + Object.keys(s).join(", "));' "$OUT/secrets.json"
 
 say "deploy $APP_NAME"
-(cd "$ROOT/do-proto" && quiet $W deploy -c "$APP_CFG" --secrets-file "$OUT/secrets.json")
+(cd "$ROOT/worker" && quiet $W deploy -c "$APP_CFG" --secrets-file "$OUT/secrets.json")
 say "deploy $MCP_NAME"
 (cd "$ROOT/mcp" && quiet $W deploy -c "$MCP_CFG")
 rm -f "$OUT/secrets.json"

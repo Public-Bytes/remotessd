@@ -1,5 +1,5 @@
 // A differential update as the desktop app's updater (electron-updater, multi-range requests) makes it,
-// against the release host's /releases route (do-proto/src/releases.js) over a local HTTP server, with an
+// against the release host's /releases route (worker/src/releases.js) over a local HTTP server, with an
 // in-memory bucket that counts R2 reads. Needs electron-updater installed (npm ci in desktop/):
 //   node test/differential-update.mjs
 import { createHash } from "node:crypto";
@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { releases } from "../../do-proto/src/releases.js";
+import { releases } from "../../worker/src/releases.js";
 
 const require = createRequire(import.meta.url);
 const { GenericDifferentialDownloader } = require("electron-updater/out/differentialDownloader/GenericDifferentialDownloader");

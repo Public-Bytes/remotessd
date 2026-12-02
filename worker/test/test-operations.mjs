@@ -1,6 +1,6 @@
 // Operator features against a deployed Worker (src/ops.js): health, metrics, alerts, suspend and key
 // revocation, and account erasure.
-// Usage: BASE=https://... ADMIN_KEY=... TEST_KEY=... node test-operations.mjs [all|health|metrics|alerts|abuse|delete|selfdelete]
+// Usage: BASE=https://... ADMIN_KEY=... TEST_KEY=... node worker/test/test-operations.mjs [all|health|metrics|alerts|abuse|delete|selfdelete]
 // alerts: evaluates the rules without sending. With SEND_ALERT=1 it also sends one alert email to the
 // deployment's ALERT_EMAIL (deploy with a forced threshold, e.g. --var ALERT_REQUESTS_HOURLY:1).
 const BASE = process.env.BASE, ADMIN = process.env.ADMIN_KEY, TEST_KEY = process.env.TEST_KEY;
