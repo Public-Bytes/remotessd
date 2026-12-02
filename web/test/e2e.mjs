@@ -66,6 +66,8 @@ async function run(combo) {
     await page.getByRole("menuitem", { name: item }).click();
   };
   const t = (s) => `[${name}] ${s}`;
+  try { await flow(); } catch (e) { await shot("zz-failure").catch(() => {}); await browser.close(); throw e; }
+  async function flow() {
   const email = `webapp-${name}-${Date.now().toString(36)}@example.com`;
 
   // ---- sign in: email -> check inbox -> link lands signed in
@@ -400,6 +402,7 @@ async function run(combo) {
 
   check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
   await browser.close();
+  }
 }
 
 const COMBOS = [
