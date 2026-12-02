@@ -32,6 +32,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
 
   const send = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    // A visible challenge wants a click first; sending without it would only be refused for a new address.
+    if (ts.shown && !(await ts.token(0))) { setErr("Tick the box below to confirm you're a person, then send the link."); return; }
     setBusy(true); setErr(null);
     try { await api.requestLink(email.trim(), await ts.token()); setStep("sent"); }
     catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Couldn't reach remoteSSD. Check your connection and try again."); }
@@ -56,7 +58,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
             <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in link"}</button>
           </form>
         )}
-        {!token && <div ref={ts.el} className="turnstile" data-testid="turnstile" />}
+        {!token && <div ref={ts.el} className={ts.shown ? "turnstile shown" : "turnstile"} data-testid="turnstile" />}
         {step === "sent" && (
           <div className="stack" data-testid="check-inbox">
             <h1 style={{ fontSize: 20 }}>Check your inbox</h1>

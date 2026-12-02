@@ -1,7 +1,7 @@
 // Turnstile, Cloudflare's human check, on the sign-in form. The server asks for a passing token only when
 // the address has no account yet, so people who already have one sign in even when the widget can't load.
 // The widget stays hidden unless Cloudflare wants a click ("interaction-only").
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
 declare global {
@@ -36,6 +36,7 @@ export function useTurnstile() {
   const el = useRef<HTMLDivElement>(null);
   const id = useRef<string | null>(null);
   const tok = useRef("");
+  const [shown, setShown] = useState(false); // true while the widget shows a challenge
   useEffect(() => {
     let gone = false;
     api.config().then((c) => c.turnstileSiteKey ? load().then(() => {
@@ -46,12 +47,14 @@ export function useTurnstile() {
         callback: (t: string) => { tok.current = t; },
         "expired-callback": () => { tok.current = ""; },
         "error-callback": () => { tok.current = ""; },
+        "before-interactive-callback": () => setShown(true),
+        "after-interactive-callback": () => setShown(false),
       });
     }) : undefined).catch(() => { /* no widget: existing accounts still sign in */ });
     return () => { gone = true; if (id.current && window.turnstile) window.turnstile.remove(id.current); id.current = null; };
   }, []);
   return {
-    el,
+    el, shown,
     async token(waitMs = 5000) {
       const end = Date.now() + waitMs;
       while (!tok.current && id.current && Date.now() < end) await new Promise((r) => setTimeout(r, 150));
