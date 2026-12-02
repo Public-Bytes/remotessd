@@ -107,7 +107,9 @@ const j6 = r.j;
 r = await post("/api/join/decide", { join_id: j6.join_id, approve: true }, { authorization: "Bearer " + sess1 });
 ok(r.status === 404, "a session of another account can't approve the request");
 
-// 7. Rate limit per email: 5 an hour (this email has 2 so far).
+// 7. Rate limit per email: 5 an hour (this email has 2 so far). The per-network limit (EMAIL_RL, 5 a minute)
+// is already used up by the requests above, so wait for it to reset first.
+await new Promise((res) => setTimeout(res, 61_000));
 const rl = `rate-${run}@example.com`;
 const codes = [];
 for (let i = 0; i < 6; i++) codes.push((await join_(rl, "Agent")).status);
