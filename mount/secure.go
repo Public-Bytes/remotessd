@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"log"
@@ -91,6 +92,30 @@ func (f *FS) view(p string, m *Meta) (*Meta, syscall.Errno) {
 
 const controlSock, controlToken = "control.sock", "control-token"
 
+// maxSockPath: a unix socket path has to fit in sun_path, 104 bytes on macOS and 108 on Linux,
+// including the final NUL.
+const maxSockPath = 103
+
+// shortSockPath is where the control socket goes when the cache directory's path is too long for
+// one (a long $TMPDIR or -cache): a directory of this user's in the system temp folder, named
+// after the cache directory. Any existing entry there must be a 0700 directory owned by this user,
+// so another user can't plant one and receive the socket.
+func shortSockPath(cacheDir string) (string, error) {
+	sum := sha256.Sum256([]byte(cacheDir))
+	dir := filepath.Join("/tmp", fmt.Sprintf("remotessd-%d-%x", os.Getuid(), sum[:6]))
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if s, ok := st.Sys().(*syscall.Stat_t); !st.IsDir() || st.Mode().Perm() != 0o700 || !ok || int(s.Uid) != os.Getuid() {
+		return "", fmt.Errorf("%s is not a private directory of this user", dir)
+	}
+	return filepath.Join(dir, controlSock), nil
+}
+
 // listenControl starts serving h and returns the address to record in status.json: "unix:<path>"
 // or "<host>:<port>".
 func listenControl(addr, cacheDir string, h http.Handler) (string, error) {
@@ -98,6 +123,12 @@ func listenControl(addr, cacheDir string, h http.Handler) (string, error) {
 		p := strings.TrimPrefix(addr, "unix:")
 		if p == "" {
 			p = filepath.Join(cacheDir, controlSock)
+			if len(p) > maxSockPath {
+				var err error
+				if p, err = shortSockPath(cacheDir); err != nil {
+					return "", err
+				}
+			}
 		}
 		os.Remove(p)
 		ln, err := net.Listen("unix", p)

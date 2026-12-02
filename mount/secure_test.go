@@ -174,6 +174,24 @@ func TestControlEndpoint(t *testing.T) {
 	}
 	res.Body.Close()
 
+	// A cache directory too long for a socket path gets its socket in a private folder in /tmp.
+	long := filepath.Join(dir, strings.Repeat("x", 100))
+	if err := os.Mkdir(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	la, err := listenControl("", long, mux)
+	if err != nil || !strings.HasPrefix(la, "unix:/tmp/remotessd-") || len(la) > maxSockPath+5 {
+		t.Fatalf("long cache dir: %q %v", la, err)
+	}
+	defer os.RemoveAll(filepath.Dir(strings.TrimPrefix(la, "unix:")))
+	if st, _ := os.Stat(filepath.Dir(strings.TrimPrefix(la, "unix:"))); st.Mode().Perm() != 0o700 {
+		t.Fatalf("socket dir mode %v", st.Mode())
+	}
+	if res, err = controlGet(la, long, "/stats", 2*time.Second); err != nil || res.StatusCode != 200 {
+		t.Fatalf("long unix get: %v", err)
+	}
+	res.Body.Close()
+
 	// TCP: a token is required, and the Host header must name the loopback address.
 	a, err = listenControl("127.0.0.1:0", dir, mux)
 	if err != nil {
