@@ -4,19 +4,16 @@
 //   APP_PATH     path of remoteSSD.app (packaged: the updater is off in a development run)
 //   FEED         a latest-mac.yml with a newer version than the app, signed for desktop/mac/latest-mac.yml
 //                with the release key (FEED.sig next to it), e.g. by release/sign.mjs
-//   PLAYWRIGHT   path of the playwright package
 //
 // The host answers 404 for the update itself, so nothing is installed; a request for it (or its
 // blockmap) shows the app accepted the feed.
-import { readFileSync, mkdtempSync, realpathSync } from "node:fs";
+import { readFileSync, mkdtempSync, realpathSync, openSync, closeSync, rmSync } from "node:fs";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const require = createRequire(import.meta.url);
-const { _electron: electron } = require(process.env.PLAYWRIGHT || "playwright");
 const { APP_PATH, FEED } = process.env;
 const feed = readFileSync(FEED), sig = readFileSync(`${FEED}.sig`, "utf8").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -38,27 +35,27 @@ const yml = "/releases/desktop/mac/latest-mac.yml";
 async function run(files) {
   serve = files; requests.length = 0;
   const home = realpathSync(mkdtempSync(join(tmpdir(), "rssd-update-")));
-  const lines = [];
-  const app = await electron.launch({
-    executablePath: join(APP_PATH, "Contents", "MacOS", "remoteSSD"), timeout: 60000,
-    args: [`--user-data-dir=${join(home, "userData")}`],
+  // The log goes to a file: through a pipe, the app's last lines can be lost when it quits.
+  const logFile = join(home, "app.log"), out = openSync(logFile, "w");
+  const proc = spawn(join(APP_PATH, "Contents", "MacOS", "remoteSSD"), [`--user-data-dir=${join(home, "userData")}`], {
     env: { ...process.env, HOME: home, REMOTESSD_RELEASES: base, REMOTESSD_NO_KEYRING: "1", REMOTESSD_MOUNT_DIR: join(home, "remoteSSD") },
+    stdio: ["ignore", out, out],
   });
-  const proc = app.process();
-  proc.stdout.on("data", (b) => lines.push(...b.toString().split("\n")));
-  // stdout reaches the pipe in blocks, so the app's log is read after it has quit.
-  let downloading = false;
+  closeSync(out);
+  const log = () => readFileSync(logFile, "utf8");
+  let result = "nothing";
   for (let i = 0; i < (Number(process.env.WAIT_S) || 30) * 5; i++) {
-    if (requests.some((u) => !u.startsWith(yml))) { downloading = true; break; }
+    if (requests.some((u) => !u.startsWith(yml))) { result = "downloading"; break; }
+    const err = / update check: (.*)/.exec(log());
+    if (err) { result = err[1]; break; }
     await sleep(200);
   }
-  await app.evaluate(({ app }) => app.quit()).catch(() => {});
-  if (proc.exitCode === null) await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(10000)]);
-  if (proc.exitCode === null && proc.signalCode === null) proc.kill();
-  if (process.env.DEBUG) console.log(lines.filter(Boolean).join("\n"));
-  const err = lines.find((l) => / update check: /.test(l));
-  const out = downloading ? "downloading" : err ? err.replace(/^.* update check: /, "") : "nothing";
-  return out;
+  proc.kill("SIGTERM");
+  await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(10000)]);
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+  if (process.env.DEBUG) console.log(log());
+  rmSync(home, { recursive: true, force: true });
+  return result;
 }
 
 const results = [];
