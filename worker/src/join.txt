@@ -89,7 +89,7 @@ d) You can run Node 20 or later: the CLI, with nothing saved to disk (only `remo
 e) Only curl: every operation is one HTTPS request with the key; see step 6.
 f) The person wants a real folder on this Linux machine (needs FUSE): ask before installing anything, then
 
-       curl -fsSL {{API_URL}}/install.sh | sh
+       curl -fsSL https://remotessd.com/install.sh | sh
        npm install -g remotessd
        remotessd login --url API_URL --drive DRIVE --key KEY
        remotessd mount ~/remoteSSD
