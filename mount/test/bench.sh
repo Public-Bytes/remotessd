@@ -19,7 +19,7 @@ BENCH_REPO=${BENCH_REPO:-https://github.com/microsoft/TypeScript.git}
 RESULTS=${RESULTS:-$WORK/bench.txt}
 GITC=(-c checkout.workers=32 -c checkout.thresholdForParallelism=0)
 NPM=(npm install --no-audit --no-fund --ignore-scripts)
-st() { curl -s "$STATS_A/stats?reset=$1"; }
+st() { stats "$CACHE_A" "?reset=$1"; }
 step() {
   local name=$1; shift
   [ "$WHERE" = mount ] && st 1 > /dev/null

@@ -14,12 +14,12 @@ C=$NB/cache; D=$MOUNT_A/net-$$; E=$MOUNT_C/net-$$
 RULE=(OUTPUT ! -o lo -m owner --uid-owner "$NET_USER" -m comment --comment remotessd-net-test -j DROP)
 cleanup() { iptables -D "${RULE[@]}" 2>/dev/null; $U fusermount3 -u "$MOUNT_C" 2>/dev/null; sleep 2; rm -rf "$NB"; }
 trap cleanup EXIT
-S() { curl -s "$STATS_C/stats" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("live=%s net=%s" % (s["live"], s["netTotal"]))'; }
-live() { curl -s "$STATS_C/stats" | grep -q "\"live\":$1"; }
+S() { stats "$C/c" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("live=%s net=%s" % (s["live"], s["netTotal"]))'; }
+live() { stats "$C/c" | grep -q "\"live\":$1"; }
 fail=0; chk() { if [ "$1" = "$2" ]; then echo "ok   $3"; else echo "FAIL $3: got [$1] want [$2]"; fail=1; fi; }
 mkdir -p "$D" && echo v1 > "$D/a" && echo v1 > "$D/b" && drain "$CACHE_A" > /dev/null
 mkdir -p "$MOUNT_C" "$C"; chown "$NET_USER" "$MOUNT_C" "$C"
-$U env DRIVE_URL="$DRIVE_URL" DRIVE_KEY="$DRIVE_KEY" nohup "$NB/remotessd-mount" -drive "$DRIVE" -mount "$MOUNT_C" -cache "$C/c" -stats "$STATS_C" >> "$WORK/net-mount.log" 2>&1 < /dev/null &
+$U env DRIVE_URL="$DRIVE_URL" DRIVE_KEY="$DRIVE_KEY" nohup "$NB/remotessd-mount" -drive "$DRIVE" -mount "$MOUNT_C" -cache "$C/c" >> "$WORK/net-mount.log" 2>&1 < /dev/null &
 # Only the mount's own user can see into it (no -allow-other), so check as that user.
 for _ in $(seq 1 300); do $U mountpoint -q "$MOUNT_C" && break; sleep 0.2; done
 $U mountpoint -q "$MOUNT_C" || { echo "test mount did not start; see $WORK/net-mount.log"; echo "FAIL network drop"; exit 1; }

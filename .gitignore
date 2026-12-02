@@ -62,3 +62,4 @@ backups/
 
 # Generated deploy configs (scripts/deploy.sh)
 *.generated.json
+mount/mount

@@ -588,7 +588,7 @@ const mountCmds = {
     if (isMounted(p.dir)) return void process.stderr.write(`${p.dir} is already mounted\n`);
     mkdirSync(p.dir, { recursive: true });
     mkdirSync(p.cache, { recursive: true, mode: 0o700 });
-    const args = ["-drive", driveOf(cfg), "-mount", p.dir, "-cache", p.cache, "-stats", "127.0.0.1:0"];
+    const args = ["-drive", driveOf(cfg), "-mount", p.dir, "-cache", p.cache];
     const env = { ...process.env, DRIVE_URL: cfg.url, DRIVE_KEY: cfg.key };
     if (opts.foreground) {
       const child = spawn(bin, args, { env, stdio: "inherit" });

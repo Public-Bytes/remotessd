@@ -92,6 +92,33 @@ error.
 | `-lock-barrier` | on | A lock file's rename reaches the drive only after the changes it depends on (see Lock files). |
 | `-close-fsync` | off | `close()` also waits for the journal fsync (safe against power cuts at every close, slower). |
 | `-drain-timeout` | 2m | On unmount, how long to wait for pending uploads. They resume at the next mount either way. |
+| `-symlinks` | `inside` | `inside`: see Symbolic links and devices. `all`: show every link as a link. |
+| `-allow-devices` | off | Let programs create device nodes on the drive (they never act as devices here). |
+| `-stats` | (socket) | The local control endpoint; see Control endpoint. |
+| `-nfs-other-perms` | off | macOS: report group and other permission bits as stored instead of owner bits only. |
+
+## Symbolic links and devices
+
+Anyone who can write to the drive can create links in it, and a link is followed by the computer that
+opens it. So by default a link is shown as a link only if its target is relative and stays inside the
+drive: any `..` parts come first and climb no higher than the drive's top folder (`../lib/x` from a
+subfolder, `node_modules/.bin/tool` links). Any other link, absolute (`/home/me/.bashrc`) or climbing
+out of the drive, is shown as a small read-only file whose content is the link's text, and the mount
+logs it. The drive keeps the link unchanged, so it is a link again on a computer that mounts with
+`-symlinks=all`, which shows every link as it is; use that only for a drive no one else writes to.
+
+The mount is `nodev` and `nosuid`, so a device node or setuid file on the drive never acts as one, and
+creating a device node (`mknod` of a character or block device) is refused unless the mount runs with
+`-allow-devices`. Fifos and sockets can still be created.
+
+## Control endpoint
+
+`remotessd-mount -status`, `-sync`, the CLI and the desktop app talk to a running mount through
+`control.sock`, a unix socket in the `-cache` directory, which the mount keeps at mode 0700. Only the
+user who runs the mount can reach it. `-stats host:port` serves it on TCP instead: then every request
+needs `Authorization: Bearer <token>` with the token in `<cache>/control-token` (mode 0600, new at every
+start), and a `Host` header naming the loopback address and port, so a web page can't reach it through
+DNS rebinding.
 
 ## macOS
 
@@ -101,6 +128,11 @@ serves the drive as an NFS version 3 server on `127.0.0.1` and mounts it with th
 client (`-nfs`, the default on macOS). Nothing is installed in the system and no administrator
 password is needed. The journal, write-back, caches and change feed are the same code as on Linux.
 
+- Other users of the Mac can't use the server: it answers NFS calls only from a reserved port (which
+  only the system's NFS client can use) with the credentials of the user who started the mount (or
+  root), mounts only a random export path made for each session, and signs every file handle with a
+  per-session secret, so a handle can't be guessed or forged. The mounted folder is mode 0700 and the
+  mount reports owner permission bits only (`-nfs-other-perms` reports them all).
 - `close()` and `fsync()`: the server answers writes as unstable and the NFS client sends a commit on
   `close()` and `fsync()`; the commit puts the file in the journal and flushes it, so the guarantees in
   the table above hold. If the mount program dies before a commit, the restarted server has a new write

@@ -83,7 +83,6 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2206,8 +2205,7 @@ func statusCmd(cacheDir string, waitSync bool, timeout time.Duration) int {
 			fmt.Fprintln(os.Stderr, "status has no stats address")
 			return 1
 		}
-		c := &http.Client{Timeout: timeout + 5*time.Second}
-		res, err := c.Get("http://" + addr + "/sync?timeout=" + url.QueryEscape(timeout.String()))
+		res, err := controlGet(addr, cacheDir, "/sync?timeout="+url.QueryEscape(timeout.String()), timeout+5*time.Second)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -2222,8 +2220,7 @@ func statusCmd(cacheDir string, waitSync bool, timeout time.Duration) int {
 	}
 	if addr, _ := s["stats"].(string); addr != "" && s["mounted"] == nil {
 		// A running mount answers with its current state; the file can be a second old.
-		c := &http.Client{Timeout: 2 * time.Second}
-		if res, err := c.Get("http://" + addr + "/status"); err == nil {
+		if res, err := controlGet(addr, cacheDir, "/status", 2*time.Second); err == nil {
 			var live map[string]any
 			if json.NewDecoder(res.Body).Decode(&live) == nil && live["journal"] == s["journal"] {
 				for k, v := range live {

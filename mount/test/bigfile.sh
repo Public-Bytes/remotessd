@@ -11,7 +11,7 @@
 SIZE=${BIG_SIZE:-$((1024 * 1024 * 1024))}; UPLOAD_MAX=${UPLOAD_MAX:-10000000}
 L=$WORK/bigfile; mkdir -p "$L"; RUN=bigfile-$$; A=$MOUNT_A/$RUN; B=$MOUNT_B/$RUN; mkdir -p "$A"
 fail=0
-up() { curl -s "$STATS_A/stats" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("misc", {}).get("bytesUp", 0))'; }
+up() { stats "$CACHE_A" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("misc", {}).get("bytesUp", 0))'; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 check_upload() { # <label> <bytes before>
   local n=$(( $(up) - $2 )); echo "$1 uploaded $n bytes"

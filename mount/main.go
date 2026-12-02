@@ -88,6 +88,8 @@ type Meta struct {
 	tmpIno  uint64  // set for a file or folder created here and not yet on the drive
 	gone    bool    // deleted or replaced while still open here (link count 0)
 	pr      *jrec   // content still in the write-back journal, not on the drive yet
+	// A link that leaves the drive, shown as a read-only file holding its text (see view).
+	linkFile bool
 
 	// Set on a commit answer: the drive merged this save with another (Saved is this save's own
 	// version), or this save replaced a version made elsewhere since its base (last save wins).
@@ -763,6 +765,9 @@ type FS struct {
 	nfs         bool // served over NFS (macOS): reads carry no process, see Read
 	lockBarrier bool
 	ttl         time.Duration
+	allLinks    bool     // -symlinks=all: show links that leave the drive as links (see view)
+	allowDev    bool     // -allow-devices: let programs here make device nodes on the drive
+	linkLogged  sync.Map // links already logged as shown as files
 
 	gen       uint64          // bumped (under mu) by every change to cached listings; tree answers older than a change are not used
 	treeRoots map[string]bool // folders whose whole tree was fetched or is being fetched (under mu)
@@ -1982,6 +1987,13 @@ var _ = (fs.NodeLookuper)((*node)(nil))
 
 func (n *node) path() string { return "/" + n.Path(nil) }
 
+// linkFile reports whether this inode is a link shown as a read-only file (see view).
+func (n *node) linkFile() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.meta != nil && n.meta.linkFile
+}
+
 func typeBits(kind string) uint32 {
 	switch kind {
 	case "d":
@@ -2093,6 +2105,9 @@ func (n *node) current() (*Meta, syscall.Errno) {
 		return &c, 0
 	}
 	m, e := n.f.lookup(n.path())
+	if e == 0 {
+		m, e = n.f.view(n.path(), m)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	// The entry is this inode only if it has this inode's number. A file created here keeps its
@@ -2115,7 +2130,11 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if len(name) > nameMax {
 		return nil, syscall.ENAMETOOLONG
 	}
-	m, e := n.f.lookup(join(n.path(), name))
+	p := join(n.path(), name)
+	m, e := n.f.lookup(p)
+	if e == 0 {
+		m, e = n.f.view(p, m)
+	}
 	if e != 0 {
 		return nil, e
 	}
@@ -2213,7 +2232,11 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	covered := n.f.coveredLocked(dir)
 	out := make([]fuse.DirEntry, 0, len(ents))
 	var sub []string
+	var links []int
 	for name, m := range ents {
+		if m.Kind == "l" && !n.f.allLinks {
+			links = append(links, len(out))
+		}
 		out = append(out, fuse.DirEntry{Name: name, Mode: typeBits(m.Kind), Ino: n.f.ino(m)})
 		if m.Kind == "d" {
 			if d := n.f.dirs[join(dir, name)]; d == nil {
@@ -2222,6 +2245,14 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		}
 	}
 	n.f.mu.Unlock()
+	for _, i := range links {
+		p := join(dir, out[i].Name)
+		if m, e := n.f.lookup(p); e == 0 {
+			if v, e := n.f.view(p, m); e == 0 {
+				out[i].Mode = typeBits(v.Kind)
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	if n.f.live.Load() {
 		// A program that reads a folder and then one of its subfolders is walking the tree (grep -r,
@@ -2588,7 +2619,8 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	}
 	n.f.setEntry(p, m)
 	n.f.touchDir(n.path())
-	return n.newChild(ctx, m, out), 0
+	v, _ := n.f.view(p, m)
+	return n.newChild(ctx, v, out), 0
 }
 
 // Mknod makes a fifo, socket or device node. The drive keeps only the entry; opening a fifo or
@@ -2600,6 +2632,9 @@ func (n *node) Mknod(ctx context.Context, name string, mode uint32, dev uint32, 
 	kind := map[uint32]string{syscall.S_IFIFO: "p", syscall.S_IFSOCK: "s", syscall.S_IFCHR: "c", syscall.S_IFBLK: "b"}[mode&syscall.S_IFMT]
 	if kind == "" {
 		return nil, syscall.EINVAL
+	}
+	if (kind == "c" || kind == "b") && !n.f.allowDev {
+		return nil, syscall.EPERM
 	}
 	// The drive's mknod needs the parent folder to exist there (a folded mkdir may still be queued).
 	n.f.batch.drainDirs()
@@ -2624,6 +2659,9 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	m, e := n.f.lookup(p)
 	if e != 0 {
 		return nil, e
+	}
+	if n.linkFile() {
+		return nil, syscall.EINVAL
 	}
 	if m.Data != nil {
 		n.f.cnt.hit("readlink")
@@ -2784,6 +2822,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	defer n.f.cnt.lat("open", time.Now())
 	acc := flags & syscall.O_ACCMODE
 	if acc == syscall.O_WRONLY || acc == syscall.O_RDWR {
+		if n.linkFile() {
+			return nil, 0, syscall.EACCES
+		}
 		n.mu.Lock()
 		e := n.openStage(flags&syscall.O_TRUNC != 0)
 		n.mu.Unlock()
@@ -2831,6 +2872,12 @@ func (n *node) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int6
 	h, _ := fh.(*handle)
 	if h == nil || h.m == nil {
 		return nil, syscall.EBADF
+	}
+	if h.m.linkFile {
+		if off >= int64(len(h.m.Data)) {
+			return fuse.ReadResultData(nil), 0
+		}
+		return fuse.ReadResultData(h.m.Data[off:min(int64(len(h.m.Data)), off+int64(len(dest)))]), 0
 	}
 	seq := off == 0 || off == h.lastEnd
 	p := n.path()
@@ -3155,6 +3202,12 @@ func (n *node) Release(ctx context.Context, fh fs.FileHandle) syscall.Errno {
 func (n *node) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	defer n.f.cnt.lat("setattr", time.Now())
 	p := n.path()
+	if n.linkFile() {
+		if in.Valid&^(fuse.FATTR_ATIME|fuse.FATTR_MTIME|fuse.FATTR_ATIME_NOW|fuse.FATTR_MTIME_NOW|fuse.FATTR_FH|fuse.FATTR_LOCKOWNER|fuse.FATTR_CTIME) != 0 {
+			return syscall.EPERM
+		}
+		return n.Getattr(ctx, fh, out)
+	}
 	n.mu.Lock()
 	size, hasSize := in.GetSize()
 	mode, hasMode := in.GetMode()
@@ -3253,11 +3306,14 @@ func main() {
 	mnt := flag.String("mount", "", "mount point")
 	cacheDir := flag.String("cache", "/var/cache/remotessd", "cache directory")
 	cacheMax := flag.Int64("cache-max", 20<<30, "content cache size in bytes")
-	statsAddr := flag.String("stats", "127.0.0.1:7071", "address for the local stats endpoint")
+	statsAddr := flag.String("stats", "", "local control endpoint (stats, status, sync): empty = the unix socket "+controlSock+" in the cache directory; host:port = TCP, which needs the token written to "+controlToken+" in the cache directory")
 	drive := flag.String("drive", "main", "drive name")
 	ttl := flag.Duration("ttl", time.Second, "kernel attribute and entry cache time")
 	debug := flag.Bool("debug", false, "log every FUSE request")
 	allowOther := flag.Bool("allow-other", false, "let other local users use the mount (permission bits are still checked)")
+	symlinks := flag.String("symlinks", "inside", "inside: show links whose target stays inside the drive as links, and any other as a read-only file holding its text; all: show every link as a link (only for a drive no one else writes to)")
+	allowDev := flag.Bool("allow-devices", false, "let programs make device nodes on the drive (never usable on this computer: the mount is nodev)")
+	otherPerms := flag.Bool("nfs-other-perms", false, "NFS: report group and other permission bits as stored (default: owner bits only)")
 	batchMax := flag.Int("batch-inflight", 8, "most batch requests in flight")
 	pfWorkers := flag.Int("prefetch", 16, "content read-ahead fetches in flight")
 	treeMax := flag.Int("tree-max", 200000, "most entries one tree read-ahead fetches (0 = off)")
@@ -3272,6 +3328,12 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	nfsMode := flag.Bool("nfs", runtime.GOOS == "darwin", "serve the drive over NFS on 127.0.0.1 and mount it with the system NFS client (the macOS route)")
 	flag.Parse()
+	if *symlinks != "inside" && *symlinks != "all" {
+		log.Fatalf("-symlinks must be inside or all")
+	}
+	if *otherPerms {
+		nfsPermMask = 0o7777
+	}
 	if *showVersion {
 		fmt.Println("remotessd-mount", version)
 		return
@@ -3301,6 +3363,8 @@ func main() {
 	// One mount per cache directory: a second client would wipe the first one's staging files and
 	// keep its own idea of the cache size. The lock is released by the kernel when the process dies.
 	os.MkdirAll(*cacheDir, 0o700)
+	// The control socket, its token and the NFS session secret live here: only the owner may enter.
+	os.Chmod(*cacheDir, 0o700)
 	lk, err := os.OpenFile(filepath.Join(*cacheDir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		log.Fatalf("cache directory %s: %v", *cacheDir, err)
@@ -3326,6 +3390,7 @@ func main() {
 		pfq: newWorkQ(*pfWorkers), pfDone: map[string]bool{}, pfAll: map[string]bool{}, pfBase: *pfBase}
 	f.root = &node{f: f}
 	f.exclAsync, f.lockBarrier, f.ttl, f.nfs = *exclAsync, *lockBarrier, *ttl, *nfsMode
+	f.allLinks, f.allowDev = *symlinks == "all", *allowDev
 	if *writeBack {
 		// Replays a journal left by the last run (crash or unmount with uploads pending) before
 		// serving; its uploads continue in the background.
@@ -3339,7 +3404,8 @@ func main() {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	http.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		s := cnt.snapshot(r.URL.Query().Get("reset") == "1")
 		s["live"] = f.live.Load()
 		f.mu.Lock()
@@ -3348,17 +3414,9 @@ func main() {
 		f.mu.Unlock()
 		json.NewEncoder(w).Encode(s)
 	})
-	// Listen before writing status.json, so "-stats 127.0.0.1:0" (any free port) records the real address.
-	statsLn, err := net.Listen("tcp", *statsAddr)
-	if err != nil {
-		log.Printf("stats endpoint %s: %v", *statsAddr, err)
-	} else {
-		*statsAddr = statsLn.Addr().String()
-		go func() { log.Printf("stats endpoint: %v", http.Serve(statsLn, nil)) }()
-	}
 	if f.j != nil {
-		http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(f.j.status()) })
-		http.HandleFunc("/sync", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(f.j.status()) })
+		mux.HandleFunc("/sync", func(w http.ResponseWriter, r *http.Request) {
 			d, err := time.ParseDuration(r.URL.Query().Get("timeout"))
 			if err != nil {
 				d = *drainWait
@@ -3366,6 +3424,15 @@ func main() {
 			f.j.drain(d)
 			json.NewEncoder(w).Encode(f.j.status())
 		})
+	}
+	// Listen before writing status.json, so a TCP address with port 0 records the real port.
+	if a, err := listenControl(*statsAddr, *cacheDir, mux); err != nil {
+		log.Printf("control endpoint %q: %v", *statsAddr, err)
+		*statsAddr = ""
+	} else {
+		*statsAddr = a
+	}
+	if f.j != nil {
 		go f.j.writeStatus(filepath.Join(*cacheDir, "status.json"), func(s map[string]any) {
 			s["stats"], s["mount"], s["pid"], s["live"] = *statsAddr, *mnt, os.Getpid(), f.live.Load()
 		})
@@ -3383,7 +3450,9 @@ func main() {
 				MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, Debug: *debug, AllowOther: *allowOther,
 				// The kernel checks permission bits against the owner shown (the mounting user), so a
 				// read-only file is read-only, as on a local disk.
-				Options:           []string{"default_permissions"},
+				// nodev, nosuid: a device node or setuid file on the drive, which anyone who can write to
+				// the drive could make, must not act as one here.
+				Options:           []string{"default_permissions", "nodev", "nosuid"},
 				ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC, EnableSymlinkCaching: true, DisableSplice: true},
 			EntryTimeout: &t, AttrTimeout: &t, NegativeTimeout: &t,
 			NullPermissions: true, // mode 0 is a real mode, not "use a default"

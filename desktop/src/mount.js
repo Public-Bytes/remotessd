@@ -42,9 +42,19 @@ function findBinary(resourcesPath) {
   return cands.find((p) => { try { return p && (fs.accessSync(p, fs.constants.X_OK), true); } catch { return false; } }) || null;
 }
 
-function getJSON(addr, p, ms = 1500) {
+// The mount's control endpoint: by default a unix socket in the cache folder ("unix:<path>"); a TCP
+// address needs the token the mount wrote next to it.
+function getJSON(addr, cache, p, ms = 1500) {
+  let o;
+  if (addr.startsWith("unix:")) o = { socketPath: addr.slice(5) };
+  else {
+    const i = addr.lastIndexOf(":");
+    let tok = "";
+    try { tok = fs.readFileSync(path.join(cache, "control-token"), "utf8").trim(); } catch { return Promise.resolve(null); }
+    o = { host: addr.slice(0, i).replace(/^\[|\]$/g, ""), port: Number(addr.slice(i + 1)), headers: { Authorization: `Bearer ${tok}` } };
+  }
   return new Promise((resolve) => {
-    const req = http.get({ host: addr.split(":")[0], port: Number(addr.split(":")[1]), path: p, timeout: ms }, (res) => {
+    const req = http.get({ ...o, path: p, timeout: ms }, (res) => {
       let b = ""; res.on("data", (c) => (b += c)); res.on("end", () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
     });
     req.on("timeout", () => req.destroy()); req.on("error", () => resolve(null));
@@ -79,7 +89,7 @@ class Mount {
     fs.mkdirSync(c.cache, { recursive: true, mode: 0o700 });
     const out = fs.openSync(c.logFile, "a", 0o600);
     this.logStart = fs.fstatSync(out).size;
-    const args = ["-drive", c.drive, "-mount", c.dir, "-cache", c.cache, "-stats", "127.0.0.1:0"];
+    const args = ["-drive", c.drive, "-mount", c.dir, "-cache", c.cache];
     const child = spawn(bin, args, { env: { ...process.env, DRIVE_URL: c.origin, DRIVE_KEY: c.key }, stdio: ["ignore", out, out] });
     fs.closeSync(out);
     this.child = child; this.exit = null;
@@ -135,7 +145,7 @@ class Mount {
     let s = null;
     try { s = JSON.parse(fs.readFileSync(path.join(c.cache, "status.json"), "utf8")); } catch {}
     if (s && s.stats && s.mounted !== false && this.mounted) {
-      const live = await getJSON(s.stats, "/status");
+      const live = await getJSON(s.stats, c.cache, "/status");
       if (live && live.journal === s.journal) s = { ...s, ...live };
       else if (!live) s = { ...s, live: false };
     }

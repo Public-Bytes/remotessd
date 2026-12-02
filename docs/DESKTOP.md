@@ -119,7 +119,8 @@ The app runs the `remotessd-mount` binary it ships with (`resources/bin/remotess
 folder as the CLI (`~/.cache/remotessd/mount-<drive>`), so a mount started by either is seen by the
 other, and the cache lock prevents mounting the same drive twice.
 
-The tray reads the mount's `status.json` and its local `/status` endpoint every second:
+The tray reads the mount's `status.json` and its `/status` endpoint (the unix socket `control.sock` in
+the cache folder, see the control endpoint in MOUNT.md) every second:
 
 | Tray state | When |
 | --- | --- |

@@ -1,0 +1,214 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+)
+
+func TestLinkInside(t *testing.T) {
+	cases := []struct {
+		p, target string
+		ok        bool
+	}{
+		{"/a/l", "b", true},
+		{"/a/l", "./b/c", true},
+		{"/a/l", "../x", true},
+		{"/a/b/l", "../../x", true},
+		{"/a/l", "../../x", false},
+		{"/l", "../x", false},
+		{"/l", "..", false},
+		{"/a/l", "/etc/passwd", false},
+		{"/a/l", "", false},
+		{"/a/b/l", "x/../..", false},
+		{"/a/b/l", "x/../y", false},
+		{"/l", "x", true},
+	}
+	for _, c := range cases {
+		if got := linkInside(c.p, c.target); got != c.ok {
+			t.Errorf("linkInside(%q, %q) = %v, want %v", c.p, c.target, got, c.ok)
+		}
+	}
+}
+
+func TestViewLinkFile(t *testing.T) {
+	f := &FS{}
+	m := &Meta{ID: 7, Kind: "l", Mode: 0o777, Data: []byte("/home/u/.bashrc")}
+	v, e := f.view("/x/l", m)
+	if e != 0 || v.Kind != "f" || !v.linkFile || v.Mode != 0o444 || v.Size != int64(len(m.Data)) {
+		t.Fatalf("outside link: %+v %v", v, e)
+	}
+	if m.Kind != "l" {
+		t.Fatal("view changed the cached entry")
+	}
+	in := &Meta{ID: 8, Kind: "l", Data: []byte("../y")}
+	if v, _ := f.view("/x/l", in); v != in {
+		t.Fatal("inside link was changed")
+	}
+	f.allLinks = true
+	if v, _ := f.view("/x/l", m); v != m {
+		t.Fatal("-symlinks=all changed a link")
+	}
+}
+
+func authUnix(uid uint32) rpc.Auth {
+	var b bytes.Buffer
+	w := func(v uint32) { binary.Write(&b, binary.BigEndian, v) }
+	w(1) // stamp
+	w(5) // machine name length, padded to 8 below
+	b.WriteString("host1\x00\x00\x00")
+	w(uid)
+	w(20)
+	w(0)
+	return rpc.Auth{Flavor: 1, Body: b.Bytes()}
+}
+
+type fakeConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c fakeConn) RemoteAddr() net.Addr { return c.addr }
+
+func TestNFSAuthorize(t *testing.T) {
+	s := newNFSSession(501)
+	conn := func(port int) net.Conn { return fakeConn{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}} }
+	call := func(prog, proc uint32, cred rpc.Auth) *rpc.Header {
+		return &rpc.Header{Rpcvers: 2, Prog: prog, Vers: 3, Proc: proc, Cred: cred}
+	}
+	if uid, ok := authUnixUID(authUnix(501)); !ok || uid != 501 {
+		t.Fatalf("authUnixUID = %d %v", uid, ok)
+	}
+	checks := []struct {
+		name string
+		c    net.Conn
+		h    *rpc.Header
+		want bool
+	}{
+		{"owner, reserved port", conn(900), call(nfsProg, 1, authUnix(501)), true},
+		{"root, reserved port", conn(900), call(nfsProg, 1, authUnix(0)), true},
+		{"other user, reserved port", conn(900), call(nfsProg, 1, authUnix(502)), false},
+		{"owner, unreserved port", conn(50000), call(nfsProg, 1, authUnix(501)), false},
+		{"AUTH_NULL", conn(900), call(nfsProg, 1, rpc.AuthNull), false},
+		{"NULL ping", conn(50000), call(nfsProg, 0, rpc.AuthNull), true},
+		{"MOUNT from user port", conn(50000), call(mountProg, 1, authUnix(502)), true},
+	}
+	for _, c := range checks {
+		if got := s.authorize(c.c, c.h); got != c.want {
+			t.Errorf("%s: authorize = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestNFSHandles(t *testing.T) {
+	h := &nfsHandler{hashes: map[string]string{}, sess: newNFSSession(501)}
+	for _, p := range []string{"/", "/a/b", "/" + strings.Repeat("long/", 30) + "x"} {
+		parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+		if p == "/" {
+			parts = nil
+		}
+		fh := h.ToHandle(nil, parts)
+		if len(fh) > 64 || len(fh)%4 != 0 {
+			t.Fatalf("%s: handle length %d", p, len(fh))
+		}
+		_, got, err := h.FromHandle(fh)
+		if err != nil || "/"+strings.Join(got, "/") != p {
+			t.Fatalf("%s: FromHandle = %v %v", p, got, err)
+		}
+		bad := bytes.Clone(fh)
+		bad[len(bad)-1] ^= 1
+		if _, _, err := h.FromHandle(bad); err == nil {
+			t.Fatalf("%s: a changed handle was accepted", p)
+		}
+	}
+	// The old unsigned form, and a handle signed by another session, are refused.
+	forged := append([]byte{'p'}, "/etc"...)
+	if _, _, err := h.FromHandle(append(forged, 0, 0, 0)); err == nil {
+		t.Fatal("unsigned handle accepted")
+	}
+	other := &nfsHandler{hashes: map[string]string{}, sess: newNFSSession(501)}
+	if _, _, err := h.FromHandle(other.ToHandle(nil, []string{"a"})); err == nil {
+		t.Fatal("another session's handle accepted")
+	}
+}
+
+func TestNFSSessionFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "nfs-session")
+	s := newNFSSession(501)
+	if err := s.save(f); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(f); st.Mode().Perm() != 0o600 {
+		t.Fatalf("session file mode %v", st.Mode())
+	}
+	l, ok := loadNFSSession(f, 501)
+	if !ok || !bytes.Equal(l.secret, s.secret) || l.export != s.export {
+		t.Fatal("session did not survive a reload")
+	}
+}
+
+func TestControlEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"ok":true}`) })
+
+	// Default: a unix socket only the owner can open.
+	a, err := listenControl("", dir, mux)
+	if err != nil || a != "unix:"+filepath.Join(dir, controlSock) {
+		t.Fatalf("unix listen: %q %v", a, err)
+	}
+	if st, _ := os.Stat(filepath.Join(dir, controlSock)); st.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode %v", st.Mode())
+	}
+	res, err := controlGet(a, dir, "/stats", 2*time.Second)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("unix get: %v", err)
+	}
+	res.Body.Close()
+
+	// TCP: a token is required, and the Host header must name the loopback address.
+	a, err = listenControl("127.0.0.1:0", dir, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = controlGet(a, dir, "/stats", 2*time.Second)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("tcp get with token: %v %v", res, err)
+	}
+	res.Body.Close()
+	if st, _ := os.Stat(filepath.Join(dir, controlToken)); st.Mode().Perm() != 0o600 {
+		t.Fatalf("token mode %v", st.Mode())
+	}
+	tok, _ := os.ReadFile(filepath.Join(dir, controlToken))
+	get := func(host, auth string) int {
+		req, _ := http.NewRequest("GET", "http://"+a+"/stats", nil)
+		req.Host = host
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	if c := get(a, ""); c != 401 {
+		t.Fatalf("no token: %d", c)
+	}
+	if c := get(a, "Bearer wrong"); c != 401 {
+		t.Fatalf("wrong token: %d", c)
+	}
+	if c := get("evil.example.com:"+strings.Split(a, ":")[1], "Bearer "+strings.TrimSpace(string(tok))); c != 403 {
+		t.Fatalf("rebound host: %d", c)
+	}
+}

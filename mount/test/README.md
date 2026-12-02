@@ -18,7 +18,7 @@ Every script reads its settings from the environment, or from a file named by `R
 | `DRIVE` | Drive name (default `main`; `-` for an account key's own drive). |
 | `MOUNT_A`, `MOUNT_B` | Two mount points of the drive (default `$WORK/mnt-a`, `$WORK/mnt-b`). |
 | `CACHE_A`, `CACHE_B` | Their cache directories. |
-| `STATS_A`, `STATS_B` | Their `-stats` addresses (default `127.0.0.1:7481`, `:7482`). |
+| `STATS_A`, `STATS_B` | Their `-stats` addresses (default empty: the control socket `control.sock` in each cache directory). |
 | `MOUNT_C`, `CACHE_C`, `STATS_C` | A third mount that crash tests start and kill. |
 | `MOUNT_BIN` | The `remotessd-mount` binary (default `../remotessd-mount`). |
 | `WORK` | Local folder for logs and reference copies (default `/tmp/remotessd-test`). |

@@ -9,11 +9,24 @@ package main
 // client sends COMMIT on close() and fsync(), and COMMIT puts the file in the journal. If this
 // program dies before a COMMIT, the restarted server has a new write verifier, so the client sends
 // the uncommitted data again: a close() that returned is never lost.
+//
+// Access: any local user can connect to a port on 127.0.0.1, so the server only answers
+//   - calls from a reserved source port (below 1024), which only the kernel's NFS client or root
+//     can use, except MOUNT calls, which mount_nfs makes as the user;
+//   - NFS calls with AUTH_UNIX credentials of the user who started the mount (or root): the
+//     kernel client sends the credentials of the process making each file system call;
+//   - MOUNT of a random export path, made for each mount session;
+//   - file handles carrying an HMAC under a per-session secret, so none can be forged.
+// The mount point is 0700 and the server reports owner permission bits only (-nfs-other-perms
+// reports them all), so other users' programs are refused by the client as well.
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -33,8 +46,12 @@ import (
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	nfs "github.com/willscott/go-nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 	nfsfile "github.com/willscott/go-nfs/file"
 )
+
+// nfsPermMask is applied to the permission bits the server reports (see -nfs-other-perms).
+var nfsPermMask uint32 = 0o700
 
 // A file opened for writing stays open this long after its last WRITE or COMMIT.
 const nfsIdleClose = 3 * time.Second
@@ -529,7 +546,7 @@ type nfsInfo struct {
 func (i *nfsInfo) Name() string { return i.name }
 func (i *nfsInfo) Size() int64  { return int64(i.a.Size) }
 func (i *nfsInfo) Mode() os.FileMode {
-	m := os.FileMode(i.a.Mode & 0o777)
+	m := os.FileMode(i.a.Mode & 0o777 & nfsPermMask)
 	switch i.a.Mode & syscall.S_IFMT {
 	case syscall.S_IFDIR:
 		m |= os.ModeDir
@@ -564,10 +581,94 @@ type nfsHandler struct {
 	mu     sync.Mutex
 	hashes map[string]string
 	log    *os.File
+	sess   nfsSession
 }
 
-func newNFSHandler(x *nfsFS, cacheDir string) *nfsHandler {
-	h := &nfsHandler{fs: x, hashes: map[string]string{}}
+// nfsSession is what a mount session's handles and export path are made from. It is kept in the
+// cache directory (0600) only so that a server restarted under a still-mounted folder takes over
+// its handles; each new mount makes a new one.
+type nfsSession struct {
+	secret []byte
+	export string // "/" + random hex
+	owner  uint32
+}
+
+func newNFSSession(owner uint32) nfsSession {
+	return nfsSession{secret: randToken(32), export: "/" + hex.EncodeToString(randToken(12)), owner: owner}
+}
+
+func loadNFSSession(file string, owner uint32) (nfsSession, bool) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nfsSession{}, false
+	}
+	k, e, ok := strings.Cut(strings.TrimSpace(string(b)), " ")
+	sec, err := hex.DecodeString(k)
+	if !ok || err != nil || len(sec) != 32 || !strings.HasPrefix(e, "/") {
+		return nfsSession{}, false
+	}
+	return nfsSession{secret: sec, export: e, owner: owner}, true
+}
+
+func (s nfsSession) save(file string) error {
+	os.Remove(file)
+	return os.WriteFile(file, []byte(hex.EncodeToString(s.secret)+" "+s.export+"\n"), 0o600)
+}
+
+const (
+	nfsProg   = 100003
+	mountProg = 100005
+)
+
+// authorize decides whether to answer a call (see the comment at the top).
+func (s nfsSession) authorize(c net.Conn, h *rpc.Header) bool {
+	if h.Proc == 0 { // NULL: a ping, it reveals nothing
+		return true
+	}
+	if h.Prog == mountProg {
+		return true // checked in Mount: the export path is the secret
+	}
+	if a, ok := c.RemoteAddr().(*net.TCPAddr); !ok || a.Port >= 1024 || !a.IP.IsLoopback() {
+		return false
+	}
+	uid, ok := authUnixUID(h.Cred)
+	return ok && (uid == s.owner || uid == 0)
+}
+
+// authUnixUID returns the uid of AUTH_UNIX credentials: stamp, machine name, uid, gid, gids.
+func authUnixUID(a rpc.Auth) (uint32, bool) {
+	const authUnix = 1
+	b := a.Body
+	if a.Flavor != authUnix || len(b) < 8 {
+		return 0, false
+	}
+	n := int(binary.BigEndian.Uint32(b[4:8]))
+	off := 8 + (n+3)&^3
+	if n > 255 || len(b) < off+8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(b[off : off+4]), true
+}
+
+// sign appends the HMAC of a handle's payload; check returns the payload of a genuine handle.
+func (s nfsSession) sign(p []byte) []byte {
+	m := hmac.New(sha256.New, s.secret)
+	m.Write(p)
+	return m.Sum(p)[:len(p)+nfsMACLen]
+}
+
+func (s nfsSession) check(fh []byte) ([]byte, bool) {
+	if len(fh) <= nfsMACLen {
+		return nil, false
+	}
+	p := fh[:len(fh)-nfsMACLen]
+	return p, hmac.Equal(s.sign(bytes.Clone(p)), fh)
+}
+
+const nfsMACLen = 16
+
+func newNFSHandler(x *nfsFS, cacheDir string, sess nfsSession) *nfsHandler {
+	h := &nfsHandler{fs: x, hashes: map[string]string{}, sess: sess}
 	name := filepath.Join(cacheDir, "nfs-handles")
 	if f, err := os.Open(name); err == nil {
 		sc := bufio.NewScanner(f)
@@ -583,8 +684,12 @@ func newNFSHandler(x *nfsFS, cacheDir string) *nfsHandler {
 	return h
 }
 
-func (h *nfsHandler) Mount(context.Context, net.Conn, nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
-	return nfs.MountStatusOk, h.fs, []nfs.AuthFlavor{nfs.AuthFlavorUnix, nfs.AuthFlavorNull}
+func (h *nfsHandler) Mount(_ context.Context, _ net.Conn, r nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
+	if !hmac.Equal(r.Dirpath, []byte(h.sess.export)) {
+		log.Printf("nfs: refused a mount of %q", r.Dirpath)
+		return nfs.MountStatusErrAcces, nil, nil
+	}
+	return nfs.MountStatusOk, h.fs, []nfs.AuthFlavor{nfs.AuthFlavorUnix}
 }
 
 func (h *nfsHandler) Change(billy.Filesystem) billy.Change { return h.fs }
@@ -602,12 +707,13 @@ func (h *nfsHandler) FSStat(_ context.Context, _ billy.Filesystem, s *nfs.FSStat
 	return nil
 }
 
+// A handle is a payload and its HMAC (nfsMACLen bytes); NFSv3 allows 64 bytes in all.
 func (h *nfsHandler) ToHandle(_ billy.Filesystem, parts []string) []byte {
 	p := clean(strings.Join(parts, "/"))
 	// Lengths are multiples of 4: the XDR decoder in go-nfs does not skip opaque padding.
-	if len(p) <= 60 {
+	if len(p) <= 64-nfsMACLen-4 {
 		b := append([]byte{'p'}, p...)
-		return append(b, make([]byte, (4-len(b)%4)%4)...)
+		return h.sess.sign(append(b, make([]byte, (4-len(b)%4)%4)...))
 	}
 	sum := sha256.Sum256([]byte(p))
 	k := hex.EncodeToString(sum[:16])
@@ -619,11 +725,12 @@ func (h *nfsHandler) ToHandle(_ billy.Filesystem, parts []string) []byte {
 		}
 	}
 	h.mu.Unlock()
-	return append([]byte{'h', 0, 0, 0}, sum[:16]...)
+	return h.sess.sign(append([]byte{'h', 0, 0, 0}, sum[:16]...))
 }
 
 func (h *nfsHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
-	if len(fh) < 2 {
+	fh, ok := h.sess.check(fh)
+	if !ok || len(fh) < 2 {
 		return nil, nil, &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
 	}
 	var p string
@@ -663,6 +770,16 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	os.WriteFile(portFile, []byte(strconv.Itoa(port)+"\n"), 0o600)
+	sessFile := filepath.Join(cacheDir, "nfs-session")
+	sess, ok := loadNFSSession(sessFile, f.uid)
+	mounted := nfsMounted(mnt)
+	if !mounted || !ok {
+		sess = newNFSSession(f.uid)
+		if err := sess.save(sessFile); err != nil {
+			ln.Close()
+			return nil, nil, err
+		}
+	}
 	x := newNFSFS(f, ttl)
 	switch os.Getenv("REMOTESSD_NFS_TRACE") {
 	case "":
@@ -671,21 +788,24 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	default:
 		nfs.Log.SetLevel(nfs.TraceLevel)
 	}
-	srv := &nfs.Server{Handler: newNFSHandler(x, cacheDir)}
+	srv := &nfs.Server{Handler: newNFSHandler(x, cacheDir, sess), Authorize: sess.authorize}
 	done := make(chan struct{})
 	go func() { log.Printf("nfs server: %v", srv.Serve(ln)); close(done) }()
 
-	if !nfsMounted(mnt) {
-		os.MkdirAll(mnt, 0o755)
+	if !mounted {
+		os.MkdirAll(mnt, 0o700)
+		os.Chmod(mnt, 0o700)
 		ac := strconv.Itoa(max(1, int(ttl/time.Second)))
-		// locallocks: locks work between programs on this computer only, as on Linux. noresvport: a
-		// user can't bind the reserved ports the client would otherwise use. Small reads and little
-		// client read-ahead: Finder previews read the start of every file shown, and each byte the
-		// client reads ahead is downloaded; the server reads ahead itself once a read is sequential.
+		// locallocks: locks work between programs on this computer only, as on Linux. resvport: the
+		// kernel client connects from a reserved port, which other users' programs can't (see the
+		// top). nodev, nosuid: nothing on the drive acts as a device or setuid program here. Small
+		// reads and little client read-ahead: Finder previews read the start of every file shown,
+		// and each byte the client reads ahead is downloaded; the server reads ahead itself once a
+		// read is sequential.
 		opts := "vers=3,tcp,port=" + strconv.Itoa(port) + ",mountport=" + strconv.Itoa(port) +
-			",noresvport,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
+			",resvport,nodev,nosuid,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
 			",acregmin=" + ac + ",acregmax=" + ac + ",acdirmin=" + ac + ",acdirmax=" + ac
-		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", mnt).CombinedOutput()
+		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:"+sess.export, mnt).CombinedOutput()
 		if e != nil {
 			ln.Close()
 			return nil, nil, fmt.Errorf("mount_nfs: %v: %s", e, strings.TrimSpace(string(out)))

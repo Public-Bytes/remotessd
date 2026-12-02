@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net"
 	"time"
+
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
 // Server is a handle to the listening NFS server.
@@ -14,6 +16,9 @@ type Server struct {
 	Handler
 	ID [8]byte
 	context.Context
+	// Authorize, when set, is asked about every call before it is handled; a call it refuses
+	// gets an AUTH_ERROR (AUTH_TOOWEAK) reply.
+	Authorize func(c net.Conn, h *rpc.Header) bool
 }
 
 // RegisterMessageHandler registers a handler for a specific
