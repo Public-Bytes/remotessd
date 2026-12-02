@@ -1,5 +1,26 @@
 # Release notes
 
+## 0.2.1
+
+The CLI (`remotessd` on npm), the Python SDK (`remotessd` on PyPI) and the mount are at 0.2.1.
+
+**Signed releases.** `SHA256SUMS`, the `mount/latest` pointer and the desktop update feeds carry ed25519
+signatures. `install.sh`, `remotessd mount` and the desktop app refuse a release whose signature does
+not check out against the release key built into them. Release files live in an R2 bucket of their own.
+
+**Change feed tickets.** `remotessd watch` and the web app open the change feed with a one-time,
+60-second ticket from `POST /api/watch-ticket` instead of putting the key in the URL.
+
+**Mount security.** The macOS NFS server accepts only the user who started the mount, the mount is
+controlled through a private socket instead of a TCP port, and it is mounted `nodev` and `nosuid`. Any
+link can be created; links another key made that point outside the drive show as read-only files.
+
+**Other changes.** Restoring the whole drive to a point in time needs a signed-in session (agent keys
+revert or undelete single files). Secret comparisons run in constant time, and `TEST_KEY` is ignored
+on production deployments. Inode numbers and change times stay the same across upload and remount,
+which keeps `git status` fast after a restart. Large batches and history cleanup let other requests
+run in between, and requests the drive turns away while overloaded are retried.
+
 ## 0.1.0
 
 The first release of remoteSSD. The CLI (`remotessd` on npm), the Python SDK (`remotessd` on PyPI), the

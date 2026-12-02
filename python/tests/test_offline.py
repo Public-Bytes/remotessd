@@ -18,7 +18,7 @@ def drive(handler, **kw):
 
 
 def test_version():
-    assert remotessd.__version__ == "0.2.0"
+    assert remotessd.__version__ == "0.2.1"
 
 
 def test_defaults_match_cli(monkeypatch):
