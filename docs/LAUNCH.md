@@ -29,10 +29,14 @@ the Apple developer account. Everything else is a command.
 2. Staging is green: deploy it and run the rehearsal (section 10) with test-mode Stripe keys.
 
        set -a; . ./staging.env; set +a      # ADMIN_KEY, TEST_KEY, STRIPE_SECRET_KEY=sk_test_...
-       RELEASE_VERSION=0.1.0 scripts/deploy.sh staging
+       RELEASE_VERSION=0.1.0 RELEASE_SIGNING_KEY=release-signing.key scripts/deploy.sh staging
 
 3. Release files exist for the version you will publish: `release/build.sh` needs Go (the version in
    `mount/go.mod`); the macOS DMG is built and notarized on a Mac (section 6).
+4. The production release signing key exists and its public half is built into the clients
+   ("Launch step: the production signing key" in [DESKTOP.md](DESKTOP.md)). The deploy signs
+   `SHA256SUMS` with the key file named by `RELEASE_SIGNING_KEY`; install.sh and the CLI refuse
+   unsigned releases.
 
 ## 1. Stripe account settings (owner)
 
@@ -67,14 +71,16 @@ Stripe key.
 
 ## 3. Deploy production
 
-    RELEASE_VERSION=0.1.0 scripts/deploy.sh production
+    RELEASE_VERSION=0.1.0 RELEASE_SIGNING_KEY=/path/to/release-signing.key scripts/deploy.sh production
 
-This creates or finds the D1 database, R2 bucket and KV namespace; applies D1 migrations (including
+This creates or finds the D1 database, the R2 buckets (`remotessd-chunks`, and `remotessd-releases` for
+release files only) and KV namespace; applies D1 migrations (including
 `0004_ops.sql`, the operator tables); creates the
 Stripe products, prices, portal configuration and webhook endpoint (and stores the webhook's signing
 secret on the Worker); builds the web app; deploys both Workers with their custom domains, the app
 Worker with `src/ops.js` as its entry (health check, metrics, account admin) and the alert cron every
-10 minutes; builds the mount binaries and publishes them and `install.sh` to R2; and smoke-tests both
+10 minutes; builds the mount binaries, signs their `SHA256SUMS` and publishes them and `install.sh` to the releases
+bucket; and smoke-tests both
 addresses, including `/__health` and the admin metrics.
 
 The custom domains (`app.remotessd.com`, `mcp.remotessd.com`) are created by the deploy itself, as

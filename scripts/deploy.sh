@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Deploys the whole remoteSSD service for one environment from a clean checkout:
 #   the app Worker (do-proto, entry src/ops.js: web app, account API, drives, server-side clone, releases,
-#   health check, metrics and the alert cron), its D1 database and migrations, R2 bucket and rate limits; the MCP Worker (mcp) and its OAuth KV namespace; Stripe products, portal and
-#   webhook; the Linux mount release files and install.sh in R2. Then it smoke-tests the result.
+#   health check, metrics and the alert cron), its D1 database and migrations, R2 buckets (chunks, and
+#   release files in a bucket of their own) and rate limits; the MCP Worker (mcp) and its OAuth KV
+#   namespace; Stripe products, portal and webhook; the signed Linux mount release files and install.sh in
+#   R2. Then it smoke-tests the result.
 #
 #   scripts/deploy.sh staging       workers.dev, request caps on, separate resources (remotessd-staging-*)
 #   scripts/deploy.sh production    custom domains from the templates (app.remotessd.com, mcp.remotessd.com)
@@ -20,6 +22,9 @@
 #                        random one is created on the first deploy and kept afterwards.
 #   ALERT_EMAIL          where operator alerts go (docs/OPERATIONS.md); unset keeps them in the logs only
 #   RELEASE_VERSION      mount version to build and publish (e.g. 0.1.0); unset skips the release step
+#   RELEASE_SIGNING_KEY  with RELEASE_VERSION: path of the release signing key (PEM, see release/sign.mjs).
+#                        Its public half must be release/release-key.pub, which install.sh, the CLI and the
+#                        desktop app check SHA256SUMS and update feeds against.
 #   GO                   Go toolchain for the release build (default: go)
 #   APP_URL, MCP_URL     override the public URLs (staging: derived from the account's workers.dev subdomain)
 #   DRIVE_CAP, MAX_ACCOUNTS   staging request caps (defaults 50000 requests per drive, 20 accounts)
@@ -37,20 +42,24 @@ PATTERN="✅|Migrations|No migrations|applied|Uploaded|Deployed|https://|Current
 
 case $ENVNAME in
   production)
-    APP_NAME=remotessd-drive; MCP_NAME=remotessd-mcp; BUCKET=remotessd-chunks; DB=remotessd-db; KV=remotessd-mcp-oauth
+    APP_NAME=remotessd-drive; MCP_NAME=remotessd-mcp; BUCKET=remotessd-chunks; RBUCKET=remotessd-releases; DB=remotessd-db; KV=remotessd-mcp-oauth
     APP_URL=${APP_URL:-https://app.remotessd.com}; MCP_URL=${MCP_URL:-https://mcp.remotessd.com}
     CUSTOM=true; RL_IDS=null
     [ -z "${TEST_KEY:-}" ] || die "TEST_KEY must not be set for production"
     [ -z "${STRIPE_SECRET_KEY:-}" ] || [[ $STRIPE_SECRET_KEY =~ ^(sk|rk)_live_ ]] || die "production needs a live Stripe key"
     ;;
   staging)
-    APP_NAME=remotessd-staging-app; MCP_NAME=remotessd-staging-mcp; BUCKET=remotessd-staging-chunks; DB=remotessd-staging-db
+    APP_NAME=remotessd-staging-app; MCP_NAME=remotessd-staging-mcp; BUCKET=remotessd-staging-chunks; RBUCKET=remotessd-staging-releases
+    DB=remotessd-staging-db
     KV=remotessd-staging-mcp-oauth; CUSTOM=false; RL_IDS='[7321, 7322]'
     [ -z "${STRIPE_SECRET_KEY:-}" ] || [[ $STRIPE_SECRET_KEY =~ ^(sk|rk)_test_ ]] || die "staging takes Stripe test (sandbox) keys only"
     ;;
   *) die "usage: scripts/deploy.sh staging|production" ;;
 esac
 [ -n "${ADMIN_KEY:-}" ] || die "set ADMIN_KEY"
+if [ -n "${RELEASE_VERSION:-}" ] && [ "${SKIP_RELEASE:-}" != 1 ]; then
+  [ -n "${RELEASE_SIGNING_KEY:-}" ] && [ -r "$RELEASE_SIGNING_KEY" ] || die "RELEASE_VERSION needs RELEASE_SIGNING_KEY (a readable key file)"
+fi
 command -v node >/dev/null || die "needs node"
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
@@ -77,7 +86,10 @@ APP_URL=${APP_URL%/}; MCP_URL=${MCP_URL%/}
 echo "app $APP_URL"; echo "mcp $MCP_URL"
 
 say "resources"
-if $W r2 bucket list 2>/dev/null | grep -qE "^name:\s+$BUCKET\$"; then echo "r2 $BUCKET exists"; else $W r2 bucket create "$BUCKET" >/dev/null; echo "r2 $BUCKET created"; fi
+BUCKETS=$($W r2 bucket list 2>/dev/null || true)
+for b in "$BUCKET" "$RBUCKET"; do
+  if grep -qE "^name:\s+$b\$" <<<"$BUCKETS"; then echo "r2 $b exists"; else $W r2 bucket create "$b" >/dev/null; echo "r2 $b created"; fi
+done
 DB_ID=$($W d1 list --json 2>/dev/null | json "(v.find(d => d.name === '$DB') || {}).uuid")
 if [ -z "$DB_ID" ]; then
   $W d1 create "$DB" >/dev/null
@@ -97,7 +109,8 @@ say "config"
 APP_CFG=$ROOT/do-proto/wrangler.$ENVNAME.generated.json
 MCP_CFG=$ROOT/mcp/wrangler.$ENVNAME.generated.json
 cat > "$OUT/settings.json" <<EOF
-{ "env": "$ENVNAME", "appName": "$APP_NAME", "mcpName": "$MCP_NAME", "bucket": "$BUCKET", "db": "$DB", "dbId": "$DB_ID",
+{ "env": "$ENVNAME", "appName": "$APP_NAME", "mcpName": "$MCP_NAME", "bucket": "$BUCKET", "releasesBucket": "$RBUCKET",
+  "db": "$DB", "dbId": "$DB_ID",
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),
   "maxAccounts": $([ "$ENVNAME" = staging ] && echo "${MAX_ACCOUNTS:-20}" || echo null),
@@ -155,11 +168,13 @@ if [ -n "${RELEASE_VERSION:-}" ] && [ "${SKIP_RELEASE:-}" != 1 ]; then
   say "release $RELEASE_VERSION"
   if [ "$(curl -fsS "$APP_URL/releases/mount/latest" 2>/dev/null)" = "$RELEASE_VERSION" ] &&
      curl -fsS -o /dev/null "$APP_URL/releases/mount/$RELEASE_VERSION/SHA256SUMS" 2>/dev/null &&
+     curl -fsS -o /dev/null "$APP_URL/releases/mount/$RELEASE_VERSION/SHA256SUMS.sig" 2>/dev/null &&
+     curl -fsS -o /dev/null "$APP_URL/releases/mount/latest.sig" 2>/dev/null &&
      curl -fsS "$APP_URL/install.sh" 2>/dev/null | cmp -s - <(sed "s#https://app.remotessd.com/releases#$APP_URL/releases#g" "$ROOT/release/install.sh"); then
     echo "mount $RELEASE_VERSION and install.sh already published"
   else
-    "$ROOT/release/build.sh" "$RELEASE_VERSION" "$OUT/releases" | sed 's|  .*/| |'
-    WRANGLER="$W" "$ROOT/release/publish.sh" "$OUT/releases" "$BUCKET"
+    RELEASE_SIGNING_KEY=$RELEASE_SIGNING_KEY "$ROOT/release/build.sh" "$RELEASE_VERSION" "$OUT/releases" | sed 's|  .*/| |'
+    WRANGLER="$W" "$ROOT/release/publish.sh" "$OUT/releases" "$RBUCKET"
   fi
 fi
 

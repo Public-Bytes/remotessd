@@ -26,6 +26,8 @@ check "install.sh" has "remotessd-mount" "$(get "$APP/install.sh" || true)"
 if [ -n "${RELEASE_VERSION:-}" ]; then
   check "mount latest" has "$RELEASE_VERSION" "$(get "$APP/releases/mount/latest" || true)"
   check "mount SHA256SUMS" has "remotessd-mount-linux-amd64" "$(get "$APP/releases/mount/$RELEASE_VERSION/SHA256SUMS" || true)"
+  check "mount latest.sig" has "=" "$(get "$APP/releases/mount/latest.sig" || true)"
+  check "mount SHA256SUMS.sig" has "=" "$(get "$APP/releases/mount/$RELEASE_VERSION/SHA256SUMS.sig" || true)"
 fi
 check "drive needs a key" has '"errno":"EAUTH"' "$(curl -sS --max-time 20 "$APP/d/-/stat?path=/" || true)"
 check "drive answers are inert" has "sandbox" "$(curl -sS --max-time 20 -D - -o /dev/null "$APP/d/-/stat?path=/" || true)"
