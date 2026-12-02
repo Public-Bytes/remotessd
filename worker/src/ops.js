@@ -4,7 +4,7 @@
 // - /api/admin/alerts/check       evaluates the alert rules now, optionally sending the alert email
 // - /api/admin/accounts/...       lookup, suspend, unsuspend, revoke-keys, session, delete (erasure)
 // - DELETE /api/account           the same erasure, asked for by the person with a fresh session
-// - scheduled()                   the alert check, on the cron in wrangler.jsonc
+// - scheduled()                   the alert check and the retention purge, on the cron in wrangler.jsonc
 // - structured logs and counters (src/obs.js) for every answer: errors, refusals, quota, webhooks, clones
 import app, { harden } from "./app.js";
 import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
@@ -414,6 +414,21 @@ export async function checkAlerts(env, { send = true } = {}) {
   return { ...result, sent: true, alerts: fresh.map((f) => f.name) };
 }
 
+// Retention: deletion records are kept DELETION_RETENTION_DAYS (365), then removed. Expired sign-in links
+// and agent sign-ups are also removed here a day after they expire, so they don't wait for the next request.
+export const DELETION_RETENTION_DAYS = 365;
+export async function purgeExpired(env, now = Date.now()) {
+  const db = env.DB;
+  const r = await db.batch([
+    db.prepare("DELETE FROM deletions WHERE COALESCE(finished, requested)<?").bind(now - DELETION_RETENTION_DAYS * 86400_000),
+    db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000),
+    db.prepare("DELETE FROM joins WHERE expires<?").bind(now - 86400_000),
+  ]);
+  const [deletions, links, joins] = r.map((x) => (x && x.meta && x.meta.changes) || 0);
+  if (deletions) log("info", "deletions_purged", { n: deletions });
+  return { deletions, links, joins };
+}
+
 // ---------- the Worker ----------
 
 export default {
@@ -440,6 +455,7 @@ export default {
   async scheduled(event, env, ctx) {
     try { await maybeFlush(env, ctx, true); } catch {}
     try { await checkAlerts(env, { send: true }); } catch (e) { log("error", "alert_check_failed", { error: String(e && e.stack || e) }); }
+    try { await purgeExpired(env); } catch (e) { log("error", "purge_failed", { error: String(e && e.stack || e) }); }
     try { await maybeFlush(env, ctx, true); } catch {}
   },
 };

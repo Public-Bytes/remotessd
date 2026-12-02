@@ -45,6 +45,7 @@ The Worker writes one JSON object per line, with `level` (`info`, `warn` or `err
 | `admin_action` | warn | every admin action on an account (an audit trail) |
 | `email_sent`, `email_failed` | info, error | Cloudflare Email Sending results |
 | `alert`, `alert_email_failed` | warn, error | alert rules that fired |
+| `deletions_purged`, `purge_failed` | info, error | the retention purge removed deletion records (`n`), or failed |
 
 What logs never contain: file contents, file paths and names, keys, sign-in tokens, query strings or email addresses. An email address is replaced by a salted hash (`e_` and 16 hex digits, salted with the `LOG_SALT` secret), so one person's events can be followed without the address. Free-text error messages are scrubbed of anything that looks like a key, a sign-in link or an address.
 
@@ -266,19 +267,35 @@ What it does, in order:
 
 1. If the account has a Stripe customer, deletes it in Stripe, which also cancels any subscription at once. If that fails, nothing else is done and the request can be repeated.
 2. Turns off every key and closes the change feed, so the drive refuses everything from then on (`410 EGONE`).
-3. Deletes the account's rows in D1: `accounts`, `billing`, `links` and `joins`. A record stays in `deletions` with the drive id, the account id, the salted email hash and the times, as proof of erasure without the address.
+3. Deletes the account's rows in D1: `accounts`, `billing`, `links` and `joins`. A record stays in `deletions` with the drive id, the account id, the salted email hash and the times, as proof of erasure without the address. It is kept for 12 months (see "Retention purge").
 4. In the background (Durable Object alarms), deletes every R2 object under the drive's prefix (file chunks, packs of small files, clone checkpoints), the state of the drive's clone jobs, and then all of the drive's Durable Object storage (tree, small files, history, keys, usage). `state` turns to `done` when that is finished.
 
 What is kept, and for how long. Tell the person this in your privacy policy:
 
 - **D1 Time Travel** keeps the deleted rows restorable for 30 days, then they are gone. Don't restore D1 to a time before a deletion without deleting that account again.
 - **Durable Object point-in-time recovery** keeps the drive's old states for 30 days.
-- **D1 exports** made by `ops/d1-backup.sh` are deleted after 30 days.
+- **The `deletions` record** is kept for 12 months, then removed by the retention purge.
+- **D1 exports**, if you run `ops/d1-backup.sh`, are deleted after 30 days (see "Backups"). Only promise this if the exports run.
 - **Workers Logs** keep 7 days of logs, which hold no email addresses or file contents.
 - **Stripe** keeps invoices and payments as the law requires; this is outside remoteSSD.
 - **R2 objects** are deleted at once and can't be recovered.
 
 Signing up again with the same address afterwards creates a new, empty account.
+
+### Retention purge
+
+The same cron that checks the alerts (every 10 minutes) runs `purgeExpired` in `src/ops.js`, which deletes from D1:
+
+- rows in `deletions` whose deletion finished (or, if it never finished, was requested) more than 365 days ago (`DELETION_RETENTION_DAYS`);
+- sign-in links (`links`) and agent sign-ups (`joins`) more than a day past their expiry. These are also cleaned up when new ones are created, so the cron only matters on a quiet deployment.
+
+A purge that removes deletion records logs `deletions_purged` with the count; a failure logs `purge_failed` and is retried on the next run. To check it:
+
+```
+npx wrangler d1 execute remotessd-db --remote --command "SELECT COUNT(*) AS n, MIN(requested) AS oldest FROM deletions"
+```
+
+`oldest` should never be more than about 365 days ago.
 
 ## Secrets and configuration
 
