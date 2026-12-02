@@ -94,7 +94,7 @@ function DeleteAccount({ onClose, onDeleted }: { onClose: () => void; onDeleted:
     <Modal title="Delete your account?" onClose={onClose}>
       <form className="stack" onSubmit={del}>
         <p className="muted">This deletes your drive, every file and its history, all agent keys and your subscription, if you have one. Agents and apps connected to the drive lose access at once. It can't be undone.</p>
-        <label className="field">Type <b style={{ overflowWrap: "anywhere" }}>{email}</b> to confirm
+        <label className="field"><span>Type <b style={{ overflowWrap: "anywhere", color: "var(--ink)" }}>{email}</b> to confirm</span>
           <input type="email" autoComplete="off" autoCapitalize="off" spellCheck={false} inputMode="email" value={typed}
             onChange={(e) => setTyped(e.target.value)} aria-label="Your email address" data-testid="delete-confirm" />
         </label>

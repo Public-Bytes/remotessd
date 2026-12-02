@@ -42,10 +42,13 @@ await write(A, "/in/a.txt", "inside v1\n");
 await write(A, "/out/secret.txt", "TOP-SECRET-" + run + "\n");
 await write(A, "/in/a.txt", "inside v2\n");
 await write(A, "/out/secret.txt", "replaced\n");
-const c = await http("GET", `/d/${drive}/cleanup`, { headers: { "x-key": DEV_KEY } });
-ok(c.status === 200, "dev cleanup packed old versions", c.j);
-const full = await d(A, "read", { path: "/in/a.txt", version: 1 });
-ok(full.status === 200 && !!full.meta.pack, "the old version is packed (a whole-drive session sees its pack)", full.meta);
+// Packing on demand needs a dev deployment's x-key; elsewhere the scoped-key checks below still run.
+if (DEV_KEY) {
+  const c = await http("GET", `/d/${drive}/cleanup`, { headers: { "x-key": DEV_KEY } });
+  ok(c.status === 200, "dev cleanup packed old versions", c.j);
+  const full = await d(A, "read", { path: "/in/a.txt", version: 1 });
+  ok(full.status === 200 && !!full.meta.pack, "the old version is packed (a whole-drive session sees its pack)", full.meta);
+} else console.log("skip packing old versions (no DEV_KEY)");
 const mine = await d(K, "read", { path: "/in/a.txt", version: 1 });
 ok(mine.status === 200 && mine.b.toString() === "inside v1\n", "the scoped key reads its own old version");
 ok(!mine.meta.pack, "the scoped key is not told the pack's name", mine.meta);

@@ -123,6 +123,8 @@ async function run(combo) {
     await btn.click();
     await page.getByRole("heading", { name: "Confirm it's you" }).waitFor();
     check(t("an old sign-in asks for a confirmation link"), true);
+    const i403 = errors.findIndex((e) => /status of 403/.test(e)); // the expected ESTALE answer
+    if (i403 >= 0) errors.splice(i403, 1);
     await page.getByRole("button", { name: "Email me a link" }).click();
     await page.getByTestId("delete-link-sent").waitFor();
     check(t("confirmation link sent"), !!delLink && new URL(delLink).searchParams.get("then") === "delete", delLink ? "" : "no link");
