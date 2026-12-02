@@ -826,7 +826,7 @@ func (j *Journal) metaOf(r *jrec) *Meta {
 		if r.Ino == 0 {
 			r.Ino = newIno()
 		}
-		return &Meta{Path: r.Path, Kind: "l", Mode: 0o777, Size: int64(len(r.Target)), Data: []byte(r.Target), Mtime: r.At, Ctime: r.At, Version: 1, tmpIno: r.Ino, pr: r}
+		return &Meta{Path: r.Path, Kind: "l", Mode: 0o777, Size: int64(len(r.Target)), Data: []byte(r.Target), Mtime: r.At, Ctime: r.At, Version: 1, tmpIno: r.Ino, pr: r, Own: true}
 	case "rm", "at", "rd":
 		return nil
 	}

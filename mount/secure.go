@@ -20,9 +20,11 @@ import (
 
 // Symbolic links come from the drive, which other people or computers can write to. A link to
 // /home/me/.ssh/authorized_keys or ../../.bashrc on a mount would let anyone who can write to
-// the drive make local programs read or write files outside it. So by default only links that
-// stay inside the drive are shown as links; any other is shown as a small read-only file holding
-// the link's text. -symlinks=all shows every link as it is (a drive only its owner writes to).
+// the drive make local programs read or write files outside it. So by default a link is shown as
+// a link only if it stays inside the drive, or if it was made with the same key this mount uses
+// (the drive records each link's creator and answers `own`): tools such as python -m venv make
+// absolute links, and a key's own links are no threat to its holder. Any other link is shown as a
+// small read-only file holding the link's text. -symlinks=all shows every link as it is.
 
 // linkInside reports whether a link at p with this target resolves inside the drive: the target
 // is relative, and its ".." parts all come first and climb no higher than the drive's root. Later
@@ -52,8 +54,8 @@ func linkInside(p, target string) bool {
 	return true
 }
 
-// view returns the entry as the mount shows it: m itself, or for a link that leaves the drive,
-// a read-only regular file whose content is the link's text.
+// view returns the entry as the mount shows it: m itself, or for a link that leaves the drive and
+// was made with another key, a read-only regular file whose content is the link's text.
 func (f *FS) view(p string, m *Meta) (*Meta, syscall.Errno) {
 	if m == nil || m.Kind != "l" || f.allLinks {
 		return m, 0
@@ -71,11 +73,11 @@ func (f *FS) view(p string, m *Meta) (*Meta, syscall.Errno) {
 		})
 		t = b
 	}
-	if linkInside(p, string(t)) {
+	if m.Own || linkInside(p, string(t)) {
 		return m, 0
 	}
 	if _, seen := f.linkLogged.LoadOrStore(p+"\x00"+string(t), true); !seen {
-		log.Printf("link %s -> %q points outside the drive; shown as a read-only file (-symlinks=all shows it as a link)", p, t)
+		log.Printf("link %s -> %q points outside the drive and was made with another key; shown as a read-only file (-symlinks=all shows it as a link)", p, t)
 	}
 	c := *m
 	c.Kind, c.Mode, c.Size, c.Data, c.Chunks, c.linkFile = "f", 0o444, int64(len(t)), t, nil, true

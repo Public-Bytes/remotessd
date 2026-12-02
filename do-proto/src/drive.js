@@ -82,7 +82,7 @@ const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart
 // write outside its folder, so new entries can't have one.
 export const badPath = (p) => typeof p !== "string" || p.includes("\0") || p.split("/").some((s) => s === "." || s === "..");
 const CREATES = new Set(["commit", "mkdir", "symlink", "mknod", "revert", "undelete"]);
-const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime";
+const META = "id,path,kind,mode,size,version,chunks,hash,inline,mtime,ctime,atime,CASE WHEN kind='l' THEN by END AS lby";
 // A client may name the inode number of an entry it creates, so the number it showed while the entry was
 // pending stays the same after the upload and on its next start (git compares inode numbers and ctime in
 // its index). Clients show id + 1 as an entry's inode number, so the entry takes the id ino - 1 when that id
@@ -93,6 +93,17 @@ const okIno = (n) => Number.isSafeInteger(n) && n > INO_MIN ? n : 0;
 const okTime = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
 // A packed small file is still inline to clients: its pack reference stays internal.
 const meta = (r) => r && { ...r, chunks: r.inline ? [] : JSON.parse(r.chunks), inline: !!r.inline };
+// A link's creator (key id) stays inside the drive; a client learns only whether its own key made the link
+// (`own`), which a mount uses to show its own absolute links as links (see the mount's view()).
+const ownLinks = (r, by) => {
+  if (!r || typeof r !== "object") return r;
+  for (const e of [r, r.dir, ...(r.entries || []), ...(r.results || [])]) {
+    if (!e || typeof e !== "object" || !("lby" in e)) continue;
+    if (e.kind === "l") e.own = e.lby === (by ?? null);
+    delete e.lby;
+  }
+  return r;
+};
 const b64 = (b) => Buffer.from(b).toString("base64");
 const ROOT = { id: 0, path: "/", kind: "d", mode: 0o755, size: 0, version: 0, chunks: [], hash: null, inline: false, mtime: 0, ctime: 0, atime: 0 };
 const SPECIAL = ["p", "s", "c", "b"]; // fifo, socket, char device, block device (rdev kept in size)
@@ -241,6 +252,10 @@ export class RemotessdDrive extends DurableObject {
 
   // One entry point for every request, so each one is counted exactly once.
   op(name, a = {}) {
+    const r = this.op1(name, a);
+    return r && typeof r.then === "function" ? r.then((x) => ownLinks(x, a.by)) : ownLinks(r, a.by);
+  }
+  op1(name, a = {}) {
     if (!this.tick(name)) return err(429, "EQUOTA");
     this.st.calls++;
     if (a.drive && a.drive !== this.name) { this.name = a.drive; this.sql.exec("INSERT OR REPLACE INTO conf(k,v) VALUES('name',?)", a.drive); }
@@ -996,14 +1011,14 @@ export class RemotessdDrive extends DurableObject {
     this.emit({ type: "mkdir", path, c: cid });
     return { status: 200, ...this.row(path) };
   }
-  symlink(path, target, cid, { ino, mtime, ctime } = {}) {
+  symlink(path, target, cid, { ino, mtime, ctime, by } = {}) {
     const full = this.full(); if (full) return full;
     if (this.q("SELECT 1 FROM files WHERE path=?", path).length) return err(409, "EEXIST");
     const e = this.ensureParents(path); if (e) return err(400, e);
     const data = new TextEncoder().encode(target);
     const now = Date.now();
-    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,inline,data,mtime,ctime) VALUES(?,?,?,'l',511,?,1,'[]',1,?,?,?)",
-      this.entryId(ino), path, parentOf(path), data.length, data, okTime(mtime) || now, okTime(ctime) || now);
+    this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,inline,data,mtime,ctime,by) VALUES(?,?,?,'l',511,?,1,'[]',1,?,?,?,?)",
+      this.entryId(ino), path, parentOf(path), data.length, data, okTime(mtime) || now, okTime(ctime) || now, by ?? null);
     this.touch(parentOf(path), now);
     this.emit({ type: "symlink", path, c: cid });
     return { status: 200, ...this.row(path) };

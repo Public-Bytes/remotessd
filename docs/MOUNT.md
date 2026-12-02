@@ -100,13 +100,19 @@ error.
 ## Symbolic links and devices
 
 Anyone who can write to the drive can create links in it, and a link is followed by the computer that
-opens it. So by default a link is shown as a link only if its target is relative and stays inside the
-drive: any `..` parts come first and climb no higher than the drive's top folder (`../lib/x` from a
-subfolder, `node_modules/.bin/tool` links). Any other link, absolute (`/home/me/.bashrc`) or climbing
-out of the drive, is shown as a small read-only file whose content is the link's text, and the mount
-logs it. Making such a link on the mount (`ln -s /etc/hosts x`) is refused with `EPERM`, since it
-would turn into a file at once. The drive keeps links unchanged, so it is a link again on a computer that mounts with
-`-symlinks=all`, which shows every link as it is; use that only for a drive no one else writes to.
+opens it. The drive records which key made each link, so by default a link is shown as a link if either:
+
+- its target is relative and stays inside the drive: any `..` parts come first and climb no higher
+  than the drive's top folder (`../lib/x` from a subfolder, `node_modules/.bin/tool` links); or
+- it was made with the same key the mount uses, on this computer or another one. Tools that make
+  absolute links, such as `python3 -m venv` (`.venv/bin/python -> /usr/bin/python3`), work as usual.
+
+Any other link, absolute (`/home/me/.bashrc`) or climbing out of the drive and made with another key,
+is shown as a small read-only file whose content is the link's text, and the mount logs it. Making any
+link on the mount is allowed. The drive keeps links unchanged, so a link shown as a file on one mount
+is a link on a mount with the key that made it, or on one with `-symlinks=all`, which shows every link
+as it is; use that only for a drive no one else writes to. Links made before the drive recorded their
+key count as made with another key.
 
 The mount is `nodev` and `nosuid`, so a device node or setuid file on the drive never acts as one, and
 creating a device node (`mknod` of a character or block device) is refused unless the mount runs with

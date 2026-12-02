@@ -85,6 +85,7 @@ type Meta struct {
 	Data    []byte  `json:"data,omitempty"`
 	Errno   string  `json:"errno,omitempty"`
 	Parent  string  `json:"parent,omitempty"` // set in tree answers
+	Own     bool    `json:"own,omitempty"`    // a link made with this mount's key (see view)
 	tmpIno  uint64  // set for a file or folder created here and not yet on the drive
 	gone    bool    // deleted or replaced while still open here (link count 0)
 	pr      *jrec   // content still in the write-back journal, not on the drive yet
@@ -2601,12 +2602,6 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 		return nil, syscall.ENAMETOOLONG
 	}
 	p := join(n.path(), name)
-	// Such a link would show as a file, and the kernel wants the link it asked for; refusing it
-	// is clearer than a link that turns into a file a moment later.
-	if !n.f.allLinks && !linkInside(p, target) {
-		log.Printf("refused link %s -> %q: it points outside the drive (-symlinks=all allows it)", p, target)
-		return nil, syscall.EPERM
-	}
 	var m *Meta
 	if n.f.j != nil {
 		if _, e := n.f.lookup(p); e == 0 {
