@@ -184,8 +184,9 @@ drive. Keys and usage are not rolled back. The answer:
 - **Undo.** Keep `undo`. A later `restore?t=` between the restore's target and the restore itself goes
   to the restored state, not to what was rolled away; only the bookmark brings that back.
 - The drive restarts to apply a restore, so requests in flight fail once and should be retried. A drive
-  less than about a minute old has no history to restore yet (`500 EIO`). A `t` more than 30 days ago or
-  a malformed bookmark is `400 EINVAL`.
+  less than about a minute old has no history to restore yet: `409 ETOONEW` ("this drive is too new to
+  restore yet; try again in a minute"). A `t` more than 30 days ago or before the drive existed, or a
+  malformed bookmark, is `400 EINVAL`.
 
 Clients: `remotessd restore --at 2026-12-01T09:30:00Z` (prints the `--undo` command),
 `remotessd restore --undo <bookmark>`; Python `d.restore(at=...)` and `d.restore(bookmark=undo)`; in the

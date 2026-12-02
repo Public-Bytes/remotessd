@@ -1376,7 +1376,13 @@ export class RemotessdDrive extends DurableObject {
       const undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
       setTimeout(() => { try { this.ctx.abort("restore"); } catch {} }, 50);
       return { status: 200, bookmark, undo, ...found };
-    } catch (e) { return err(/invalid|bookmark/i.test(String(e)) ? 400 : 500, /invalid|bookmark/i.test(String(e)) ? "EINVAL" : "EIO", { error: String(e).slice(0, 300) }); }
+    } catch (e) {
+      // Cloudflare keeps no restore history for a Durable Object's first minute or so.
+      if (/no history/i.test(String(e))) return err(409, "ETOONEW", { error: "this drive is too new to restore yet; try again in a minute" });
+      if (/before this database existed/i.test(String(e))) return err(400, "EINVAL", { error: "the drive did not exist yet at that time" });
+      const bad = /invalid|bookmark/i.test(String(e));
+      return err(bad ? 400 : 500, bad ? "EINVAL" : "EIO", { error: String(e).slice(0, 300) });
+    }
   }
 }
 

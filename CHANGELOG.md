@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- A whole-drive restore on a drive less than about a minute old answers `409 ETOONEW` ("this drive is too
+  new to restore yet; try again in a minute") instead of `500`, and a time before the drive existed is
+  `400 EINVAL`.
+- CLI: server errors from `restore` (and other commands without a path) are labelled with the command
+  instead of `undefined`.
+
 ## 0.2.3
 
 The CLI is at 0.2.3 and the Python SDK at 0.2.2.
