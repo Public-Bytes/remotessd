@@ -1,0 +1,20 @@
+// remoteSSD uptime monitor (docs/operations.md, "Uptime monitor"). Cron only: no route, no workers.dev address.
+// Deploy:  npx wrangler deploy
+//          npx wrangler secret put ALERT_EMAIL      # where down/up emails go
+// EMAIL_FROM must be on a domain with Cloudflare Email Sending enabled (the same one the app sends from).
+{
+  "name": "remotessd-uptime",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["*/2 * * * *"] },
+  "vars": {
+    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com/__health\",\"body\":\"\\\"ok\\\":true\"},{\"name\":\"MCP server\",\"url\":\"https://mcp.remotessd.com/mcp\",\"status\":401,\"body\":\"missing_credentials\"},{\"name\":\"Website\",\"url\":\"https://remotessd.com/\",\"body\":\"remoteSSD\"},{\"name\":\"Status page\",\"url\":\"https://status.remotessd.com/api\",\"body\":\"\\\"services\\\"\"}]",
+    "FAIL_RUNS": "2",
+    "EMAIL_FROM": "remoteSSD uptime <alerts@remotessd.com>"
+  },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["alerts@remotessd.com"] }],
+  "durable_objects": { "bindings": [{ "name": "STATE", "class_name": "UptimeState" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UptimeState"] }]
+}

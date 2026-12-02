@@ -1,11 +1,13 @@
 # Production launch checklist
 
-The production stack is two Workers and their storage, all deployed by `scripts/deploy.sh`:
+The production stack is two Workers and their storage, deployed by `scripts/deploy.sh`, plus the status page and the uptime monitor, each deployed from its own folder:
 
 | Piece | Production name | Address |
 | --- | --- | --- |
 | App Worker (web app, account API, drives, server-side clone, `/releases`, `/install.sh`, `/join.txt`) | `remotessd-drive` | `https://app.remotessd.com` |
 | MCP Worker (MCP over HTTP, OAuth) | `remotessd-mcp` | `https://mcp.remotessd.com/mcp` |
+| Status page Worker (`status/`) | `remotessd-status` | `https://status.remotessd.com` |
+| Uptime monitor Worker (`uptime/`, cron every 2 minutes, emails `ALERT_EMAIL`) | `remotessd-uptime` | none (cron only) |
 | D1 database (accounts, sign-in links, billing, agent sign-ups) | `remotessd-db` | |
 | R2 bucket (file chunks) | `remotessd-chunks` | |
 | R2 bucket (release files under `releases/`, bound as `RELEASES` and served at `/releases/` and `/install.sh`) | `remotessd-releases` | |
@@ -121,8 +123,12 @@ the script replaces the endpoint so Stripe issues a new secret.
        curl -fsS -X POST -H "x-admin-key: $ADMIN_KEY" -H 'content-type: application/json' -d '{"send":false}' \
          https://app.remotessd.com/api/admin/alerts/check
 
-3. **(owner)** Turn on the Cloudflare usage-based billing notifications and an external uptime monitor
-   on `/__health` (operations.md, "Cloudflare dashboard notifications to turn on").
+3. Deploy the uptime monitor and set where its emails go (operations.md, "Uptime monitor"):
+
+       (cd uptime && npx wrangler deploy && npx wrangler secret put ALERT_EMAIL)
+
+   **(owner)** Turn on the Cloudflare usage-based billing notifications (operations.md, "Cloudflare
+   dashboard notifications to turn on"); they need a login or token with Notifications access.
 4. Deploy the status page: `cd status && npx wrangler deploy`. `TARGETS` in `status/wrangler.jsonc`
    probes `https://app.remotessd.com/__health`; change it there if the app lives elsewhere.
 5. Backups: check the chunk bucket has no expiring lifecycle rule, and schedule the daily D1 export:
@@ -138,14 +144,20 @@ the script replaces the endpoint so Stripe issues a new secret.
 Requests blocked in front of the Worker are not billed. In the Cloudflare dashboard, zone
 remotessd.com, Security, WAF, Rate limiting rules, create:
 
-- **Name:** remotessd app flood
-- **If incoming requests match:** `(http.host in {"app.remotessd.com" "mcp.remotessd.com"} and (starts_with(http.request.uri.path, "/d/") or starts_with(http.request.uri.path, "/api/") or starts_with(http.request.uri.path, "/mcp")))`
+- **Name:** remotessd api flood
+- **If incoming requests match:** `(starts_with(http.request.uri.path, "/d/") or starts_with(http.request.uri.path, "/api/") or starts_with(http.request.uri.path, "/mcp"))`
 - **With the same characteristics:** IP
-- **When rate exceeds:** 600 requests per 10 seconds
+- **When rate exceeds:** 10,000 requests per 10 seconds
 - **Then:** Block, for 10 seconds
 
-The Free plan allows one such rule with a 10-second period, which is why both hosts share it. Then
-check that normal use still passes: `scripts/smoke.sh` as in step 3.
+The Free plan allows one such rule, a 10-second period and a 10-second block, and only the URI path in
+the expression (not the host), so the rule matches the API paths on every host of the zone; the website
+has no pages under them. The limit is sized from the clients, which burst (operations.md, "Rate limiting
+at the edge"): no real client comes near it. Then check that normal use still passes:
+
+    curl -fsS https://app.remotessd.com/__health
+    curl -s -o /dev/null -w '%{http_code}\n' https://mcp.remotessd.com/mcp     # 401: the MCP server answers
+    APP_URL=https://app.remotessd.com MCP_URL=https://mcp.remotessd.com BILLING=1 scripts/smoke.sh
 
 ## 5. Turnstile (owner, when sign-up spam appears)
 
