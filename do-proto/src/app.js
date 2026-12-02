@@ -200,6 +200,17 @@ async function hashedAsset(req, env) {
   return new Response("not found\n", { status: 404, headers: { "content-type": "text/plain", "cache-control": "no-store" } });
 }
 
+// Drive answers are served from the web app's origin, where the session key lives. A file read in a browser
+// (a download link, or any ?key= URL someone is sent) must never run as a page there: no type sniffing,
+// file bytes as octet-stream, and a sandbox CSP so not even an HTML or SVG file gets scripts or the origin.
+function harden(res) {
+  const h = new Headers(res.headers);
+  if (!h.has("content-type")) h.set("content-type", "application/octet-stream");
+  h.set("x-content-type-options", "nosniff");
+  h.set("content-security-policy", "default-src 'none'; sandbox; frame-ancestors 'none'");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
 export default {
   async fetch(req, env, ctx) {
     let u = new URL(req.url);
@@ -294,8 +305,8 @@ export default {
       const h = new Headers(res.headers);
       h.set("content-disposition", `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`);
       h.set("content-type", "application/octet-stream"); h.set("cache-control", "no-store"); h.set("referrer-policy", "no-referrer");
-      return new Response(res.body, { status: res.status, headers: h });
+      return harden(new Response(res.body, { status: res.status, headers: h }));
     }
-    return res;
+    return res.status === 101 ? res : harden(res);
   },
 };
