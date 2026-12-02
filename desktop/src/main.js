@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const keyStore = require("./key-store");
 const { Mount } = require("./mount");
+const { verifyFeed, RELEASE_KEY } = require("./update-check");
 
 const env = process.env;
 const userData = app.getPath("userData");
@@ -22,7 +23,9 @@ function parseOrigin(s) {
   return u.origin;
 }
 const ORIGIN = parseOrigin(env.REMOTESSD_APP_ORIGIN || settings.origin || "https://app.remotessd.com");
-const RELEASES = (env.REMOTESSD_RELEASES || settings.releases || "https://app.remotessd.com/releases").replace(/\/+$/, "");
+const RELEASES_URL = env.REMOTESSD_RELEASES || settings.releases || "https://app.remotessd.com/releases";
+parseOrigin(RELEASES_URL); // https only, like the window's origin
+const RELEASES = RELEASES_URL.replace(/\/+$/, "");
 const MOUNT_DIR = path.resolve(env.REMOTESSD_MOUNT_DIR || settings.mountDir || path.join(os.homedir(), "remoteSSD"));
 const UA_TOKEN = `remoteSSD-Desktop/${app.getVersion()}`;
 const TEST = env.REMOTESSD_DESKTOP_TEST === "1";
@@ -283,7 +286,9 @@ const updater = {
     if (!app.isPackaged || env.REMOTESSD_NO_UPDATES === "1") return;
     try {
       const { autoUpdater } = require("electron-updater");
-      autoUpdater.setFeedURL({ provider: "generic", url: `${RELEASES}/desktop/${MAC ? "mac" : "linux"}` });
+      // One range per request: the release host caps the ranges it serves in one request.
+      autoUpdater.setFeedURL({ provider: "generic", url: this.feedBase(), useMultipleRangeRequest: false });
+      autoUpdater.autoDownload = false; // downloaded only after the feed's signature checks out (check below)
       autoUpdater.logger = { info: log, warn: log, error: log, debug: () => {} };
       autoUpdater.on("update-downloaded", (i) => { log(`update ${i.version} downloaded; installs on quit`); });
       this.au = autoUpdater;
@@ -296,9 +301,28 @@ const updater = {
     try {
       const r = await this.au.checkForUpdates();
       if (manual && (!r || !r.isUpdateAvailable)) dialog.showMessageBox({ message: `remoteSSD ${app.getVersion()} is the newest version.` });
+      if (r?.isUpdateAvailable) {
+        await this.verifyFeed(r.updateInfo);
+        await this.au.downloadUpdate();
+      }
     } catch (e) { log("update check:", e.message); if (manual) dialog.showMessageBox({ type: "warning", message: "Couldn't check for updates", detail: e.message }); }
   },
 };
+
+Object.assign(updater, {
+  feedBase: () => `${RELEASES}/desktop/${MAC ? "mac" : "linux"}`,
+  feedName: () => MAC ? "latest-mac.yml" : process.arch === "arm64" ? "latest-linux-arm64.yml" : "latest-linux.yml",
+  // Reads the signed feed; throws unless the update electron-updater found is the one it lists.
+  async verifyFeed(info) {
+    const name = this.feedName(), get = async (u) => {
+      const r = await net.fetch(u, { cache: "no-store" });
+      if (!r.ok || new URL(r.url).protocol !== new URL(RELEASES).protocol) throw new Error(`${u}: HTTP ${r.status}`);
+      return Buffer.from(await r.arrayBuffer());
+    };
+    const [feed, sig] = await Promise.all([get(`${this.feedBase()}/${name}`), get(`${this.feedBase()}/${name}.sig`)]);
+    verifyFeed({ feed, sig, rel: `desktop/${MAC ? "mac" : "linux"}/${name}`, info, key: env.REMOTESSD_RELEASE_KEY || RELEASE_KEY });
+  },
+});
 
 // ---------- quit: warn while uploads are pending, then unmount ----------
 app.on("before-quit", async (e) => {

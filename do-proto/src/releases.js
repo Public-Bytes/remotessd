@@ -1,6 +1,8 @@
 // Release files for the native clients, served from R2:
 //   GET /releases/<path>  ->  object "<RELEASES_PREFIX><path>" in the RELEASES bucket (prefix default "releases/")
 //   GET /install.sh       ->  "<RELEASES_PREFIX>install.sh"
+// In production RELEASES is a bucket of its own; it may also be the chunk bucket, so nothing outside the
+// prefix is ever served, and an empty prefix (or one not ending in "/") serves nothing at all.
 // Layout: install.sh, mount/latest, mount/<version>/{remotessd-mount-linux-<arch>,SHA256SUMS},
 // desktop/linux/{latest-linux.yml,<AppImage and .deb files>}. Upload with release/publish.sh.
 // Versioned files never change, so they are cached for a long time; "latest" pointers and feeds briefly.
@@ -8,11 +10,13 @@ const TYPES = { sh: "text/x-shellscript; charset=utf-8", yml: "text/yaml; charse
   txt: "text/plain; charset=utf-8", deb: "application/vnd.debian.binary-package", AppImage: "application/octet-stream" };
 
 export async function releases(req, env, u) {
-  const bucket = env.RELEASES;
-  const rel = u.pathname === "/install.sh" ? "install.sh" : decodeURIComponent(u.pathname.slice("/releases/".length));
+  const bucket = env.RELEASES, prefix = env.RELEASES_PREFIX ?? "releases/";
+  let rel;
+  try { rel = u.pathname === "/install.sh" ? "install.sh" : decodeURIComponent(u.pathname.slice("/releases/".length)); } catch { rel = ""; }
   if (req.method !== "GET" && req.method !== "HEAD") return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
-  if (!bucket || !rel || rel.split("/").some((s) => s === "" || s === "." || s === "..")) return new Response("not found\n", { status: 404 });
-  const key = (env.RELEASES_PREFIX ?? "releases/") + rel;
+  if (!bucket || !prefix || !prefix.endsWith("/") || !rel || /[\\\x00-\x1f]/.test(rel) || rel.split("/").some((s) => s === "" || s === "." || s === ".."))
+    return new Response("not found\n", { status: 404 });
+  const key = prefix + rel;
   const ranges = req.method === "GET" && /^bytes=(\d*-\d*)(,\s*\d*-\d*)+$/.test(req.headers.get("range") || "") ? req.headers.get("range") : null;
   if (ranges) return multiRange(bucket, key, rel, ranges);
   if (rel === "install.sh" && req.method === "GET") return installScript(bucket, key, u);
@@ -34,8 +38,8 @@ export async function releases(req, env, u) {
   return new Response(obj.body, { headers: h });
 }
 
-const typeOf = (rel) => /(^|\/)(latest|SHA256SUMS)$/.test(rel) ? TYPES.txt : TYPES[rel.split(".").pop()] || "application/octet-stream";
-const cacheOf = (rel) => rel === "install.sh" || /(^|\/)latest$/.test(rel) || /latest[^/]*\.(yml|json)$/.test(rel)
+const typeOf = (rel) => /(^|\/)(latest|SHA256SUMS)$/.test(rel) || rel.endsWith(".sig") ? TYPES.txt : TYPES[rel.split(".").pop()] || "application/octet-stream";
+const cacheOf = (rel) => rel === "install.sh" || /(^|\/)latest$/.test(rel) || /latest[^/]*\.(yml|json)(\.sig)?$/.test(rel)
   ? "public, max-age=60" : "public, max-age=31536000, immutable";
 
 // install.sh downloads from the production release host unless told otherwise. Served by another
@@ -49,8 +53,10 @@ async function installScript(bucket, key, u) {
   return new Response(text, { headers: { "content-type": TYPES.sh, "cache-control": cacheOf("install.sh"), "access-control-allow-origin": "*" } });
 }
 
-// Several ranges in one request (multipart/byteranges). The desktop app's updater asks for the changed
-// blocks of a new AppImage this way, so an update downloads only what changed. Each part is one R2 read.
+// Several ranges in one request (multipart/byteranges), at most MAX_RANGES: each part is one R2 read, so
+// an unbounded list would turn one request into thousands of reads. The desktop app's updater asks for
+// one range per request (useMultipleRangeRequest: false).
+const MAX_RANGES = 16;
 async function multiRange(bucket, key, rel, header) {
   const head = await bucket.head(key);
   if (!head) return new Response("not found\n", { status: 404 });
@@ -63,7 +69,7 @@ async function multiRange(bucket, key, rel, header) {
     if (start <= end) parts.push([start, end]);
   }
   if (!parts.length) return new Response(null, { status: 416, headers: { "content-range": `bytes */${size}` } });
-  if (parts.length > 1000) return new Response("too many ranges\n", { status: 400 });
+  if (parts.length > MAX_RANGES) return new Response(`too many ranges (at most ${MAX_RANGES})\n`, { status: 400 });
   const boundary = "rssd" + crypto.randomUUID().replace(/-/g, "");
   const enc = new TextEncoder(), type = head.httpMetadata?.contentType || typeOf(rel);
   const { readable, writable } = new TransformStream();

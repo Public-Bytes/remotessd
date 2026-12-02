@@ -22,22 +22,33 @@ mount/latest                                   newest version, e.g. "0.1.0"
 mount/<version>/remotessd-mount-linux-amd64
 mount/<version>/remotessd-mount-linux-arm64
 mount/<version>/SHA256SUMS
+mount/<version>/SHA256SUMS.sig                 its signature (see "Release signing" below)
 desktop/linux/latest-linux.yml                 electron-updater feed (generic provider)
+desktop/linux/latest-linux.yml.sig             its signature
 desktop/linux/remoteSSD-<version>-x86_64.AppImage
 desktop/linux/remoteSSD-<version>-amd64.deb    (and the arm64 builds)
 desktop/mac/latest-mac.yml                     electron-updater feed for macOS
+desktop/mac/latest-mac.yml.sig                 its signature
 desktop/mac/remoteSSD-<version>-universal.zip  what the updater downloads
 desktop/mac/remoteSSD-<version>-universal.dmg  what people download and open
 ```
 
-Any static file host works. The drive Worker can serve it from R2: requests to `/releases/<path>` and
-`/install.sh` are answered from objects named `<RELEASES_PREFIX><path>` in the bucket bound as
-`RELEASES` (`do-proto/src/releases.js`). `RELEASES_PREFIX` defaults to `releases/`; the bundled
-wrangler configs bind `RELEASES` to the chunk bucket, so the files sit under `releases/` next to the
-chunks. Versioned files are served with a one-year immutable cache, `latest` pointers, `install.sh`
-and the update feed with a one-minute cache. Range requests are supported, including several ranges in
-one request (`multipart/byteranges`), which the AppImage updater uses to download only the blocks that
-changed between versions.
+Any static file host works, and every client requires `https://` (plain `http://` is accepted only for
+`127.0.0.1` and `localhost`, for local tests). The drive Worker can serve it from R2: requests to
+`/releases/<path>` and `/install.sh` are answered from objects named `<RELEASES_PREFIX><path>` in the
+bucket bound as `RELEASES` (`do-proto/src/releases.js`).
+
+- **Production setup:** `RELEASES` is a bucket of its own (`remotessd-releases` in `wrangler.jsonc`),
+  holding nothing but release files. The development config binds it to the test chunk bucket.
+- `RELEASES_PREFIX` defaults to `releases/`. It must be non-empty and end in `/`; otherwise the route
+  serves nothing. Nothing outside the prefix is ever served, and paths with `.`, `..`, empty segments,
+  backslashes or control characters are refused, so even a bucket shared with chunks exposes only the
+  release files.
+- Versioned files are served with a one-year immutable cache; `latest` pointers, `install.sh`, the update
+  feeds and their signatures with a one-minute cache.
+- Range requests are supported, including up to 16 ranges in one request (`multipart/byteranges`); more
+  are refused with 400, since each range is one R2 read. The desktop app's updater asks for one range
+  per request when it downloads only the blocks that changed between versions.
 
 To serve `install.sh` at `https://remotessd.com/install.sh`, have the website return the same file as
 `<release base>/install.sh` (copy it at deploy time or proxy that one path).
@@ -48,6 +59,7 @@ To serve `install.sh` at `https://remotessd.com/install.sh`, have the website re
 release/build.sh 0.1.0                        # into dist/releases
 (cd desktop && npm ci && sh scripts/prepare-mount.sh && npm run dist:x64 && npm run dist:arm64)
 mkdir -p dist/releases/desktop/linux && cp desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/latest-linux*.yml dist/releases/desktop/linux/
+RELEASE_SIGNING_KEY=/path/to/release-signing.key node release/sign.mjs sign dist/releases
 (cd do-proto && ../release/publish.sh ../dist/releases <bucket>)
 ```
 
@@ -55,9 +67,54 @@ mkdir -p dist/releases/desktop/linux && cp desktop/dist/*.AppImage desktop/dist/
   `-trimpath`, `-buildvcs=false` and an empty build id, and stamps the version
   (`remotessd-mount -version`). The same source and Go version produce byte-identical binaries, so anyone
   can rebuild a release and compare it with `SHA256SUMS`.
-- `release/publish.sh` uploads a release folder with wrangler. Versioned files go first and the
-  pointers (`mount/latest`, `latest-linux.yml`, `install.sh`) last, so a client never sees a pointer to
-  files that aren't there yet.
+- `release/sign.mjs sign` signs every `mount/<version>/SHA256SUMS` and `desktop/*/latest*.yml` in the
+  folder (`build.sh` does it for `SHA256SUMS` when `RELEASE_SIGNING_KEY` is set).
+- `release/publish.sh` uploads a release folder with wrangler, and refuses one whose sums and feeds
+  aren't all signed by the key in `release/release-key.pub`. Versioned files go first and the pointers
+  (`mount/latest`, the feeds, `install.sh`) last, so a client never sees a pointer to files that aren't
+  there yet; each feed's signature goes up just before the feed.
+
+## Release signing
+
+`SHA256SUMS` and the update feeds are signed with an ed25519 key. `<file>.sig` holds the base64 signature
+of the text `remotessd-release <path>\n` followed by the file, where `<path>` is the file's path under the
+release base (`mount/0.1.0/SHA256SUMS`, `desktop/linux/latest-linux.yml`). Naming the path binds a file
+to its version and platform: an older release's signed sums can't be served as a newer version's.
+
+The public key (base64 SPKI) is in `release/release-key.pub` and built into each client, which checks
+the signature before trusting anything the file says:
+
+| Client | Where the key is | What it checks |
+| --- | --- | --- |
+| `install.sh` | `RELEASE_KEY` | `SHA256SUMS.sig`, with OpenSSL 3 (`openssl pkeyutl`) or, if the system's `openssl` can't do ed25519, Node.js; with neither it stops and says what to install |
+| CLI (`remotessd mount`) | `RELEASE_KEY` in `cli/remotessd.mjs` | `SHA256SUMS.sig`, before installing the binary |
+| Desktop app | `desktop/src/update-check.js` | the feed's `.sig`; the update electron-updater found (version and sha512 hashes, which it checks the download against) must be the one in the signed feed, or nothing is downloaded |
+
+`release/build.sh` stops if any of the three copies differs from `release/release-key.pub`.
+`REMOTESSD_RELEASE_KEY` replaces the built-in key in all three, for tests against a test release host.
+macOS's own `openssl` (LibreSSL) has no ed25519, which doesn't matter: `install.sh` is for Linux, and
+the Mac app checks signatures with Node's crypto.
+
+`release/test-release.sh` checks all of it locally with a throwaway key: signing, `publish.sh`'s
+refusals, and `install.sh` and the CLI against a test host on 127.0.0.1 serving a good release, a
+release signed by another key, a replaced binary with matching but unsigned sums, an older release's
+sums under a newer version, and a plain-http host. `do-proto/test-releases.mjs` checks the release
+route (prefix, path checks, range limit) and `desktop/test/update-check.mjs` the app's feed check.
+
+### Launch step: the production signing key
+
+The key in the repository today is a pre-launch key. Before the first public release:
+
+1. On an offline machine (or in the CI secret store's own tooling), create the key:
+   `node release/sign.mjs keygen release-signing.key`. It prints the public key.
+2. Keep `release-signing.key` only in the CI secret store (as `RELEASE_SIGNING_KEY` file content) and an
+   offline backup. Never commit it; `*.key` is in `.gitignore`.
+3. Put the printed public key in `release/release-key.pub`, `RELEASE_KEY` in `release/install.sh` and
+   `cli/remotessd.mjs`, and `RELEASE_KEY` in `desktop/src/update-check.js`, then build, sign and
+   publish. Clients built with the pre-launch key will refuse releases signed with the new one, so this
+   has to happen before any client is shipped.
+4. To replace a key later, ship a client release that carries both keys (accepting either) and signed
+   with the old one, wait until clients have updated, then sign with the new key only.
 
 ## install.sh
 
@@ -66,8 +123,9 @@ curl -fsSL https://remotessd.com/install.sh | sh
 ```
 
 It detects the architecture (x86_64 or aarch64), downloads the newest `remotessd-mount` (or
-`REMOTESSD_VERSION`), checks it against `SHA256SUMS`, and installs it in `REMOTESSD_INSTALL_DIR`
-(default `/usr/local/bin` as root, `~/.local/bin` otherwise). A checksum mismatch installs nothing. It
+`REMOTESSD_VERSION`) over https, checks the signature of `SHA256SUMS` and the binary against it, and
+installs it in `REMOTESSD_INSTALL_DIR` (default `/usr/local/bin` as root, `~/.local/bin` otherwise). A
+bad signature or a checksum mismatch installs nothing. It
 then checks for `fusermount3` and `/dev/fuse` and, if either is missing, says how to install FUSE 3 with
 the system's package manager.
 
@@ -89,7 +147,7 @@ apps can wrap the same web app with Capacitor (see "Web app and native shells" i
   on the app's origin and only for `https:`, `http:` and `mailto:` URLs.
 - The window shows exactly one origin (default `https://app.remotessd.com`; set `REMOTESSD_APP_ORIGIN`
   or `"origin"` in `settings.json`). Navigation to any other origin, new windows and downloads go to
-  the system browser. Web views are blocked, and permission requests are denied.
+  the system browser; a redirect to any other origin is stopped, and one to a `file:` URL is dropped. Web views are blocked, and permission requests are denied.
 - The user agent ends in `remoteSSD-Desktop/<version>`, which the web app uses to detect the shell.
 - Before loading the origin, the app calls `GET /api/mobile/compatibility`; if the service can't be
   reached it shows an offline page and tries again.
@@ -139,7 +197,8 @@ the journal and resume at the next start.
 
 `npm run dist:x64` / `dist:arm64` build an AppImage and a `.deb` with electron-builder (the `.deb`
 depends on `fuse3`). Run `scripts/prepare-mount.sh` first to copy the mount binaries into `bin/`.
-The AppImage updates itself with electron-updater from `<release base>/desktop/linux/latest-linux.yml`.
+The AppImage updates itself with electron-updater from `<release base>/desktop/linux/latest-linux.yml`,
+after checking the feed's signature (see "Release signing").
 Linux builds are not code-signed.
 
 ### macOS
@@ -154,7 +213,8 @@ The Mac app is one universal (Apple silicon and Intel) `remoteSSD.app` with `rem
 - "Start at login" adds the app to Login Items (System Settings, General, Login Items); started at
   login, it opens with its window hidden.
 - The cache folder is `~/Library/Caches/remotessd/mount-<drive>`, the mount folder `~/remoteSSD`.
-- Updates: electron-updater reads `<release base>/desktop/mac/latest-mac.yml` and installs the zip.
+- Updates: electron-updater reads `<release base>/desktop/mac/latest-mac.yml`, checked against its
+  signature, and installs the zip.
 
 Build on a Mac with Go, Node and Xcode's command line tools:
 

@@ -8,12 +8,22 @@
 #   REMOTESSD_VERSION      version to install (default: the newest)
 #   REMOTESSD_INSTALL_DIR  where to put the binary (default /usr/local/bin as root, else ~/.local/bin)
 #
-# The download is checked against the release's SHA256SUMS before it is installed.
+# The release's SHA256SUMS must carry a valid signature by the release key below (checked with OpenSSL 3,
+# or Node.js if OpenSSL can't), and the download must match it, before anything is installed.
 set -eu
+
+# Public half of the release signing key (ed25519, base64 SPKI); the same key is in release/release-key.pub.
+RELEASE_KEY=MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=
 
 main() {
   base=${REMOTESSD_RELEASES:-https://app.remotessd.com/releases}
   base=${base%/}
+  # Plain http only to this computer (a local test host); everything else must be https.
+  case $base in
+    https://*) proto='=https' ;;
+    http://127.0.0.1[:/]* | http://localhost[:/]* | http://127.0.0.1 | http://localhost) proto='=http' ;;
+    *) fail "REMOTESSD_RELEASES must be an https:// URL" ;;
+  esac
 
   [ "$(uname -s)" = Linux ] || fail "remotessd-mount runs on Linux; on a Mac, use the remoteSSD desktop app"
   case $(uname -m) in
@@ -23,9 +33,13 @@ main() {
   esac
 
   if command -v curl >/dev/null 2>&1; then
-    get() { curl -fsSL --retry 2 -o "$2" "$1"; }
+    get() { curl -fsSL --retry 2 --proto "$proto" --proto-redir "$proto" -o "$2" "$1"; }
   elif command -v wget >/dev/null 2>&1; then
-    get() { wget -q -O "$2" "$1"; }
+    if [ "$proto" = '=https' ]; then
+      get() { wget -q --https-only -O "$2" "$1"; }
+    else
+      get() { wget -q -O "$2" "$1"; }
+    fi
   else
     fail "needs curl or wget"
   fi
@@ -53,6 +67,9 @@ main() {
   say "downloading remotessd-mount $version ($arch) from $base"
   get "$base/mount/$version/$file" "$tmp/$file" || fail "download of $base/mount/$version/$file failed"
   get "$base/mount/$version/SHA256SUMS" "$tmp/SHA256SUMS" || fail "download of SHA256SUMS failed"
+  get "$base/mount/$version/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || fail "download of SHA256SUMS.sig failed"
+  { printf 'remotessd-release mount/%s/SHA256SUMS\n' "$version"; cat "$tmp/SHA256SUMS"; } > "$tmp/signed"
+  verify_sig "$tmp/signed" "$tmp/SHA256SUMS.sig" || fail "SHA256SUMS for $version is not signed by the remoteSSD release key; not installed"
   want=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
   [ -n "$want" ] || fail "SHA256SUMS has no entry for $file"
   got=$(sum "$tmp/$file")
@@ -78,6 +95,23 @@ main() {
   say ""
   say "next: sign in and mount your drive with the remotessd command-line tool:"
   say "  npm install -g remotessd && remotessd login && remotessd mount"
+}
+
+# verify_sig <file> <base64 signature file>: checks an ed25519 signature by RELEASE_KEY.
+verify_sig() {
+  key=${REMOTESSD_RELEASE_KEY:-$RELEASE_KEY}
+  if command -v openssl >/dev/null 2>&1 && openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$key" > "$tmp/release-key.pem"
+    openssl base64 -d -A -in "$2" -out "$tmp/sig.bin" 2>/dev/null || return 1
+    openssl pkeyutl -verify -pubin -inkey "$tmp/release-key.pem" -rawin -in "$1" -sigfile "$tmp/sig.bin" >/dev/null 2>&1
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'const c = require("crypto"), f = require("fs"), [, d, s, k] = process.argv;
+      const ok = c.verify(null, f.readFileSync(d), { key: Buffer.from(k, "base64"), format: "der", type: "spki" },
+        Buffer.from(f.readFileSync(s, "utf8").trim(), "base64"));
+      process.exit(ok ? 0 : 1);' "$1" "$2" "$key"
+  else
+    fail "checking the release signature needs OpenSSL 3 (the openssl package) or Node.js; install one and run this again"
+  fi
 }
 
 check_fuse() {

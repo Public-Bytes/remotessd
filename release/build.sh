@@ -5,6 +5,7 @@
 #   <out>/mount/latest                       the newest version, e.g. "0.1.0"
 #   <out>/mount/<version>/remotessd-mount-linux-<arch>
 #   <out>/mount/<version>/SHA256SUMS
+#   <out>/mount/<version>/SHA256SUMS.sig       with RELEASE_SIGNING_KEY set (see release/sign.mjs)
 # usage: release/build.sh <version> [out]   (out defaults to ./dist/releases)
 #
 # The build is reproducible: pure Go (CGO off), -trimpath, no VCS stamp and an empty build id, so the
@@ -25,5 +26,15 @@ done
 (cd "$DIR" && sha256sum remotessd-mount-linux-* > SHA256SUMS)
 printf '%s\n' "$VERSION" > "$OUT/mount/latest"
 cp "$ROOT/release/install.sh" "$OUT/install.sh"
+# Every client carries the same public key; a release signed for one must verify in all of them.
+KEY=$(tr -d ' \n' < "$ROOT/release/release-key.pub")
+for f in release/install.sh cli/remotessd.mjs desktop/src/update-check.js; do
+  grep -qF "$KEY" "$ROOT/$f" || { echo "$f does not carry the key in release/release-key.pub" >&2; exit 1; }
+done
+if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+  node "$ROOT/release/sign.mjs" sign "$OUT"
+else
+  echo "RELEASE_SIGNING_KEY not set: SHA256SUMS is unsigned; sign the folder with release/sign.mjs before publishing" >&2
+fi
 cat "$DIR/SHA256SUMS"
 echo "release files in $OUT"

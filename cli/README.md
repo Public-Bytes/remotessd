@@ -61,7 +61,8 @@ remotessd mount --disable       # stop mounting at login
 
 `mount` runs `remotessd-mount`, the native FUSE client, with the saved login. If it isn't on `PATH`
 (or named by `REMOTESSD_MOUNT_BIN`), it is downloaded from `REMOTESSD_RELEASES` (default
-`https://app.remotessd.com/releases`), checked against the release's `SHA256SUMS` and installed in
+`https://app.remotessd.com/releases`; https only), checked against the release's `SHA256SUMS`, which must
+carry a valid signature by the remoteSSD release key built into the CLI, and installed in
 `REMOTESSD_INSTALL_DIR` (default `~/.local/bin`, or `/usr/local/bin` as root). FUSE 3 must be installed
 (`sudo apt-get install fuse3`). The cache and journal live in `~/.cache/remotessd/mount-<drive>`, and the
 log next to them. `--enable` writes `~/.config/systemd/user/remotessd-mount.service`; stopping or

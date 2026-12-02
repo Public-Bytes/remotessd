@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Checks release signing end to end on this machine, with a throwaway key: sign.mjs, publish.sh's
+# refusal of unsigned folders, and the signature and https checks in install.sh and in the CLI's
+# download of remotessd-mount. Needs node, python3, openssl and curl; the CLI part also needs
+# fusermount3 and /dev/fuse (it is skipped without them). Nothing leaves 127.0.0.1.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d)
+SRV=
+trap '[ -n "$SRV" ] && kill $SRV 2>/dev/null; rm -rf "$T"' EXIT
+fails=0
+ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fails=$((fails + 1)); fi; }
+not() { if "$@"; then return 1; else return 0; fi; }
+
+PUB=$(node "$ROOT/release/sign.mjs" keygen "$T/test.key")
+export RELEASE_PUBLIC_KEY=$PUB RELEASE_SIGNING_KEY=$T/test.key
+
+# A release folder with stand-in binaries (shell scripts that answer -version and -status).
+R=$T/rel
+mk() {
+  local v=$1 d=$R/mount/$1
+  mkdir -p "$d"
+  for a in amd64 arm64; do printf '#!/bin/sh\necho "remotessd-mount %s $*"\n' "$v" > "$d/remotessd-mount-linux-$a"; done
+  (cd "$d" && sha256sum remotessd-mount-linux-* > SHA256SUMS)
+}
+mk 9.9.8; mk 9.9.9
+echo 9.9.9 > "$R/mount/latest"
+cp "$ROOT/release/install.sh" "$R/install.sh"
+mkdir -p "$R/desktop/linux"
+printf 'version: 9.9.9\nfiles:\n  - url: remoteSSD-9.9.9.AppImage\n    sha512: c2hhNTEy\n    size: 1\npath: remoteSSD-9.9.9.AppImage\nsha512: c2hhNTEy\n' > "$R/desktop/linux/latest-linux.yml"
+
+(unset RELEASE_PUBLIC_KEY; node "$ROOT/release/sign.mjs" sign "$R" >/dev/null 2>&1); ok $(( $? == 0 )) "sign refuses a key that doesn't match release/release-key.pub"
+node "$ROOT/release/sign.mjs" sign "$R" >/dev/null; ok $? "sign the release folder"
+node "$ROOT/release/sign.mjs" verify "$R" >/dev/null; ok $? "verify the signed folder"
+ok $([ -s "$R/mount/9.9.9/SHA256SUMS.sig" ] && [ -s "$R/desktop/linux/latest-linux.yml.sig" ]; echo $?) "SHA256SUMS and the feed have .sig files"
+
+node -e 'const { verifyFeed } = require(process.argv[1]), f = require("fs"), d = process.argv[2];
+  verifyFeed({ feed: f.readFileSync(d + "/latest-linux.yml"), sig: f.readFileSync(d + "/latest-linux.yml.sig"), rel: "desktop/linux/latest-linux.yml",
+    info: { version: "9.9.9", files: [{ sha512: "c2hhNTEy" }] }, key: process.argv[3] });' "$ROOT/desktop/src/update-check.js" "$R/desktop/linux" "$PUB"
+ok $? "the desktop app accepts the feed sign.mjs signed"
+cp -r "$R" "$T/unsigned"; rm "$T/unsigned/desktop/linux/latest-linux.yml.sig"
+WRANGLER=true bash "$ROOT/release/publish.sh" "$T/unsigned" bucket >/dev/null 2>&1; ok $(( $? == 0 )) "publish refuses a folder with an unsigned feed"
+WRANGLER=true bash "$ROOT/release/publish.sh" "$R" bucket "" >/dev/null 2>&1; ok $(( $? == 0 )) "publish refuses an empty prefix"
+out=$(WRANGLER=true bash "$ROOT/release/publish.sh" "$R" bucket 2>&1); ok $? "publish accepts the signed folder"
+ok $(echo "$out" | grep -A1 'latest-linux.yml.sig$' | tail -1 | grep -q 'latest-linux.yml$' && \
+  [ "$(echo "$out" | grep -n 'latest-linux.yml.sig$' | cut -d: -f1)" -gt "$(echo "$out" | grep -n 'remotessd-mount-linux' | tail -1 | cut -d: -f1)" ]; echo $?) \
+  "publish puts each feed's signature just before the feed, after the versioned files"
+
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$T/serve" >/dev/null 2>&1 &
+SRV=$!
+serve() { rm -rf "$T/serve"; cp -r "$1" "$T/serve"; }
+serve "$R"
+for _ in $(seq 50); do curl -s "http://127.0.0.1:$PORT/" >/dev/null && break; sleep 0.1; done
+BASE=http://127.0.0.1:$PORT
+
+inst() { rm -rf "$T/bin"; env "$@" REMOTESSD_RELEASES=$BASE REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1; }
+inst REMOTESSD_RELEASE_KEY=$PUB; ok $? "install.sh installs a signed release (openssl)"
+ok $([ "$("$T/bin/remotessd-mount" -version)" = "remotessd-mount 9.9.9 -version" ]; echo $?) "installed binary is the release's"
+mkdir -p "$T/fakessl"; printf '#!/bin/sh\necho "LibreSSL 3.3.6"\n' > "$T/fakessl/openssl"; chmod +x "$T/fakessl/openssl"
+inst REMOTESSD_RELEASE_KEY=$PUB PATH="$T/fakessl:$PATH"; ok $? "install.sh falls back to node when openssl has no ed25519"
+inst; ok $(( $? == 0 )) "install.sh refuses a release signed by another key (the built-in key)"
+grep -q "not signed by the remoteSSD release key" "$T/inst.log"; ok $? "the refusal says why"
+ok $([ ! -e "$T/bin/remotessd-mount" ]; echo $?) "nothing installed after a refusal"
+
+cp -r "$R" "$T/evil"; d=$T/evil/mount/9.9.9
+printf '#!/bin/sh\necho evil\n' > "$d/remotessd-mount-linux-amd64"; (cd "$d" && sha256sum remotessd-mount-linux-* > SHA256SUMS)
+serve "$T/evil"
+inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses a replaced binary with a matching but unsigned SHA256SUMS"
+cp -r "$R" "$T/old"; cp "$R/mount/9.9.8/"* "$T/old/mount/9.9.9/"
+serve "$T/old"
+inst REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "install.sh refuses an older release's signed sums served as a newer version"
+serve "$R"
+env REMOTESSD_RELEASES=http://example.com REMOTESSD_INSTALL_DIR=$T/bin sh "$ROOT/release/install.sh" > "$T/inst.log" 2>&1
+ok $(( $? == 0 )) "install.sh refuses a plain-http release host"
+grep -q "must be an https:// URL" "$T/inst.log"; ok $? "the refusal names https"
+
+if command -v fusermount3 >/dev/null && [ -e /dev/fuse ]; then
+  cli() { rm -rf "$T/bin"; env -u REMOTESSD_MOUNT_BIN HOME=$T/home XDG_CACHE_HOME=$T/home/.cache PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
+    REMOTESSD_KEY=rssd_test REMOTESSD_URL=https://example.com REMOTESSD_INSTALL_DIR=$T/bin "$@" node "$ROOT/cli/remotessd.mjs" mount --status > "$T/cli.log" 2>&1; }
+  cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; grep -q "remotessd-mount 9.9.9 -status" "$T/cli.log"; ok $? "CLI installs a signed release and runs it"
+  cli REMOTESSD_RELEASES=$BASE; ok $(( $? == 0 )) "CLI refuses a release signed by another key"
+  grep -q "not signed by the remoteSSD release key" "$T/cli.log" && [ ! -e "$T/bin/remotessd-mount" ]; ok $? "CLI says why and installs nothing"
+  serve "$T/evil"
+  cli REMOTESSD_RELEASES=$BASE REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "CLI refuses a replaced binary with an unsigned SHA256SUMS"
+  serve "$R"
+  cli REMOTESSD_RELEASES=http://example.com REMOTESSD_RELEASE_KEY=$PUB; ok $(( $? == 0 )) "CLI refuses a plain-http release host"
+  ls "$T/bin" 2>/dev/null | grep -q '\.new$'; ok $(( $? == 0 )) "CLI leaves no temporary file"
+else
+  echo "SKIP CLI checks (no FUSE here)"
+fi
+
+echo "$fails failed"
+[ "$fails" = 0 ]

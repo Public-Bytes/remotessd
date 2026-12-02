@@ -6,7 +6,7 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname, basename, resolve, delimiter } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const VERSION = "0.2.0";
@@ -15,6 +15,9 @@ const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one re
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
 const DEFAULT_RELEASES = "https://app.remotessd.com/releases";
+// Public half of the release signing key (ed25519, base64 SPKI; release/release-key.pub). SHA256SUMS is
+// trusted only with a valid signature by it (release/sign.mjs).
+const RELEASE_KEY = "MCowBQYDK2VwAyEANLaSxVqpRb8gvPq5hBovhhKP3bDvjjIAwh8NXlCJRTY=";
 
 const EXIT = { OK: 0, ERROR: 1, USAGE: 2, NOTFOUND: 3, CONFLICT: 4, AUTH: 5, NETWORK: 6, QUOTA: 7 };
 const HELP = `remotessd ${VERSION}: use a remoteSSD drive from scripts.
@@ -184,8 +187,9 @@ async function download(c, path, dest, sel = {}, st = null) {
     const r = await c.check(await c.call("read", { path, ...sel }), path);
     out(Buffer.from(await r.arrayBuffer())); return st;
   }
-  const tmp = dest === "-" ? null : join(dirname(dest), `.${basename(dest)}.remotessd-${process.pid}`);
-  const fh = tmp ? await open(tmp, "w") : null;
+  // A random name, created exclusively: a name another user could guess would let them plant a link there.
+  const tmp = dest === "-" ? null : join(dirname(dest), `.${basename(dest)}.remotessd-${randomBytes(8).toString("hex")}`);
+  const fh = tmp ? await open(tmp, "wx") : null;
   const n = Math.max(1, Math.ceil(st.size / CHUNK));
   const done = new Map(); let next = 0; // for stdout: write parts in order
   try {
@@ -477,9 +481,13 @@ async function mountBin() {
   const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
   if (!arch) throw new Fail(EXIT.ERROR, `no remotessd-mount build for ${process.arch}`);
   const base = (process.env.REMOTESSD_RELEASES || DEFAULT_RELEASES).replace(/\/+$/, "");
+  // https only (plain http just to this computer, for a local test host), redirects included.
+  const okUrl = (u) => { try { const x = new URL(u); return x.protocol === "https:" || (x.protocol === "http:" && ["127.0.0.1", "localhost"].includes(x.hostname)); } catch { return false; } };
+  if (!okUrl(base)) throw new Fail(EXIT.USAGE, `REMOTESSD_RELEASES must be an https:// URL`);
   const get = async (u) => {
     let r;
     try { r = await fetch(u); } catch (e) { throw new Fail(EXIT.NETWORK, `${u}: ${e.cause?.code || e.message}`); }
+    if (!okUrl(r.url)) throw new Fail(EXIT.NETWORK, `${u}: redirected to ${r.url}, which isn't https`);
     if (!r.ok) throw new Fail(EXIT.NETWORK, `${u}: HTTP ${r.status}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -487,15 +495,24 @@ async function mountBin() {
   if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Fail(EXIT.ERROR, `bad version "${version}" from ${base}`);
   const file = `remotessd-mount-linux-${arch}`;
   process.stderr.write(`installing remotessd-mount ${version} from ${base}\n`);
-  const [bin, sums] = await Promise.all([get(`${base}/mount/${version}/${file}`), get(`${base}/mount/${version}/SHA256SUMS`)]);
+  const [bin, sums, sig] = await Promise.all([get(`${base}/mount/${version}/${file}`), get(`${base}/mount/${version}/SHA256SUMS`),
+    get(`${base}/mount/${version}/SHA256SUMS.sig`)]);
+  let signed = false;
+  try {
+    signed = verifySig(null, Buffer.concat([Buffer.from(`remotessd-release mount/${version}/SHA256SUMS\n`), sums]),
+      { key: Buffer.from(process.env.REMOTESSD_RELEASE_KEY || RELEASE_KEY, "base64"), format: "der", type: "spki" },
+      Buffer.from(sig.toString().trim(), "base64"));
+  } catch {}
+  if (!signed) throw new Fail(EXIT.ERROR, `SHA256SUMS for ${version} is not signed by the remoteSSD release key; not installed`);
   const want = sums.toString().split("\n").map((l) => l.trim().split(/\s+\*?/)).find((x) => x[1] === file)?.[0];
   const got = createHash("sha256").update(bin).digest("hex");
   if (!want || want !== got) throw new Fail(EXIT.ERROR, `checksum mismatch for ${file}; not installed`);
   const dir = process.env.REMOTESSD_INSTALL_DIR || (process.getuid?.() === 0 ? "/usr/local/bin" : join(homedir(), ".local/bin"));
   mkdirSync(dir, { recursive: true });
   const dest = join(dir, "remotessd-mount");
-  writeFileSync(dest + ".new", bin, { mode: 0o755 });
-  renameSync(dest + ".new", dest);
+  const tmp = `${dest}.${randomBytes(8).toString("hex")}.new`;
+  writeFileSync(tmp, bin, { mode: 0o755, flag: "wx" });
+  renameSync(tmp, dest);
   process.stderr.write(`installed ${dest}\n`);
   return dest;
 }

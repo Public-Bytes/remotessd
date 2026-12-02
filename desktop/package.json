@@ -13,7 +13,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/mount.js",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/update-check.js && node test/update-check.mjs",
     "dist": "electron-builder --linux AppImage deb",
     "dist:x64": "electron-builder --linux AppImage deb --x64",
     "dist:arm64": "electron-builder --linux AppImage deb --arm64",
