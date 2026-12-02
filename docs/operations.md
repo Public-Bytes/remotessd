@@ -11,9 +11,11 @@ All admin endpoints take the `ADMIN_KEY` secret in the `x-admin-key` header. In 
 3. [Metrics](#metrics)
 4. [Alerts](#alerts)
 5. [Status page](#status-page)
-6. [Backups](#backups)
-7. [Runbook](#runbook)
-8. [Secrets and configuration](#secrets-and-configuration)
+6. [Uptime monitor](#uptime-monitor)
+7. [Rate limiting at the edge](#rate-limiting-at-the-edge)
+8. [Backups](#backups)
+9. [Runbook](#runbook)
+10. [Secrets and configuration](#secrets-and-configuration)
 
 ## Health check
 
@@ -24,7 +26,7 @@ All admin endpoints take the `ADMIN_KEY` secret in the `x-admin-key` header. In 
 503 {"ok":false}    D1 does not answer
 ```
 
-Point any uptime monitor at it, once a minute or less often. Each check is one Worker request and one D1 query, a few cents a month. The status page (below) also probes it.
+Point any uptime monitor at it, once a minute or less often. Each check is one Worker request and one D1 query, a few cents a month. The uptime monitor and the status page (below) both probe it.
 
 ## Logs
 
@@ -116,7 +118,20 @@ The in-app alerts watch what the app counts. Cloudflare's own notifications watc
 2. **Billing budget alerts**, where the account offers them (Manage Account → Billing): a monthly spend alert at, for example, 50% and 90% of the budget.
 3. **Worker errors:** in Workers & Pages → the Worker → Observability, check the error rate and set an alert where the account offers it. The in-app `error_rate` rule covers the same ground for the API and drives.
 4. **Stripe:** in the Stripe dashboard, Developers → Webhooks → the endpoint, make sure the account's email gets Stripe's notices about failing webhook deliveries.
-5. **An external uptime monitor** on `$APP/__health` (any provider), so an outage of the whole account or of Cloudflare's Workers runtime is still noticed.
+5. **Uptime:** the `uptime/` Worker (below) emails when an address stops answering. It runs on Cloudflare too, so for an outage of the whole account or of Cloudflare's Workers runtime, add a monitor outside Cloudflare on `$APP/__health` as well (any provider).
+
+Health Checks and their notifications need a Pro zone or higher, so on a Free zone the uptime Worker does that job.
+
+To create the usage notifications from a script instead of the dashboard, use the Notifications API with a token that has *Account → Notifications → Edit*:
+
+```
+curl -s "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/alerting/v3/available_alerts" -H "authorization: Bearer $TOKEN"   # the billing_usage_alert products
+curl -s -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/alerting/v3/policies" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{"name":"remoteSSD: Workers requests","alert_type":"billing_usage_alert","enabled":true,
+  "mechanisms":{"email":[{"id":"ops@example.com"}]},"filters":{"product":["worker_requests"],"limit":["20000000"]}}'
+```
+
+One policy covers one product. Take the product names from `available_alerts`; the account's monthly included usage is a sensible first `limit` (for example 20 million Worker requests, Durable Object and D1 rows written in the tens of millions), so the first email means the bill is about to grow.
 
 ## Status page
 
@@ -137,6 +152,44 @@ Edit `TARGETS` and `INCIDENTS` in `status/wrangler.jsonc` and deploy again to po
 A target with a `path` other than `/__health` only needs a 2xx answer. A Worker can't fetch another Worker of the same account through workers.dev (Cloudflare error 1042), so a workers.dev target needs a service binding: add `"services": [{ "binding": "APP", "service": "<worker name>" }]` and `"service": "APP"` to the target.
 
 Later, the page can be served as `status.<your domain>`: add `"routes": [{ "pattern": "status.example.com", "custom_domain": true }]` and set `workers_dev` to false. Keep it on a different zone from the app if you can, so a DNS or zone problem doesn't take both down.
+
+## Uptime monitor
+
+`uptime/` is a cron-only Worker (`remotessd-uptime`, no route and no workers.dev address). Every 2 minutes it checks each target in `TARGETS` and emails `ALERT_EMAIL` when one goes down and again when it is back. The status page can't do this: it only probes when someone opens it.
+
+| target | check |
+|---|---|
+| `https://app.remotessd.com/__health` | 200 with `"ok":true` (the Worker runs and D1 answers) |
+| `https://mcp.remotessd.com/mcp` | 401 with `missing_credentials` (the MCP Worker and its OAuth layer answer) |
+| `https://remotessd.com/` | 200, page mentions remoteSSD |
+| `https://status.remotessd.com/api` | 200 with the status JSON |
+
+A failed probe is retried once after 3 seconds. A target counts as down after `FAIL_RUNS` failed runs in a row (default 2, so about 4 minutes), and each change is emailed once. The state lives in one Durable Object, because cron runs start in different Cloudflare locations. Each run logs only when something failed or changed (`event: "uptime"`, `uptime_email_sent`, `uptime_email_failed`).
+
+```
+cd uptime
+npx wrangler deploy
+printf '%s' ops@example.com | npx wrangler secret put ALERT_EMAIL
+```
+
+`EMAIL_FROM` has to be on the domain that has Cloudflare Email Sending enabled (the app's sender domain). Cost: about 22,000 cron runs a month, each one Durable Object call and four subrequests (one of them a D1 query in the app), well under $0.05 a month.
+
+To test delivery, deploy once with an extra target that is sure to fail and `FAIL_RUNS` 1, wait for the email, then deploy again without the overrides:
+
+```
+npx wrangler deploy --var FAIL_RUNS:1 --var TARGETS:'[{"name":"Delivery test","url":"https://example.com/__missing"}]'
+npx wrangler deploy
+```
+
+Offline tests of the logic: `node uptime/test/test-check.mjs`.
+
+## Rate limiting at the edge
+
+One WAF rate-limiting rule on the zone blocks a single address that floods the API, before the Worker runs (blocked requests are not billed). See `docs/launch.md` §4 for the rule. On a Free zone the expression can only use the URI path, the period and the block are 10 seconds, and the only counting key is the IP.
+
+The threshold is set far above what clients do, because a mount on a fast link is bursty by design: it keeps up to 64 requests in flight (24 connections), reads ahead 16 chunks per file and fetches listings 8 at a time. Measured clients averaged 30 to 50 requests a second over a whole `git clone` or `npm install`, and one drive serves about 1,000 operations a second at most (`docs/benchmarks.md`). The limit is therefore 10,000 requests per 10 seconds per IP: no single client, and no small office behind one address, gets near it, while one address sending more than a drive can serve is cut off for 10 seconds at a time. Agents over MCP make a few requests a second at most.
+
+A blocked client gets HTTP 429 from Cloudflare (not JSON) for 10 seconds. The mount, the CLI and the SDKs treat a 429 as a refusal, not something to retry, so the operation fails; that is why the limit sits so far above normal use. Check Security → Events in the dashboard for the rule's hits, and raise the limit if a real client ever shows up there.
 
 ## Backups
 

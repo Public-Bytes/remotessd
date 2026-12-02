@@ -117,6 +117,7 @@ for what the mounted folder guarantees.
 | Web app | [`web/src/`](web/src/): React + Vite; `npm run build` writes `web/dist`, which the drive Worker serves. |
 | Desktop app | [`desktop/src/`](desktop/src/): Electron for Linux and macOS, with the mount, a tray or menu-bar item and updates. |
 | Status page | [`status/`](status/): a Worker of its own that probes each deployment's `/__health`. See [`docs/operations.md`](docs/operations.md). |
+| Uptime monitor | [`uptime/`](uptime/): a cron Worker that checks the app, MCP server, website and status page every 2 minutes and emails when one goes down or comes back. See [`docs/operations.md`](docs/operations.md). |
 | Releases | [`release/`](release/): reproducible `remotessd-mount` builds, the installer (`install.sh`) and upload to R2. |
 
 ## Requirements
