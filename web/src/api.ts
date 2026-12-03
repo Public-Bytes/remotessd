@@ -55,8 +55,8 @@ export type JoinReq = { id: string; agent: string; code: string; email: string; 
 export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null };
 
 export const api = {
-  requestLink: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; testLink?: string }>("/api/auth/request", { email, captcha: captcha || undefined }, false),
-  verify: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token }, false),
+  requestCode: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; challenge: string }>("/api/auth/request", { email, method: "code", captcha: captcha || undefined }, false),
+  verify: (token?: string, challenge?: string, code?: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token, challenge, code }, false),
   logout: () => post("/api/auth/logout"),
   deleteLink: () => post<{ ok: boolean; expiresIn: number }>("/api/account/delete-link"),
   deleteAccount: (confirm: string) => json<{ drive: string; state: string; stripeCustomer: string }>("/api/account",
@@ -98,7 +98,7 @@ export const drive = {
   mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
-  search: (qs: string, path = "/") => json<{ results: SearchHit[]; truncated: boolean }>(d("search", { q: qs, path, limit: 100 })),
+  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
   read: (path: string, vid?: number) => req(d("read", { path, vid })),
   versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),

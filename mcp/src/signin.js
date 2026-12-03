@@ -72,7 +72,7 @@ function signinForm(env, p, details, id, note = "") {
   return page("Connect to remoteSSD", `${ts.head}<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
 ${note}<form method="post" action="/authorize/email" id="signin"><input type="hidden" name="p" value="${id}">
 <p><label>Your email<br><input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}"></label></p>
-${ts.widget}<button>Email me a sign-in link</button></form>${ts.script}
+${ts.widget}<button>Email me a sign-in code</button></form>${ts.script}
 <p class="muted">You'll choose what it may access after you sign in. New to remoteSSD? Signing in creates your account and drive.</p>`);
 }
 
@@ -126,7 +126,7 @@ export async function signin(req, env) {
     }
     const form = req.method === "POST" ? await req.formData() : null;
     const id = form ? String(form.get("p") || "") : u.searchParams.get("p");
-    const gone = "This sign-in has expired or was opened in a different browser. Start connecting again from the app, and open the emailed link in the same browser.";
+    const gone = "This sign-in has expired or was opened in a different browser. Start connecting again from the app.";
 
     if (u.pathname === "/authorize/email" && req.method === "POST") {
       const p = await loadPending(req, env, id);
@@ -134,14 +134,18 @@ export async function signin(req, env) {
       const email = String(form.get("email") || "").trim();
       const captcha = String(form.get("cf-turnstile-response") || "") || undefined;
       const r = await api("POST", "/api/auth/request", { ip: req.headers.get("cf-connecting-ip") || undefined,
-        body: { email, captcha, next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
+        body: { email, captcha, method: "code", next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
       if (!r.ok) {
-        const msg = r.error ? r.error.charAt(0).toUpperCase() + r.error.slice(1) : "Could not send the link. Try again in a moment.";
+        const msg = r.error ? r.error.charAt(0).toUpperCase() + r.error.slice(1) : "Could not send the code. Try again in a moment.";
         return signinForm(env, { email }, await oauth.describeConsent(p.req), id, `<p class="warn" role="alert">${esc(msg)}</p>`);
       }
+      p.challenge = r.challenge;
       p.email = email.toLowerCase();
       await savePending(env, id, p);
-      return page("Check your email", `<p>We sent a sign-in link to <strong>${esc(email)}</strong>. Open it in this browser to continue. It works once and expires in 15 minutes.</p>`);
+      return page("Check your email", `<p>Enter the six-digit code we sent to <strong>${esc(email)}</strong>. It expires in 15 minutes.</p>
+<form method="post" action="/authorize/verify"><input type="hidden" name="p" value="${esc(id)}">
+<label>Sign-in code <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus required></label>
+<button>Continue</button></form>`);
     }
 
     if (u.pathname === "/authorize/verify" && req.method === "GET") {
@@ -158,7 +162,7 @@ export async function signin(req, env) {
       if (!p) return errorPage(gone);
       if (!p.session) {
         const cf = req.cf || {};
-        const r = await api("POST", "/api/auth/verify", { body: { token: String(form.get("token") || ""), ttl: SESSION_TTL,
+        const r = await api("POST", "/api/auth/verify", { body: { ...(p.challenge ? { challenge: p.challenge, code: String(form.get("code") || "") } : { token: String(form.get("token") || "") }), ttl: SESSION_TTL,
           where: { continent: cf.continent, longitude: cf.longitude, country: cf.country } } });
         if (!r.ok || !r.session) return errorPage(r.error || "Sign-in failed.", r.status >= 500 ? r.status : 401);
         Object.assign(p, { session: r.session, drive: r.drive, email: r.account && r.account.email });

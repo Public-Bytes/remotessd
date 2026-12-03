@@ -50,7 +50,7 @@ const keyStub = async (env, token) => {
 // Emails a one-time sign-in link (15 minutes). next: another service's sign-in page to open instead.
 // then "delete": a confirmation for deleting the account; the link signs in afresh and opens the
 // web app's delete dialog, since deleting needs a recent sign-in (DELETE /api/account in src/ops.js).
-async function emailLink(env, req, u, email, { next = null, then = null, captcha = null } = {}) {
+async function emailLink(env, req, u, email, { next = null, then = null, captcha = null, useCode = false } = {}) {
   const db = env.DB, now = Date.now();
   const recent = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
   if (recent.n >= 5) {
@@ -61,6 +61,25 @@ async function emailLink(env, req, u, email, { next = null, then = null, captcha
   if (g.status) return refusal(g);
   const token = b64url(rand(32)), hash = await sha(token);
   // Expired links are removed by the cron (purgeExpired in src/ops.js), not here, to keep sign-in light.
+  if (useCode) {
+    // Rejection sampling keeps every six-digit string equally likely.
+    let value;
+    do { value = crypto.getRandomValues(new Uint32Array(1))[0]; } while (value >= 4294000000);
+    const code = String(value % 1000000).padStart(6, "0");
+    await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash,code_hash) VALUES(?,?,?,0,?,?,?,?)").bind(hash, email, now + LINK_TTL, now, g.isNew ? 1 : 0, g.ipHash, await sha(token + ":" + code)).run();
+    const result = { ok: true, challenge: token, expiresIn: LINK_TTL / 1000 };
+    if (await testKeyOk(env, req)) return J({ ...result, testCode: code });
+    try {
+      await sendEmail(env, { to: email, subject: "Your remoteSSD sign-in code",
+        text: `Enter ${code} to sign in to remoteSSD. This code works once and expires in 15 minutes. If you didn't request it, ignore this email.` });
+    } catch (e) {
+      await db.prepare("DELETE FROM links WHERE hash=?").bind(hash).run();
+      const failure = sendFailure(e);
+      if (failure) return refusal(failure);
+      throw e;
+    }
+    return J(result);
+  }
   await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash) VALUES(?,?,?,0,?,?,?)").bind(hash, email, now + LINK_TTL, now, g.isNew ? 1 : 0, g.ipHash).run();
   if (next) next.searchParams.set("token", token);
   const link = next ? next.toString() : `${env.LINK_BASE || u.origin + "/signin"}?token=${token}${then ? "&then=" + then : ""}`;
@@ -112,7 +131,7 @@ async function api(req, env, u) {
       if (!next || !allowed.includes(next.origin)) return J({ errno: "EINVAL", error: "next is not an allowed sign-in page" }, 400);
     }
     if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
-    return emailLink(env, req, u, email, { next, captcha: b.captcha });
+    return emailLink(env, req, u, email, { next, captcha: b.captcha, useCode: b.method === "code" });
   }
 
   // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
@@ -134,7 +153,17 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     // ttl: a shorter session, for a sign-in that only creates one key (the MCP server's OAuth sign-in).
     const ttl = b.ttl == null ? null : Math.min(Math.max(Number(b.ttl) || 0, 300), 30 * 86400);
     const now = Date.now();
-    const link = await db.prepare("UPDATE links SET used=1 WHERE hash=? AND used=0 AND expires>? RETURNING email").bind(await sha(token), now).first();
+    if (b.challenge !== undefined) {
+      if (!/^[A-Za-z0-9_-]{43}$/.test(b.challenge) || typeof b.code !== "string" || !/^[0-9]{6}$/.test(b.code))
+        return J({ errno: "EINVAL", error: "enter the six-digit code from your email" }, 400);
+      const proof = await sha(b.challenge + ":" + b.code);
+      const row = await db.prepare(`UPDATE links SET attempts=attempts+1, used=(code_hash=?1)
+        WHERE hash=?2 AND code_hash IS NOT NULL AND used=0 AND attempts<5 AND expires>?3
+        RETURNING used,email`).bind(proof, await sha(b.challenge), now).first();
+      if (!row?.used) return J({ errno: "EAUTH", error: "incorrect or expired code. Check the code or request another." }, 401);
+      return out(await signIn(env, row.email, req.cf && req.cf.continent ? req.cf : b.where, ttl));
+    }
+    const link = await db.prepare("UPDATE links SET used=1 WHERE hash=? AND code_hash IS NULL AND used=0 AND expires>? RETURNING email").bind(await sha(token), now).first();
     if (!link) return J({ errno: "EAUTH", error: "this sign-in link has expired or was already used; ask for a new one" }, 401);
     return out(await signIn(env, link.email, req.cf && req.cf.continent ? req.cf : b.where, ttl));
   }

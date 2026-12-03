@@ -37,6 +37,7 @@
 // replaces an existing entry, rmdir that refuses a non-empty directory, and a listing that carries the
 // bytes of small files so one request can fill a client's cache for a whole folder.
 // It also counts every request the drive serves and refuses all requests (HTTP 429) above CAP.
+import { searchDrive, prepareSearch, indexBatch, needsIndex } from "./search.js";
 import { DurableObject } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -82,7 +83,6 @@ const INPLACE_MAX = 256; // a value this small is replaced by its pack reference
 // sqlite_sequence holds this for files and versions, so an insert that gives its own id doesn't write it.
 const SEQ_MAX = "9223372036854775807";
 const PACK_GAP = 256 * 1024; // ranges of one pack less than this apart are read with one R2 request
-const SEARCH_R2_BYTES = 64 * 1024 * 1024; // most bytes of packed files one content search reads from R2
 const VCOLS = "path,fid,version,kind,mode,size,chunks,hash,inline,data,mtime,saved,ended,by,cid,how,bytes";
 
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
@@ -191,6 +191,7 @@ export class RemotessdDrive extends DurableObject {
     const ccols = this.sql.exec("PRAGMA table_info(chunks)").toArray().map((c) => c.name);
     if (!ccols.includes("at")) this.sql.exec("ALTER TABLE chunks ADD COLUMN at INTEGER NOT NULL DEFAULT 0");
     if (!ccols.includes("dead")) this.sql.exec("ALTER TABLE chunks ADD COLUMN dead INTEGER NOT NULL DEFAULT 0");
+    prepareSearch(this, cols);
     this.loadCounters();
     this.sweeping = null; // { keys: Set, done: Promise } while chunks are being deleted from R2
     // The drive's name (the R2 key prefix), kept so the alarm knows it after a restart.
@@ -374,6 +375,7 @@ export class RemotessdDrive extends DurableObject {
         versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM vdata").map((r) => r.n)[0], versionBytesInSqlite: this.vpend, packMin: this.packMin, packWait: this.packWait,
         versionPackRows: this.q("SELECT COUNT(*) AS n FROM vrefs").map((r) => r.n)[0],
         restorePoints: this.q("SELECT COUNT(*) AS n, MAX(t) AS last FROM pitr")[0], restorePending: { first: this.pitr.first, last: this.pitr.last, busy: this.pitr.busy, error: this.pitr.err || null },
+        searchIndexBytesProcessed: this.meterOf("searchIndexBytes"), searchIndexFilesProcessed: this.meterOf("searchIndexFiles"),
         filesInSqlite: this.q("SELECT COUNT(*) AS n FROM files WHERE data IS NOT NULL AND kind='f'").map((r) => r.n)[0] };
       case "stat": return this.stat(a.path);
       case "list": return this.list(a.path, a.data);
@@ -395,7 +397,9 @@ export class RemotessdDrive extends DurableObject {
       case "revert": return this.revert(a.path, a.vid, a);
       case "undelete": return this.undelete(a.path, a);
       case "cleanup": if (a.forget) this.packed = null; return this.offload(true).then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, filesPacked: o.files, offloadMore: o.more }));
-      case "search": return this.search(a);
+      case "search":
+        if (needsIndex(this)) this.armIndex();
+        return searchDrive(this, a);
       case "where": return this.where();
     }
     return err(400, "EINVAL");
@@ -664,8 +668,9 @@ export class RemotessdDrive extends DurableObject {
     const vals = [m, f.size, version, JSON.stringify(f.chunks || []), f.hash || null, inline, f.data || null, mtime || now,
       (how !== "merge" && okTime(ctime)) || now, Number(atime) || 0, now, by || null, cid || null, how || null, now];
     // An existing entry is updated in place (no index changes); a new one gets the client's inode number or the next id.
-    if (cur && !replace) this.q("UPDATE files SET kind='f',mode=?,size=?,version=?,chunks=?,hash=?,inline=?,data=?,mtime=?,ctime=?,atime=?,saved=?,by=?,cid=?,how=?,used=? WHERE path=?", ...vals, path);
+    if (cur && !replace) this.q("UPDATE files SET search_bits=NULL,kind='f',mode=?,size=?,version=?,chunks=?,hash=?,inline=?,data=?,mtime=?,ctime=?,atime=?,saved=?,by=?,cid=?,how=?,used=? WHERE path=?", ...vals, path);
     else this.q("INSERT INTO files(id,path,parent,kind,mode,size,version,chunks,hash,inline,data,mtime,ctime,atime,saved,by,cid,how,used) VALUES(?,?,?,'f',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", this.entryId(ino), path, parentOf(path), ...vals);
+    this.armIndex();
     if (inline) this.armOffload();
     this.billed(f.size - (cur && cur.kind === "f" ? cur.size : 0));
     if (!cur) this.touch(parentOf(path), now);
@@ -862,6 +867,10 @@ export class RemotessdDrive extends DurableObject {
 
   // ---------- cleanup ----------
 
+  armIndex() {
+    const at = Date.now() + 1000;
+    if (!this.alarmAt || this.alarmAt > at) this.arm(at);
+  }
   armCleanup() {
     if (this.armed) return;
     this.armed = true;
@@ -905,8 +914,9 @@ export class RemotessdDrive extends DurableObject {
     const due = this.meterOf("cleanupAt");
     if (now >= due) { r = await this.cleanup(); this.setMeter("cleanupAt", now + this.cleanupEvery); }
     this.flushCounts();
+    const moreSearch = await indexBatch(this);
     const next = this.offloadAt();
-    if (o.more || r.more) await this.setAlarmAt(Date.now() + 1000);
+    if (o.more || r.more || moreSearch) await this.setAlarmAt(Date.now() + 1000);
     else if (next != null) { await this.setAlarmAt(Math.max(Math.min(next, this.meterOf("cleanupAt")), Date.now() + 1000)); this.armed = true; }
     else if (this.q("SELECT 1 FROM versions LIMIT 1").length || this.q("SELECT 1 FROM chunks WHERE dead=1 LIMIT 1").length || this.meterOf("gc")) {
       await this.setAlarmAt(Math.max(this.meterOf("cleanupAt"), Date.now() + 1000));
@@ -1316,53 +1326,6 @@ export class RemotessdDrive extends DurableObject {
     this.emit({ type: "attr", path, c: cid });
     return { status: 200, ...this.row(path) };
   }
-  // Search, v1. Name search matches the last path part of every entry under `path`. Content search
-  // looks only inside small files (up to INLINE bytes) and skips files that look binary.
-  // Both are case-insensitive. Content search scans the hot set in SQLite first, then reads packed files
-  // from R2 in path order, one request per run of nearby files in a pack, up to SEARCH_R2_BYTES per
-  // request (`truncated` says there may be more). On a big drive a rare word means a full scan.
-  async search({ path, q, mode, limit }) {
-    q = String(q || "");
-    if (!q) return err(400, "EINVAL", { error: "q is required" });
-    limit = Math.min(Math.max(Number(limit) || 50, 1), 200);
-    const ql = q.toLowerCase();
-    const under = path === "/" ? ["/", "0"] : [path + "/", path + "0"]; // every path that starts with path + "/"
-    const results = [];
-    if (mode !== "content") {
-      const rows = this.q(`SELECT path,kind,size,version,mtime FROM files WHERE path>? AND path<? AND instr(lower(path),?)>0 LIMIT 5000`, under[0], under[1], ql);
-      for (const r of rows) {
-        if (results.length >= limit) break;
-        if (r.path.slice(r.path.lastIndexOf("/") + 1).toLowerCase().includes(ql)) results.push({ ...r, match: "name" });
-      }
-    }
-    let truncated = results.length >= limit;
-    if (mode !== "name" && !truncated) {
-      const rows = this.q(`SELECT path,kind,size,version,mtime,data FROM files WHERE inline=1 AND kind='f' AND path>? AND path<?
-        AND instr(lower(CAST(data AS TEXT)),?)>0 LIMIT ?`, under[0], under[1], ql, limit * 2);
-      const scan = (r, bytes) => {
-        if (bytes.subarray(0, 8000).includes(0)) return; // binary
-        const lines = new TextDecoder().decode(bytes).split("\n");
-        const hits = [];
-        for (let i = 0; i < lines.length && hits.length < 3; i++) if (lines[i].toLowerCase().includes(ql)) hits.push({ line: i + 1, text: lines[i].slice(0, 200) });
-        if (hits.length) results.push({ ...r, match: "content", lines: hits });
-      };
-      for (const { data, ...r } of rows) {
-        if (results.length >= limit) { truncated = true; break; }
-        scan(r, new Uint8Array(data));
-      }
-      let after = under[0], read = 0;
-      while (!truncated && results.length < limit) {
-        if (read >= SEARCH_R2_BYTES) { truncated = true; break; }
-        const page = this.q(`SELECT path,kind,size,version,mtime,chunks FROM files WHERE path>? AND path<? AND inline=1 AND kind='f' AND data IS NULL AND chunks!='[]'
-          ORDER BY path LIMIT 500`, after, under[1]);
-        if (!page.length) break;
-        after = page[page.length - 1].path;
-        const got = await this.readPacked(page.map((r) => { const c = JSON.parse(r.chunks)[0]; return { key: c[0], n: c[1], at: c[2] }; }));
-        page.forEach(({ chunks, ...r }, i) => { read += r.size; if (got[i] && results.length < limit && new TextDecoder().decode(got[i]).toLowerCase().includes(ql)) scan(r, got[i]); });
-      }
-    }
-    return { status: 200, q, path, mode: mode || "both", results, truncated };
-  }
   // Which Cloudflare location runs this drive, and how long a one-row durable write takes here.
   async where() {
     const t = await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text();
@@ -1510,7 +1473,7 @@ export default {
       case "cleanup":
         return out(await stub.op("cleanup", { forget: u.searchParams.get("forget") === "1" }));
       case "search":
-        return out(await stub.op("search", { path, q: u.searchParams.get("q"), mode: u.searchParams.get("in") || undefined, limit: num(u.searchParams.get("limit")) }));
+        return out(await stub.op("search", { path, q: u.searchParams.get("q"), mode: u.searchParams.get("in") || undefined, regex: u.searchParams.get("regex") === "1", cursor: u.searchParams.get("cursor"), limit: num(u.searchParams.get("limit")) }));
       case "where":
         return out({ ...(await stub.op("where")), workerColo: req.cf && req.cf.colo });
       case "read": {

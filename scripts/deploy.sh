@@ -79,6 +79,7 @@ json() { node -e "let v; try { v = JSON.parse(require('fs').readFileSync(0, 'utf
 
 say "dependencies"
 $W --version >/dev/null 2>&1 || die "wrangler not available"
+(cd "$ROOT" && npm ci --silent >/dev/null)
 (cd "$ROOT/mcp" && npm ci --silent >/dev/null)
 
 say "account"

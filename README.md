@@ -134,6 +134,7 @@ The root `package.json` holds the checks that need no deployment. It has no depe
 [CI](.github/workflows/ci.yml) runs the same scripts on every push and pull request.
 
 ```sh
+npm ci                 # install the drive search engine
 npm run check          # syntax of every JavaScript and shell file
 npm run test:offline   # Worker, desktop, CLI and release-signing tests, the Python SDK and the Go mount
 npm run build:web      # type-check and build the web app (output in web/dist, served by the drive Worker)

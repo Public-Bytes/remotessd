@@ -33,7 +33,7 @@ __all__ = [
     "Drive", "Entry", "SearchHit", "RemoteSSDError", "NotFound", "Conflict", "AuthError",
     "QuotaExceeded", "ServerError", "CHUNK", "DEFAULT_URL",
 ]
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 DEFAULT_URL = "https://app.remotessd.com"
 CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
@@ -266,10 +266,21 @@ class Drive:
                 tmp.unlink()
         return st
 
-    def search(self, query: str, path: str = "/", where: str = "both", limit: int = 50) -> list[SearchHit]:
-        """Find files by name and by text inside files up to 64 KB. `where`: both, name or content."""
-        b = self._req("GET", "search", {"q": query, "path": _norm(path), "in": None if where == "both" else where,
-                                        "limit": limit}, what="search").json()
+    def search_page(self, query: str, path: str = "/", where: str = "both", limit: int = 50,
+                    *, regex: bool = False, cursor: Optional[str] = None) -> dict:
+        """Search one page. Follow cursor and inspect partialReasons for coverage."""
+        return self._req("GET", "search", {"q": query, "path": _norm(path), "in": where,
+                         "limit": limit, "regex": "1" if regex else None, "cursor": cursor}, what="search").json()
+
+    def search(self, query: str, path: str = "/", where: str = "both", limit: int = 50,
+               *, regex: bool = False) -> list[SearchHit]:
+        """Return up to limit hits. Use search_page for explicit coverage information."""
+        b = self.search_page(query, path, where, limit, regex=regex)
+        while b.get("cursor") and len(b["results"]) < min(max(limit, 1), 200):
+            page = self.search_page(query, path, where, min(limit, 200) - len(b["results"]),
+                                    regex=regex, cursor=b["cursor"])
+            b["results"].extend(page["results"])
+            b["cursor"] = page.get("cursor")
         return [SearchHit(path=x["path"], match=x["match"], version=x["version"], size=x["size"],
                           lines=[(l["line"], l["text"]) for l in x.get("lines", [])]) for x in b["results"]]
 
