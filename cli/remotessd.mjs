@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight

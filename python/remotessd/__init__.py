@@ -33,7 +33,7 @@ __all__ = [
     "Drive", "Entry", "SearchHit", "RemoteSSDError", "NotFound", "Conflict", "AuthError",
     "QuotaExceeded", "ServerError", "CHUNK", "DEFAULT_URL",
 ]
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 DEFAULT_URL = "https://app.remotessd.com"
 CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
