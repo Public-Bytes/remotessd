@@ -206,7 +206,7 @@ goes where:
   still small (`inline`) files, read the same way:
   - `read` of a packed file is one R2 range read. A packed file that is read goes back into the hot
     set while it has room, and leaves it again later without another R2 write.
-  - `readmany`, `tree?data=1` and content `search` read packed files with one R2 request per pack, or
+  - `readmany` and `tree?data=1` read packed files with one R2 request per pack, or
     per run of nearby files in it. A cold read of a 50-file folder took 1 R2 request; 1,000 files from
     20 folders took 2.
   - `list` carries the bytes of hot files only; fetch packed ones with `readmany`.
@@ -294,7 +294,7 @@ There is no recursive delete on the server. Clients walk the tree. The CLI's `rm
 
 ### search: by name and by content
 
-`GET /d/<drive>/search?q=<text>[&path=/folder][&in=name|content][&limit=50]`
+`GET /d/<drive>/search?q=<text>[&path=/folder][&in=name|content][&limit=50][&regex=1][&cursor=...]`
 
 ```json
 {"q": "fox", "path": "/", "mode": "both", "truncated": false, "results": [
@@ -306,15 +306,11 @@ There is no recursive delete on the server. Clients walk the tree. The CLI's `rm
 - **Name search** matches the last part of each path (the file or folder name) under `path`.
 - **Content search** matches text inside files under `path` and returns up to 3 matching lines per file, each cut to 200 characters.
 - Without `in`, both run. Name matches come first.
-- `limit` is 1 to 200 and defaults to 50. `truncated: true` means more matches exist.
-
-Limits of this first version:
-
-- **Plain substring only.** No regex, no word or fuzzy matching, no ranking.
-- **Case-insensitive for A–Z only.** `É` doesn't match `é`.
-- **Small files only.** Content search only looks inside files stored inline (64 KB or less). Bigger files are found by name only.
-- **Text only.** Files with a zero byte in their first 8,000 bytes are treated as binary and skipped.
-- **No index.** Each content search scans the inline files under `path` until it has enough matches. On a large drive, a rare word scans every small file. It counts one operation per 500 rows scanned, so narrow `path` when you can. Narrow `path` when you can.
+- Literal search is a case-insensitive substring match. Pass `regex=1` for a case-insensitive, line-based RE2 expression such as `invoice_[0-9]+`. Queries are limited to 512 characters and compiled regex programs to 512 instructions.
+- Content search covers UTF-8 text, up to 8 MiB and 64 storage reads per file. Binary data (invalid UTF-8 or a NUL byte) is skipped. Larger files remain searchable by name.
+- Each drive builds a compact trigram filter when files are written or changed. Keyword searches can skip files whose filter rules out a match. Pending files are searched directly, and candidate files are checked against current contents for exact line numbers. Regex searches scan eligible text.
+- Each request examines at most 256 entries across the name and content phases, reads up to 8 MiB and makes up to 64 file storage reads. Background indexing handles up to 32 files, 8 MiB and 64 reads per alarm. The drive’s usage meter includes database and R2 work. Drive statistics expose cumulative processed file versions and bytes as `searchIndexFilesProcessed` and `searchIndexBytesProcessed`.
+- `limit` is 1 to 200 (default 50). Follow a non-null `cursor` with the same query and folder, including after an empty page. `truncated` indicates partial results. `partialReasons` reports `file_limit`, `unavailable`, or `regex_line_limit` on affected pages. Regex checks at most 32,768 lines per request and skips lines over 131,072 UTF-16 code units. `indexing` means this page encountered pending files. Folder-scoped keys search only inside their authorized folder.
 
 ### clone: copy a Git repository into the drive
 
@@ -577,7 +573,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `move` | Moves or renames a file or folder. |
 | `delete` | Deletes a file or an empty folder. |
 | `make_folder` | Creates a folder with its parents. |
-| `search` | Searches by name and by content. |
+| `search` | Searches names and UTF-8 text by keyword or regex. Returns matching lines and continuation cursors. |
 | `list_versions` | Lists a file's saved versions (kept 30 days), newest first, with vid, version, time, size, who saved it and how (merge, restore, deleted). Read-only. |
 | `read_version` | Reads an old version by `vid` or `version`; answers like `read_file`. Read-only. |
 | `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |
