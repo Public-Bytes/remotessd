@@ -1,9 +1,11 @@
 {
   "name": "remotessd-repo",
   "private": true,
-  "description": "Shared checks for the remoteSSD repository. Each part keeps its own dependencies; this file has none.",
+  "description": "Shared checks and drive Worker dependencies for remoteSSD.",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "check": "node scripts/check.mjs",
     "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs",
@@ -16,5 +18,8 @@
     "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime",
     "test:offline": "npm run test:js && npm run test:python && npm run test:mount",
     "build:web": "cd web && npm ci --no-audit --no-fund && npm run build"
+  },
+  "dependencies": {
+    "re2js": "2.10.0"
   }
 }

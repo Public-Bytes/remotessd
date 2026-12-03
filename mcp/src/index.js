@@ -239,23 +239,29 @@ function buildServer(call, limits = "", identity = null) {
 
   server.registerTool("search", {
     title: "Search files",
-    description: "Find files by name and by text inside them. Name search matches the file or folder name (not the whole path). Text search looks inside text files up to 64 KB; bigger files and binary files are only found by name. Matching is a plain substring, case-insensitive for A-Z only (no regex, no word stemming). Returns at most `limit` results, with up to 3 matching lines per file.",
+    description: "Search names and UTF-8 file contents across your authorized folder. Returns paths and matching lines. Use regex for line-based RE2 patterns. Follow the cursor with the same query to finish a bounded scan.",
     inputSchema: {
       query: z.string().min(1).describe("Text to look for."),
       path: P.default("/").describe("Only search inside this folder. Default: the whole drive."),
       in: z.enum(["both", "name", "content"]).default("both").describe("Search names, contents, or both."),
+      regex: z.boolean().optional().describe("Use a case-insensitive regular expression."),
+      cursor: z.string().optional().describe("Continuation returned by the preceding page."),
       limit: z.number().int().min(1).max(200).default(50),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ query, path, in: where, limit }) => {
-    const r = await call("search", { q: query, path, in: where === "both" ? undefined : where, limit });
+  }, async ({ query, path, in: where, limit, regex, cursor }) => {
+    const r = await call("search", { q: query, path, in: where === "both" ? undefined : where, limit, regex: regex ? "1" : undefined, cursor });
     const b = await json(r);
     if (!r.ok) return fail(explain(r.status, b, path));
-    if (!b.results.length) return text(`No matches for "${query}" in ${path}.`);
+    if (!b.results.length && !b.truncated) return text(`No matches for "${query}" in ${path}.`);
     const out = b.results.map((x) => x.match === "name"
       ? `${x.path}${x.kind === "d" ? "/" : ""}  (name match, v${x.version}, ${x.size} bytes)`
       : `${x.path}  (v${x.version})\n` + x.lines.map((l) => `  ${l.line}: ${l.text}`).join("\n"));
-    return text(`${b.results.length} match(es) for "${query}"${b.truncated ? " (more exist; narrow the folder or raise limit)" : ""}:\n` + out.join("\n"));
+    if (b.indexing && b.cursor) out.push("Indexing is in progress. Follow the cursor for remaining files.");
+    if (b.partialReasons?.length) out.push("Partial coverage: " + b.partialReasons.join(", "));
+    if (b.cursor) out.push("Continue this search with cursor: " + b.cursor);
+    return text(`${b.results.length} match(es) on this page for "${query}"\n` + out.join("\n"));
+
   });
 
   const who = (v) => v.byName || v.by || "unknown";

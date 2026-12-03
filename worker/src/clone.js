@@ -916,6 +916,7 @@ export function cloneInternal(d, name, a, W) {
       }
     });
     d.addBytes(added); d.hotAdd(hot);
+    if (added) d.armIndex();
     return { status: 200, ops: charge() };
   }
   if (name === "clone_end") {

@@ -46,7 +46,9 @@ export function Files({ path }: { path: string }) {
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean } | null>(null);
+  const [regex, setRegex] = useState(false);
+  const [cursor, setCursor] = useState("");
+  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] } | null>(null);
   const [searching, setSearching] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pathRef = useRef(path); pathRef.current = path;
@@ -62,7 +64,7 @@ export function Files({ path }: { path: string }) {
       setErr(errText(e)); setEntries((x) => x ?? []);
     }
   }, []);
-  useEffect(() => { setEntries(null); setHits(null); setQuery(""); load(path); }, [path]);
+  useEffect(() => { setEntries(null); setHits(null); setQuery(""); setCursor(""); load(path); }, [path]);
 
   // Live updates: the change feed reports every save, move and delete on the drive, from any person or agent.
   const pending = useRef<number | undefined>();
@@ -128,15 +130,16 @@ export function Files({ path }: { path: string }) {
   // ---- search (by name and by content, in this folder and below)
   useEffect(() => {
     const qs = query.trim();
-    if (!qs) { setHits(null); return; }
+    if (!qs) { setHits(null); setSearching(false); return; }
+    let active = true;
+    setSearching(true);
     const h = setTimeout(async () => {
-      setSearching(true);
-      try { const r = await drive.search(qs, path); setHits({ q: qs, ...r }); }
-      catch (e) { toast(errText(e)); }
-      finally { setSearching(false); }
+      try { const r = await drive.search(qs, path, regex, cursor); if (active) setHits({ q: qs, ...r }); }
+      catch (e) { if (active) { setHits(null); toast(errText(e)); } }
+      finally { if (active) setSearching(false); }
     }, 350);
-    return () => clearTimeout(h);
-  }, [query, path]);
+    return () => { active = false; clearTimeout(h); };
+  }, [query, path, regex, cursor]);
 
   const download = async (p: string) => {
     try { startDownload((await api.link(p)).url); } catch (e) { toast(errText(e)); }
@@ -157,7 +160,8 @@ export function Files({ path }: { path: string }) {
       <div className="toolbar">
         <div className="search">
           <Icon n="search" />
-          <input type="search" placeholder={narrow ? "Search" : path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search" />
+          <input type="search" placeholder={narrow ? "Search" : path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => { setCursor(""); setQuery(e.target.value); }} aria-label="Search" />
+          <label className="search-regex"><input type="checkbox" checked={regex} onChange={e => { setCursor(""); setRegex(e.target.checked); }} />Regex</label>
         </div>
         <button aria-label="Clone a repository" title="Clone a Git repository into this folder" onClick={() => setDialog({ t: "clone" })}><Icon n="branch" /><span className="hide-phone">Clone a repository</span></button>
         <button aria-label="New folder" onClick={() => setDialog({ t: "mkdir" })}><Icon n="newfolder" /><span className="hide-phone">New folder</span></button>
@@ -181,7 +185,9 @@ export function Files({ path }: { path: string }) {
       {hits ? (
         <div className="card flush">
           <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b><button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
-          {hits.results.length === 0 && !searching && <div className="empty">Nothing matches. Search looks at names, and inside text files up to 64 KB.</div>}
+          {hits.results.length === 0 && !searching && <div className="empty">No matches on this page.</div>}
+          {!!hits.partialReasons?.length && <div className="empty">Partial results. Some files exceed search limits or could not be read.</div>}
+          {hits.cursor && <button disabled={searching} onClick={() => setCursor(hits.cursor!)}>Next page</button>}
           {hits.results.map((h) => (
             <div key={h.path + h.match} className="keyrow" style={{ cursor: "pointer" }} onClick={() => open(h)}>
               <Icon n={h.kind === "d" ? "folder" : IMG.test(h.path) ? "image" : "file"} className={h.kind === "d" ? "folder" : ""} />

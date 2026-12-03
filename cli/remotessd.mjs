@@ -48,7 +48,7 @@ Usage: remotessd <command> [options]
                                                 roll the whole drive back to TIME (ISO 8601 such as
                                                 2026-12-01T09:30:00Z, or unix ms) in the last 30 days;
                                                 prints a bookmark for --undo. Needs a signed-in session key
-  search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
+  search [--regex] [--cursor CURSOR] [--path DIR] [--in name|content] [--limit N] [--json] QUERY
   clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]
                                                 clone a Git repository into the drive on the server side;
                                                 PATH defaults to /<repo name>. Waits and shows progress
@@ -371,17 +371,18 @@ const cmds = {
     }
   },
   async search(argv, c) {
-    const { opts, pos } = parseArgs(argv, { path: "value", in: "value", limit: "value", json: "bool" });
-    need(pos, 1, "search [--path DIR] [--in name|content] [--limit N] QUERY");
+    const { opts, pos } = parseArgs(argv, { path: "value", in: "value", regex: "bool", cursor: "value", limit: "value", json: "bool" });
+    need(pos, 1, "search [--regex] [--cursor CURSOR] [--path DIR] [--in name|content] [--limit N] QUERY");
     if (opts.in && !["name", "content", "both"].includes(opts.in)) throw new Fail(EXIT.USAGE, "--in is name, content or both");
-    const b = await c.json("search", { q: pos.join(" "), path: rpath(opts.path), in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
+    const b = await c.json("search", { q: pos.join(" "), path: rpath(opts.path), cursor: opts.cursor, regex: opts.regex ? "1" : undefined, in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
     if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
     for (const x of b.results) {
       if (x.match === "name") out(`${x.path}${x.kind === "d" ? "/" : ""}\n`);
       else for (const l of x.lines) out(`${x.path}:${l.line}:${l.text}\n`);
     }
-    if (b.truncated) process.stderr.write(`(more results exist; use --limit or --path)\n`);
-    if (!b.results.length) process.exitCode = EXIT.NOTFOUND;
+    if (b.cursor) process.stderr.write(`Continuation cursor: ${b.cursor}\n`);
+    if (b.partialReasons?.length) process.stderr.write(`Partial coverage: ${b.partialReasons.join(", ")}\n`);
+    if (!b.results.length && !b.truncated) process.exitCode = EXIT.NOTFOUND;
   },
   async versions(argv, c) {
     const { opts, pos } = parseArgs(argv, { json: "bool", limit: "value", before: "value" });

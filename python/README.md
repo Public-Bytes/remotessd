@@ -54,7 +54,7 @@ part = d.read("/docs/a.txt", offset=100, length=50)
 text, version = d.read_text("/docs/a.txt", with_version=True)
 
 d.download("/isos/big.iso", "big.iso")    # streamed to disk in 4 MB parts
-for hit in d.search("TODO", path="/src"): # by name, and by text in files up to 64 KB
+for hit in d.search("TODO", path="/src"): # by name and UTF-8 text content
     print(hit.path, hit.match, hit.lines)
 ```
 

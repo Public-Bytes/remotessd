@@ -77,6 +77,29 @@ globalThis.fetch = async () => new Response("colo=TST\n"); // the drive's colo l
   const bad = await d.op("stat", { path: "/a.txt" }, { h: "nope", op: "stat", method: "GET" });
   ok(bad.status === 401 && bad.error === "unknown key", "a wrong key for an existing drive gets the same answer as a made-up drive");
 
+  const sessionAuth = { h: await sha(session) };
+  const key = await d.op("keys_create", { folder: "/allowed", readOnly: true }, sessionAuth);
+  const scoped = { h: await sha(key.key), op: "search", method: "GET" };
+  const save = (path, str) => {
+    const data = new TextEncoder().encode(str);
+    return d.op("commit", { path, f: { size: data.length, data } }, { ...sessionAuth, op: "write", method: "PUT" });
+  };
+  await save("/allowed/a", "invoice_42");
+  await save("/allowed/b", "invoice_74");
+  await save("/private/file", "invoice_12");
+  const search = (params = {}) => d.op("search", { path: "/", q: "invoice_[0-9]+", mode: "content", regex: true, limit: 1, ...params }, scoped);
+  const first = await search();
+  ok(first.results.length === 1 && first.results[0].path === "/allowed/a" && first.cursor, "regex page honors the key's folder and returns a cursor");
+  const second = await search({ cursor: first.cursor });
+  ok(second.results.length === 1 && second.results[0].path === "/allowed/b" && !second.cursor, "continuing a scoped page cannot return a sibling folder");
+  ok((await search({ path: "/private" })).status === 403 && (await search({ cursor: '["content","/private/file"]' })).status === 400, "search scope also constrains supplied paths and cursors");
+  await d.alarm();
+  const indexed = await search({ q: "invoice_42", regex: false });
+  ok(!indexed.indexing && indexed.results[0].lines[0].line === 1, "the alarm indexes current files and preserves line numbers");
+  await save("/allowed/a", "changed");
+  ok(!(await search({ q: "invoice_42", regex: false })).results.length && (await search({ q: "changed", regex: false })).results.length === 1, "an edit immediately replaces old search results");
+  ok((await search({ q: "[" })).status === 400, "invalid regex is refused");
+
   // The drive's own count of wrong keys per network, which sees every request whatever isolate sent it.
   const st = [];
   for (let i = 0; i < 22; i++) st.push((await d.op("stat", { path: "/a.txt" }, { h: "nope" + i, ip: "198.51.100.1" })).status);

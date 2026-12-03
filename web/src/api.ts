@@ -98,7 +98,7 @@ export const drive = {
   mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
-  search: (qs: string, path = "/") => json<{ results: SearchHit[]; truncated: boolean }>(d("search", { q: qs, path, limit: 100 })),
+  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
   read: (path: string, vid?: number) => req(d("read", { path, vid })),
   versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
