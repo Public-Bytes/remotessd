@@ -54,7 +54,7 @@ one run of every operation type, read from the `_cost` of each answer):
 | `list` of 100 entries (`data=1`: with their small files) | 1 (1.3) | 102 / 0 | 0 / 0 |
 | `tree` of 100 entries | 1.5 | 237 / 0 | 0 / 0 |
 | `readmany` of 100 files | 1.3 | 100 / 0 | 0 / 0 |
-| `search` (name or content) | 1 per 500 entries scanned | about 1 per entry | 0 / 0 |
+| Server-side keyword or regex search | 1 per request plus measured work | Varies by query and files checked | Varies by file storage |
 | Small save over an existing file of more than 256 bytes (kept in history) | 9 | 10 / 4 | 0 / 0 |
 | Small save over an existing file of 256 bytes or less | 7 | 10 / 3 | 0 / 0 |
 | Later, moving that old version to R2 (more than 256 bytes, not packed yet) | about 2 | 1 written, plus 4 per pack | 1 per pack (at least 256 KB, or an hour of saves) |
@@ -82,7 +82,7 @@ one run of every operation type, read from the `_cost` of each answer):
 | `read` of a cold small file (packed in R2; it becomes hot again) | 6 | 4 / 2 | 0 / 1 |
 | `readmany` of 150 cold files in one folder | 15 | 162 / 6 | 0 / 1 |
 | `readmany` of 100 cold files in two folders | 2.4 | 100 / 0 | 0 / 1 |
-| `tree?data=1` or content `search` over 400 cold files | 5.1 | 807 / 0 | 0 / 2 (1 MB read) |
+| `tree?data=1` over 400 cold files | 5.1 | 807 / 0 | 0 / 2 (1 MB read) |
 | Later, packing a cold small file into R2 (when the hot set is full) | about 9 | 1 to 4 written | 1 per 1,000 files or 4 MB |
 | Change feed: opening it | 1 | | |
 | Change feed: messages to clients, and `ping` | 0 | | |

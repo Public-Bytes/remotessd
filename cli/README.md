@@ -49,13 +49,21 @@ remotessd revert [--if-unchanged V] PATH VID   make an old version current again
 remotessd undelete PATH                        bring back a deleted file
 remotessd restore --at TIME | --undo BOOKMARK  roll the whole drive back to TIME (session key only); undo with the bookmark
 remotessd deleted [--json] [DIR]               files deleted in the last 30 days
-remotessd search [--path DIR] [--in name|content] [--limit N] [--json] QUERY
+remotessd search [--regex] [--cursor CURSOR] [--path DIR] [--in name|content] [--limit N] [--json] QUERY
 remotessd clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [--json]
                                                clone a Git repository into the drive, on the server
 remotessd clone-status [JOB] [--json]          a clone job's progress, or the recent jobs
 remotessd watch [--json]                       print changes as they happen
 remotessd help                                 all commands; remotessd COMMAND --help for one
 ```
+
+## Search without downloading files
+
+```sh
+remotessd search --path /logs --in content --regex 'invoice_[0-9]+'
+```
+
+Omit `--regex` for a literal substring. Use `--json` for machine-readable results. If the response has a cursor, repeat the query with `--cursor "$cursor"`. Check `partialReasons` on every page. [Search limits](https://remotessd.com/docs#server-side-search)
 
 ## Clone a Git repository on the server
 

@@ -24,7 +24,7 @@
 remoteSSD is a shared drive built on Cloudflare Workers, Durable Objects, R2 and D1. The same files are
 reachable from a mounted folder on Linux and macOS, a web app, a CLI, a Python SDK, an MCP server and
 plain HTTPS. Versioned safe writes let several people and agents edit the same files without losing
-each other's changes.
+each other's changes. Search file names and UTF-8 text by keyword or regex directly on the drive. Results include the path and matching lines. [Search examples](https://remotessd.com/docs#server-side-search)
 
 The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotessd.com` for the app and API,
 `mcp.remotessd.com` for MCP). This repository contains the service, every client, and everything needed

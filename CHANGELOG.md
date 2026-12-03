@@ -1,5 +1,9 @@
 # Release notes
 
+## December 3, 2026 — server-side search
+
+All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0.2.5 and Python SDK 0.2.3 add regex and continuation cursors. Content matches include file paths and numbered lines within the key’s folder. [Examples and coverage](https://remotessd.com/docs#server-side-search)
+
 ## Service: wrong-key limits per drive
 
 - Too many wrong keys from one network now block only the drive they are for, from that network, for a
