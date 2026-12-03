@@ -118,7 +118,7 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
 const SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 export async function checkTurnstile(env, token, ip) {
   token = typeof token === "string" ? token : "";
-  if (!token || token.length > 2048) return refuse(400, "ECAPTCHA", "finish the human check on this page, then send the link again", 1);
+  if (!token || token.length > 2048) return refuse(400, "ECAPTCHA", "finish the human check on this page, then try again", 1);
   let j;
   try {
     const body = new FormData();
@@ -134,7 +134,7 @@ export async function checkTurnstile(env, token, ip) {
   }
   if (j && j.success) return null;
   log("info", "turnstile_failed", { codes: (j && j["error-codes"]) || [] });
-  return refuse(400, "ECAPTCHA", "the human check didn't pass or has expired; complete it again, then send the link again", 1);
+  return refuse(400, "ECAPTCHA", "the human check didn't pass or has expired; complete it again, then try again", 1);
 }
 
 // Errors from Email Sending that mean "not now" (the account's daily quota, or a rate limit) become a

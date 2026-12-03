@@ -55,8 +55,8 @@ export type JoinReq = { id: string; agent: string; code: string; email: string; 
 export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null };
 
 export const api = {
-  requestLink: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; testLink?: string }>("/api/auth/request", { email, captcha: captcha || undefined }, false),
-  verify: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token }, false),
+  requestCode: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; challenge: string }>("/api/auth/request", { email, method: "code", captcha: captcha || undefined }, false),
+  verify: (token?: string, challenge?: string, code?: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string } }>("/api/auth/verify", { token, challenge, code }, false),
   logout: () => post("/api/auth/logout"),
   deleteLink: () => post<{ ok: boolean; expiresIn: number }>("/api/account/delete-link"),
   deleteAccount: (confirm: string) => json<{ drive: string; state: string; stripeCustomer: string }>("/api/account",

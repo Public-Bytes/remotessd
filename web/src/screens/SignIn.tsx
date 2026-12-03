@@ -16,6 +16,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const [step, setStep] = useState<"email" | "sent" | "verifying" | "failed">(token ? "verifying" : "email");
   const [email, setEmail] = useState(session.email || "");
   const [err, setErr] = useState<string | null>(null);
+  const [challenge, setChallenge] = useState("");
+  const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const started = useRef(false);
   const ts = useTurnstile();
@@ -33,9 +35,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const send = async (e?: React.FormEvent) => {
     e?.preventDefault();
     // A visible challenge wants a click first; sending without it would only be refused for a new address.
-    if (ts.shown && !(await ts.token(0))) { setErr("Tick the box below to confirm you're a person, then send the link."); return; }
+    if (ts.shown && !(await ts.token(0))) { setErr("Tick the box below to confirm you're a person, then send the code."); return; }
     setBusy(true); setErr(null);
-    try { await api.requestLink(email.trim(), await ts.token()); setStep("sent"); }
+    try { const r = await api.requestCode(email.trim(), await ts.token()); setChallenge(r.challenge); setCode(""); setStep("sent"); }
     catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Couldn't reach remoteSSD. Check your connection and try again."); }
     finally { setBusy(false); ts.reset(); }
   };
@@ -49,25 +51,35 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
             {deleted && <div className="notice ok" role="status" data-testid="account-deleted">Your account was deleted. Your files are being erased now.</div>}
             <div className="stack" style={{ gap: 6 }}>
               <h1 style={{ fontSize: 20 }}>Sign in or create an account</h1>
-              <p className="muted small">We'll email you a link. No password needed.</p>
+              <p className="muted small">We'll email you a six-digit code. No password needed.</p>
             </div>
             <label className="field">Email
               <input type="email" required autoFocus autoComplete="email" inputMode="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             </label>
             {err && <div className="notice err" role="alert">{err}</div>}
-            <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in link"}</button>
+            <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in code"}</button>
           </form>
         )}
         {!token && <div ref={ts.el} className={ts.shown ? "turnstile shown" : "turnstile"} data-testid="turnstile" />}
         {step === "sent" && (
           <div className="stack" data-testid="check-inbox">
             <h1 style={{ fontSize: 20 }}>Check your inbox</h1>
-            <p className="muted">We sent a sign-in link to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>
-            <p className="muted small">Open it on this device to land here signed in. Nothing there? Check spam, or send it again.</p>
+            <p className="muted">We sent a six-digit code to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>
+            <form className="stack" onSubmit={async (e) => {
+              e.preventDefault(); setBusy(true); setErr(null);
+              try {
+                const r = await api.verify(undefined, challenge, code);
+                session.save(r.session, r.account.email); onSignedIn(then);
+              } catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Check your connection and try again."); }
+              finally { setBusy(false); }
+            }}>
+              <label className="field">Sign-in code<input autoFocus required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={code} onChange={e => setCode(e.target.value)} /></label>
+              <button className="primary" disabled={busy || !/^[0-9]{6}$/.test(code)}>Sign in</button>
+            </form>
             {err && <div className="notice err" role="alert">{err}</div>}
             <div className="row wrap">
               <button onClick={() => send()} disabled={busy}>{busy ? "Sending…" : "Send again"}</button>
-              <button className="ghost" onClick={() => { setStep("email"); setErr(null); }}>Use another email</button>
+              <button className="ghost" disabled={busy} onClick={() => { setStep("email"); setErr(null); }}>Use another email</button>
             </div>
           </div>
         )}
@@ -76,7 +88,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
           <div className="stack">
             <h1 style={{ fontSize: 20 }}>That link didn't work</h1>
             <div className="notice err" role="alert">{err}</div>
-            <button className="primary" onClick={() => { setStep("email"); setErr(null); }}>Get a new link</button>
+            <button className="primary" onClick={() => { setStep("email"); setErr(null); }}>Get a sign-in code</button>
           </div>
         )}
       </div>
