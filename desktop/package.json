@@ -93,7 +93,7 @@
         "zip"
       ],
       "category": "public.app-category.productivity",
-      "icon": "resources/icons/1024x1024.png",
+      "icon": "resources/mac/AppIcon.icns",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "resources/mac/entitlements.plist",
