@@ -58,6 +58,24 @@ for hit in d.search("TODO", path="/src"): # by name and UTF-8 text content
     print(hit.path, hit.match, hit.lines)
 ```
 
+## Search by keyword or regex
+
+```python
+cursor = None
+while True:
+    page = d.search_page(r"invoice_[0-9]+", path="/logs", where="content", regex=True, cursor=cursor)
+    for hit in page["results"]:
+        for line in hit["lines"]:
+            print(hit["path"], line["line"], line["text"])
+    if page["partialReasons"]:
+        print("Partial coverage", page["partialReasons"])
+    cursor = page["cursor"]
+    if not cursor:
+        break
+```
+
+Use `d.search("invoice")` for a list of keyword hits. [Search limits](https://remotessd.com/docs#server-side-search)
+
 ## Writing
 
 ```python

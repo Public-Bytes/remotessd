@@ -57,6 +57,14 @@ remotessd watch [--json]                       print changes as they happen
 remotessd help                                 all commands; remotessd COMMAND --help for one
 ```
 
+## Search without downloading files
+
+```sh
+remotessd search --path /logs --in content --regex 'invoice_[0-9]+'
+```
+
+Omit `--regex` for a literal substring. Use `--json` for machine-readable results. If the response has a cursor, repeat the query with `--cursor "$cursor"`. Check `partialReasons` on every page. [Search limits](https://remotessd.com/docs#server-side-search)
+
 ## Clone a Git repository on the server
 
 `clone` asks the drive to fetch a repository and write its files itself, so nothing passes through your

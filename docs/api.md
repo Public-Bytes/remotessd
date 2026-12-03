@@ -573,7 +573,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `move` | Moves or renames a file or folder. |
 | `delete` | Deletes a file or an empty folder. |
 | `make_folder` | Creates a folder with its parents. |
-| `search` | Searches by name and by content. |
+| `search` | Searches names and UTF-8 text by keyword or regex. Returns matching lines and continuation cursors. |
 | `list_versions` | Lists a file's saved versions (kept 30 days), newest first, with vid, version, time, size, who saved it and how (merge, restore, deleted). Read-only. |
 | `read_version` | Reads an old version by `vid` or `version`; answers like `read_file`. Read-only. |
 | `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |

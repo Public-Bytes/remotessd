@@ -36,6 +36,14 @@ If the person already made an agent key in the web app (Agent keys, New key), se
 To check the connection, call the `whoami` tool. It touches no files and answers like
 {"drive":"...","folder":"/","read_only":false,"expires":null}.
 
+## Search with a connected agent
+
+The MCP search tool accepts {"query":"invoice_[0-9]+","in":"content","regex":true}.
+Omit regex for a literal keyword or phrase. Set path to search a folder. Results include paths and
+line numbers within the key’s scope. Follow any continuation cursor using the same arguments,
+even after an empty page. Check partial coverage messages for skipped files or lines.
+Search covers UTF-8 text up to 8 MiB per file. Examples: https://remotessd.com/docs#server-side-search
+
 ## Optional: an agent key approved by email (no browser on your side)
 
 For agents on a server or VM that can't open a browser, and only with the person's go-ahead:
