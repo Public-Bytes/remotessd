@@ -44,7 +44,7 @@ SMALL = 8 * 1024 * 1024  # up to this size a file goes up or down in one request
 
 # Content-defined chunking (FastCDC with normalized chunking, 32-bit gear hash), the same as mount/cdc.go
 # and worker/src/cdc.js: identical content gives identical chunks in every client, so a chunk stored by
-# one client is never uploaded again by another. test/cdc-cross-client.mjs checks it.
+# one client is never uploaded again by another. scripts/test-cdc-cross-client.mjs checks it.
 _MIN, _AVG, _MAX = 256 * 1024, 1024 * 1024, CHUNK
 _MASK_S, _MASK_L = (0xFFFFFFFF << 10) & 0xFFFFFFFF, (0xFFFFFFFF << 14) & 0xFFFFFFFF  # 22 and 18 high bits
 

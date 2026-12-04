@@ -13,6 +13,7 @@
     "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help'",
     "test:release": "bash release/test-release.sh",
     "test:uptime": "node uptime/test/test-check.mjs",
+    "test:cdc": "node scripts/test-cdc-cross-client.mjs",
     "test:python": "python3 -m pytest -q python/tests/test_offline.py",
     "test:mount": "cd mount && go vet ./... && go test ./...",
     "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime",
