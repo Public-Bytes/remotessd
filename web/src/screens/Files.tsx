@@ -527,11 +527,20 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
   const [files, setFiles] = useState<Deleted[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
+  const [sure, setSure] = useState<string | null>(null); // the path (or "all") whose second click deletes it for good
   useEffect(() => { drive.deleted(dir).then((r) => setFiles(r.files), (x) => { setErr(errText(x)); setFiles([]); }); }, [dir]);
   const rel = (p: string) => (dir === "/" ? p.slice(1) : p.slice(dir.length + 1));
   const undelete = async (f: Deleted) => {
     setWorking(f.path);
     try { await drive.undelete(f.path); setFiles((x) => x!.filter((y) => y.path !== f.path)); onDone(); toast(`Brought back ${baseName(f.path)}`); }
+    catch (x) { setErr(errText(x)); }
+    setWorking(null);
+  };
+  // Deletes the history of one file or of everything listed here for good, so the space is free at once.
+  const forever = async (key: string, path: string) => {
+    if (sure !== key) { setSure(key); return; }
+    setWorking(key); setSure(null);
+    try { await drive.emptyDeleted(path); setFiles((x) => (key === "all" ? [] : x!.filter((y) => y.path !== path))); onDone(); toast(key === "all" ? "Emptied recently deleted" : `Deleted ${baseName(path)} for good`); }
     catch (x) { setErr(errText(x)); }
     setWorking(null);
   };
@@ -549,9 +558,15 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
                 <div className="tiny">{fmtWhen(f.deletedAt)} · {fmtBytes(f.size)} · {who(f.byName, f.by)}</div>
               </div>
               <button disabled={!!working} onClick={() => undelete(f)}><Icon n="undo" />{working === f.path ? "Undeleting…" : "Undelete"}</button>
+              <button className="ghost" disabled={!!working} onClick={() => forever(f.path, f.path)}><Icon n="trash" />{working === f.path ? "Deleting…" : sure === f.path ? "Sure? Can't be undone" : "Delete forever"}</button>
             </div>
           ))}
       </div>
+      {files !== null && files.length > 0 && (
+        <div className="acts">
+          <button className="ghost" disabled={!!working} onClick={() => forever("all", dir)}><Icon n="trash" />{working === "all" ? "Emptying…" : sure === "all" ? "Sure? Can't be undone" : "Empty recently deleted"}</button>
+        </div>
+      )}
     </Modal>
   );
 }

@@ -44,6 +44,9 @@ Usage: remotessd <command> [options]
   revert [--if-unchanged V] PATH VID            make old version VID the file's content again (as a new version)
   undelete PATH                                 bring back a deleted file with its last content
   deleted [--json] [--limit N] [DIR]            list files deleted in the last 30 days under DIR (default /)
+  empty-deleted PATH                            permanently remove the history of deleted files at PATH (a file,
+                                                a folder, or / for the whole drive) and free their storage now.
+                                                Can't be undone
   restore --at TIME | --undo BOOKMARK [--json]
                                                 roll the whole drive back to TIME (ISO 8601 such as
                                                 2026-12-01T09:30:00Z, or unix ms) in the last 30 days;
@@ -417,6 +420,13 @@ const cmds = {
     const b = await c.json("deleted", { path, limit: opts.limit });
     if (opts.json) return out(JSON.stringify(b.files, null, 2) + "\n");
     for (const f of b.files) out(`${fmtTime(f.deletedAt)} ${String(f.size).padStart(12)} ${(f.byName || f.by || "-").padEnd(16)} ${f.path}\n`);
+  },
+  async "empty-deleted"(argv, c) {
+    const { pos } = parseArgs(argv, {});
+    need(pos, 1, "empty-deleted PATH   (use / for every deleted file)");
+    let removed = 0, freed = 0, b;
+    do { b = await c.json("emptydeleted", { path: rpath(pos[0]) }, { method: "POST" }); removed += b.removed; freed += b.freed; } while (b.more);
+    out(`removed ${removed} saved versions, freed ${freed} bytes\n`);
   },
   async restore(argv, c) {
     const { opts, pos } = parseArgs(argv, { at: "value", undo: "value", json: "bool" });

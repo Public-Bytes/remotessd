@@ -26,6 +26,7 @@ Settings for each part of remoteSSD: Worker variables and secrets, and the envir
 | `MAX_ACCOUNTS` | var | Most accounts that can be created; `0` or unset means no limit. |
 | `DRIVES` | var | Comma-separated drive names reachable with the dev `KEY` (dev mode). |
 | `RELEASES_PREFIX` | var | Key prefix of release files in the `RELEASES` bucket, served at `/releases/*` and `/install.sh` (default `releases/`). |
+| `KEY_KEEP_MS` | var, tests only | How long a revoked or expired key's row is kept (and listed) before it is deleted (default 1 day). |
 | `VERSION_RETENTION_MS` | var, tests only | How long file history is kept after a version is replaced (default 30 days). |
 | `CHUNK_GRACE_MS`, `CHUNK_SWEEP_MS`, `CLEANUP_EVERY_MS` | var, tests only | Cleanup timing: an unused chunk's minimum age before it is marked for deletion (default 1 day), the wait between marking and deleting it from R2 (10 minutes), and how often the cleanup alarm runs (6 hours). |
 

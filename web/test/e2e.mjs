@@ -264,6 +264,16 @@ async function run(combo) {
     await ctx.request.post(`${APP}/d/-/rm?path=${F}`, { headers: H });
     await ctx.request.post(`${APP}/d/-/rmdir?path=/history`, { headers: H });
     await row("/history").waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Recently deleted" }).click();
+    const gone = page.locator(`.modal [data-deleted="${F}"]`);
+    await gone.waitFor();
+    await gone.getByRole("button", { name: "Delete forever" }).click(); // the first click asks, the second deletes
+    await gone.getByRole("button", { name: /Sure/ }).click();
+    await gone.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "Recently deleted" }).click();
+    check(t("recently deleted: delete forever removes the file's history"), await page.locator(".modal").getByText("Nothing deleted here lately.").isVisible());
+    await page.getByRole("button", { name: "Close" }).click();
     if (ONLY === "versions") {
       check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
       await browser.close(); return;
