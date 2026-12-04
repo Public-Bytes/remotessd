@@ -23,6 +23,7 @@
 #                        Staging: defaults to Cloudflare's always-pass test pair (no real widget on workers.dev).
 #   LOG_SALT             salt of the email hashes in logs and deletion records (docs/operations.md). Unset: a
 #                        random one is created on the first deploy and kept afterwards.
+#   COPY_BUCKET          optional: a second R2 bucket that gets a copy of file contents (docs/operations.md)
 #   ALERT_EMAIL          where operator alerts go (docs/operations.md); unset keeps them in the logs only
 #   RELEASE_VERSION      mount version to build and publish (e.g. 0.1.0); unset skips the release step
 #   RELEASE_SIGNING_KEY  with RELEASE_VERSION: the release signing key, as the one-line base64 body of its
@@ -98,7 +99,7 @@ echo "app $APP_URL"; echo "mcp $MCP_URL"
 
 say "resources"
 BUCKETS=$($W r2 bucket list 2>/dev/null || true)
-for b in "$BUCKET" "$RBUCKET"; do
+for b in "$BUCKET" "$RBUCKET" ${COPY_BUCKET:-}; do
   if grep -qE "^name:\s+$b\$" <<<"$BUCKETS"; then echo "r2 $b exists"; else $W r2 bucket create "$b" >/dev/null; echo "r2 $b created"; fi
 done
 DB_ID=$($W d1 list --json 2>/dev/null | json "(v.find(d => d.name === '$DB') || {}).uuid")
@@ -120,7 +121,7 @@ say "config"
 APP_CFG=$ROOT/worker/wrangler.$ENVNAME.generated.json
 MCP_CFG=$ROOT/mcp/wrangler.$ENVNAME.generated.json
 cat > "$OUT/settings.json" <<EOF
-{ "env": "$ENVNAME", "appName": "$APP_NAME", "mcpName": "$MCP_NAME", "bucket": "$BUCKET", "releasesBucket": "$RBUCKET",
+{ "env": "$ENVNAME", "appName": "$APP_NAME", "mcpName": "$MCP_NAME", "bucket": "$BUCKET", "releasesBucket": "$RBUCKET", "copyBucket": "${COPY_BUCKET:-}",
   "db": "$DB", "dbId": "$DB_ID",
   "kvId": "$KV_ID", "appUrl": "$APP_URL", "mcpUrl": "$MCP_URL", "customDomains": $CUSTOM, "rateLimitIds": $RL_IDS,
   "driveCap": $([ "$ENVNAME" = staging ] && echo "${DRIVE_CAP:-50000}" || echo null),

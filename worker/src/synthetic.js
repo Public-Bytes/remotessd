@@ -4,11 +4,11 @@
 // key check: stat, a small read of a file stored in R2, and a change-feed connection.
 // The first run writes the canary file (over the 64 KiB inline limit, so its bytes are R2 chunks).
 const CANARY = "/.synthetic/canary.bin", SIZE = 100_000, TTL = 120_000;
-let last = 0; // when the last check passed: a pass is reused for TTL so monitors don't use up the test drive's operations
+let last = { at: 0, key: "" }; // the last pass: reused for TTL, for the same key, so monitors don't use up the test drive's operations
 
 export async function synthetic(env, origin, run) {
-  const body = Date.now() - last < TTL ? { ok: true } : await check(env, origin, run);
-  if (body.ok) last = Date.now();
+  const body = env.SYNTH_KEY && last.key === env.SYNTH_KEY && Date.now() - last.at < TTL ? { ok: true } : await check(env, origin, run);
+  if (body.ok) last = { at: Date.now(), key: env.SYNTH_KEY };
   return Response.json(body, { status: body.ok ? 200 : 503, headers: { "cache-control": "no-store" } });
 }
 

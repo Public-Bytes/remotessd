@@ -37,5 +37,6 @@ const cfg = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
 const vars = JSON.parse(cfg.replace(/^\s*\/\/.*$/gm, "")).vars;
 const targets = parse(vars.TARGETS, null);
 assert.ok(Array.isArray(targets) && targets.length >= 4 && targets.every((x) => x.name && /^https:\/\//.test(x.url)));
+assert.ok(targets.some((x) => x.url.endsWith("/__synthetic") && x.body === '"ok":true'), "the real-path check is a target");
 
 console.log("PASS uptime check logic");
