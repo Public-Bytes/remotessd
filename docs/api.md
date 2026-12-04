@@ -85,7 +85,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 `GET /d/<drive>/read?path=/docs/a.txt`
 
-The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It has no chunk list, which can be too big for a header; `stat` returns the `chunks`. Use that version for a safe write afterward. A separate `stat` could race with another writer.
 
 Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
 
