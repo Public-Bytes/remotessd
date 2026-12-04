@@ -11,6 +11,15 @@ All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0
   for many different drives from one network still block the network for a minute.
 - A key with a made-up drive id is refused with 401 and leaves nothing stored on the service.
 
+## Mount 0.2.3 and desktop 0.1.3
+
+The mount (`remotessd-mount`, from `install.sh`) is at 0.2.3 and the desktop app, which bundles it, at
+0.1.3; the CLI stays at 0.2.5 and the Python SDK at 0.2.3.
+
+- The Mac mount now works when macOS connects from a kernel peer the mount did not list as local; before, the mount could be refused.
+- Finder shows the mount folder's name for the drive.
+- The Mac app icon has no white border.
+
 ## Mount 0.2.2 and desktop 0.1.2
 
 The mount (`remotessd-mount`, from `install.sh`) is at 0.2.2 and the desktop app, which bundles it, at
