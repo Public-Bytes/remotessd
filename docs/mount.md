@@ -87,7 +87,7 @@ When the drive answers that it can't take a save for now (the monthly limit is u
 storage is full, or it refuses the key for the moment), the save stays in the journal and the file
 stays visible in the mount. The mount waits for the `Retry-After` the drive sent, else up to 10
 minutes, then tries again by itself, and it tries again at once when the mount starts. While it waits,
-`-status` shows `held` (the reason) and `retryAt`. When storage is full only file content waits, so
+`-status` shows `held` (`quota`, `full`, `key` or `rate`) and `retryAt`. When storage is full only file content waits, so
 deletes still go through. Only answers that can't change, such as a folder outside the key's scope or a
 read-only key, keep the content in `<cache>/.remotessd-conflicts`. `remotessd-mount -retry-refused
 -cache <dir> -mount <dir>` writes those files back into the running mount to be sent again.

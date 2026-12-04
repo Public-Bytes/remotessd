@@ -196,7 +196,7 @@ type Journal struct {
 	count     int
 	pause     time.Time // no request starts before this
 	pauseW    time.Time // no upload of file content starts before this (storage full)
-	heldWhy   string    // why the last hold began; shown in the status while a pause lasts
+	heldWhy   string    // why the last hold began (quota, full, key or rate); shown in the status while a pause lasts
 	fails     int
 
 	uploaded, conflicts, refused int64
@@ -2148,23 +2148,22 @@ func (j *Journal) retry(err error, what string) bool {
 	until := &j.pause
 	j.heldWhy = ""
 	if held {
-		full := ae.status == 507 || ae.errno == "ENOSPC"
 		switch {
-		case full:
-			j.heldWhy, until = "the drive's storage is full", &j.pauseW
+		case ae.status == 507 || ae.errno == "ENOSPC":
+			j.heldWhy, until = "full", &j.pauseW
 		case ae.errno == "EQUOTA":
-			j.heldWhy = "the drive's monthly limit is used up"
+			j.heldWhy = "quota"
 		case ae.status == 401:
-			j.heldWhy = "the drive does not accept this key right now"
+			j.heldWhy = "key"
 		default:
-			j.heldWhy = "the drive is limiting requests from this computer"
+			j.heldWhy = "rate"
 		}
 	}
 	if t := time.Now().Add(d); t.After(*until) {
 		*until = t
 	}
 	if held {
-		j.noteErr(fmt.Sprintf("%s failed (%v); held: %s. The file stays here and is sent when the drive allows it", what, err, j.heldWhy))
+		j.noteErr(fmt.Sprintf("%s failed (%v); held (%s). The file stays here and is sent when the drive allows it", what, err, j.heldWhy))
 	} else {
 		j.noteErr(fmt.Sprintf("%s failed (%v); retrying", what, err))
 	}
