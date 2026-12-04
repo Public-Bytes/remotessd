@@ -1479,7 +1479,7 @@ export default {
       case "read": {
         const r = await stub.op("read", { ...a, vid: num(u.searchParams.get("vid")), version: num(u.searchParams.get("version")) });
         if (r.status !== 200) return out(r);
-        const { data, status, ...md } = r;
+        const { data, status, chunks, ...md } = r; // the chunk list can be megabytes; it stays out of the header
         const headers = { "x-meta": JSON.stringify(md), "accept-ranges": "bytes" };
         if (r.kind === "d") return out({ status: 400, errno: "EISDIR" });
         // Optional byte range: Range: bytes=a-b (or a-, or -n), or ?off=&len=. Answered with 206.
@@ -1505,8 +1505,8 @@ export default {
         // Big file: stream the chunks that cover [start, end) one after another, each with an R2 range,
         // so the Worker never holds the whole file in memory. Chunks vary in size ([key, size]).
         const segs = [];
-        for (let i = 0, cs = 0; i < r.chunks.length && cs < end; cs += r.chunks[i][1], i++) {
-          const [k, n] = r.chunks[i];
+        for (let i = 0, cs = 0; i < chunks.length && cs < end; cs += chunks[i][1], i++) {
+          const [k, n] = chunks[i];
           const a0 = Math.max(start, cs) - cs, a1 = Math.min(end, cs + n) - cs;
           if (a1 > a0) segs.push({ k, offset: a0, length: a1 - a0 });
         }

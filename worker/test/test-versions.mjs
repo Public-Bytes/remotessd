@@ -318,11 +318,13 @@ if (DEV_KEY) {
 // ---- cleanup (short retention on a test deployment) ----
 if (DEV_KEY && RETENTION_MS && RETENTION_MS <= 600_000) {
   const old = blob(1, 300_000), mid = blob(3, 300_000), cur = blob(2, 300_000);
+  // read's x-meta header no longer lists chunks, so take each version's chunk keys from stat while it is current
+  const chunksOf = async () => (await d(A, "stat", { path: "/gc/f.bin" })).j.chunks.map((c) => c[0]);
   await put(A, "/gc/f.bin", old);
+  const oldChunks = await chunksOf();
   await put(A, "/gc/f.bin", mid);
+  const midChunks = await chunksOf();
   await put(A, "/gc/f.bin", cur);
-  const chunksOf = async (version) => JSON.parse((await d(A, "read", { path: "/gc/f.bin", version })).h.get("x-meta")).chunks.map((c) => c[0]);
-  const oldChunks = await chunksOf(1), midChunks = await chunksOf(2);
   ok((await d(A, "chunk", { k: midChunks[0] })).status === 200, "an old version's chunk is in R2 before cleanup");
   await put(A, "/gc/small.txt", "bye\n"); await d(A, "rm", { path: "/gc/small.txt" }, { method: "POST" });
   const before = (await usage(S)).storageBytes;
