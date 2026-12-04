@@ -14,9 +14,10 @@
     "test:release": "bash release/test-release.sh",
     "test:uptime": "node uptime/test/test-check.mjs",
     "test:cdc": "node scripts/test-cdc-cross-client.mjs",
+    "test:benchmarks": "node docs/benchmarks/2026-12/verify.mjs",
     "test:python": "python3 -m pytest -q python/tests/test_offline.py",
     "test:mount": "cd mount && go vet ./... && go test ./...",
-    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime",
+    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime && npm run test:benchmarks",
     "test:offline": "npm run test:js && npm run test:python && npm run test:mount",
     "build:web": "cd web && npm ci --no-audit --no-fund && npm run build"
   },
