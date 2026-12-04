@@ -89,7 +89,9 @@ flowchart LR
 
 - **One Durable Object per drive** holds the file tree in SQLite. Small files live in the SQLite row itself.
   Larger files are split by content-defined chunking (FastCDC, about 1 MB per chunk) into immutable chunks in
-  R2, keyed by their SHA-256. An edit in the middle of a big file only uploads the chunks that changed.
+  R2, keyed by their SHA-256. The mount, the CLI, the Python SDK and the web app all cut files the same way, so
+  an edit in the middle of a big file uploads only the chunks that changed, and a chunk stored by one client is
+  never uploaded again by another.
 - **Every file has a version.** Writes can be conditional on it (`ifVersion`), which gives clients a
   compare-and-swap for safe concurrent edits.
 - **History for 30 days.** Every version of every file is kept for 30 days after it is replaced or
@@ -111,7 +113,7 @@ for what the mounted folder guarantees.
 | --- | --- |
 | Drive Worker and Durable Object | [`worker/src/drive.js`](worker/src/drive.js) is the drive (file tree, chunks, history, change feed); [`worker/src/app.js`](worker/src/app.js) adds accounts, keys, metering, billing and agent sign-up, and serves the web app; [`worker/src/ops.js`](worker/src/ops.js) is the Worker entry and adds the health check, operator metrics, alerts and account admin. D1 migrations are in [`worker/migrations-accounts/`](worker/migrations-accounts/); backup and bucket checks in [`worker/ops/`](worker/ops/); tests in [`worker/test/`](worker/test/). |
 | Mount | [`mount/`](mount/): `remotessd-mount` in Go, with the on-disk cache, write-back journal and the same chunking as the Worker (`cdc.go`). [`mount/test/`](mount/test/README.md) has the integration suite and benchmarks. |
-| CLI | [`cli/remotessd.mjs`](cli/remotessd.mjs): a dependency-free Node CLI. See [`cli/README.md`](cli/README.md). |
+| CLI | [`cli/remotessd.mjs`](cli/remotessd.mjs): a dependency-free Node CLI (chunker in `cli/cdc.mjs`). See [`cli/README.md`](cli/README.md). |
 | Python SDK | [`python/remotessd/`](python/remotessd/). See [`python/README.md`](python/README.md). |
 | MCP server | [`mcp/src/`](mcp/src/): a separate Worker (Streamable HTTP, OAuth 2.1) that reaches the drive through a service binding. |
 | Web app | [`web/src/`](web/src/): React + Vite; `npm run build` writes `web/dist`, which the drive Worker serves. |
@@ -257,6 +259,7 @@ Every Worker variable, secret and binding, and the environment variables the cli
 - [The mounted folder](docs/mount.md): when a change is safe, when others see it, lock files, options and macOS.
 - [Releases and the desktop app](docs/desktop.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
 - [Benchmarks](docs/benchmarks.md): the Linux mount on everyday developer work, and how to repeat the runs.
+- [remoteSSD and FlashDrive compared](docs/benchmarks/2026-12/README.md): four head-to-head API benchmarks, each designed and run by a different AI agent.
 - [Billing](docs/billing.md): plans, what counts as an operation, and the Stripe setup.
 - [Configuration](docs/configuration.md): Worker variables, secrets and bindings, and client environment variables.
 - [Operations](docs/operations.md): alerts, metrics, backups, restores and abuse handling for whoever runs a deployment.

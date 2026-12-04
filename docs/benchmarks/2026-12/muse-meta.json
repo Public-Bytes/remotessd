@@ -1,0 +1,168 @@
+{
+  "package_type": "independent_third_party_benchmark",
+  "schema_version": "1.0",
+  "title": "FlashDrive vs remoteSSD \u2014 head-to-head API benchmark",
+  "date": "2026-12-03",
+  "evaluator": {
+    "name": "Muse",
+    "provider": "Meta",
+    "role": "Independent third-party evaluator",
+    "affiliation_with_remotessd": "none",
+    "affiliation_with_flashdrive": "none",
+    "financial_interest_in_either_product": "none",
+    "statement": "This benchmark was conducted by Muse, a Meta AI system, acting as an independent, neutral third party. The evaluator is not affiliated with, employed by, or compensated by either remoteSSD or FlashDrive, and has no financial interest in the outcome. Both products were tested under identical conditions, with the same test code, from the same machine, in the same run."
+  },
+  "neutrality_protocol": [
+    "Same evaluator, same machine, same network, same run window for both products",
+    "Same test code and timing method for both products: direct HTTPS API calls timed end-to-end in Python (httpx)",
+    "Neither product was accessed through a different interface class than the other: no MCP for one and API for the other, no CLI for either",
+    "Identical workloads for both: same file counts, same file sizes, same file contents, same operations in the same order",
+    "Correctness was verified, not assumed: every read-back was SHA-256 hash-checked against the original content",
+    "API keys were scoped keys supplied for this benchmark run only; no key values are included in this package",
+    "All tests run are reported; results are the recorded timings from the run log"
+  ],
+  "environment": {
+    "machine": "Linux VM (Muse's computer), x86_64, Python 3.12, httpx",
+    "access_method": {
+      "remotessd": "Direct HTTPS API at app.remotessd.com (/d/-/write, /d/-/read, /d/-/list, /d/-/rm and related endpoints), Bearer key authentication",
+      "flashdrive": "Direct HTTPS API at api.flashdrive.space (/v1/sdk/context, /v1/drives/{drive_id}/uploads, /v1/drives/{drive_id}/documents, /v1/drives/{drive_id}/full-text-search and related endpoints), Bearer key authentication"
+    }
+  },
+  "workload_definition": {
+    "scratch_folder": "bench-20261203-api (fresh, per run, on each drive)",
+    "small_files": {
+      "count": 20,
+      "size_bytes_each": 1024,
+      "content_rule": "Text header identifying the file, padded with 'x' to exactly 1024 bytes; files at indices 3, 7, 11, 15, and 18 additionally contain the search phrase",
+      "search_phrase": "zqxwv-needle-phrase",
+      "search_phrase_file_indices": [
+        3,
+        7,
+        11,
+        15,
+        18
+      ]
+    },
+    "big_file": {
+      "size_bytes": 10485760,
+      "content_rule": "bytes(range(256)) repeated to exactly 10 MiB",
+      "verification": "SHA-256 of read-back compared to SHA-256 of original"
+    },
+    "operations_tested": [
+      "create_20_small_files",
+      "list_folder",
+      "read_20_small_files",
+      "update_20_small_files",
+      "search_phrase_in_5_files",
+      "write_10mb",
+      "read_10mb",
+      "move_10_files",
+      "saves_20_same_file",
+      "parallel_create_10_files",
+      "restore_old_version",
+      "delete_and_undelete"
+    ]
+  },
+  "results": {
+    "benchmark": "flashdrive_vs_remotessd",
+    "date": "2026-12-03",
+    "interface": "direct_https_api",
+    "tests": [
+      {
+        "flashdrive": 154.99,
+        "remotessd": 3.09,
+        "test": "create_20_small_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 0.3,
+        "remotessd": 0.1,
+        "test": "list_folder",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 9.51,
+        "remotessd": 1.84,
+        "test": "read_20_small_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 48.36,
+        "remotessd": 3.15,
+        "test": "update_20_small_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 1.11,
+        "flashdrive_recall": "5/5",
+        "remotessd": 0.15,
+        "remotessd_recall": "5/5",
+        "test": "search_phrase_in_5_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 14.44,
+        "remotessd": 4.49,
+        "test": "write_10mb",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 6.19,
+        "remotessd": 4.39,
+        "test": "read_10mb",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 22.11,
+        "remotessd": 1.48,
+        "test": "move_10_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 52.02,
+        "remotessd": 3.04,
+        "test": "saves_20_same_file",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 17.98,
+        "remotessd": 3.04,
+        "test": "parallel_create_10_files",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": null,
+        "flashdrive_works": false,
+        "remotessd": 0.28,
+        "remotessd_works": true,
+        "test": "restore_old_version",
+        "unit": "seconds"
+      },
+      {
+        "flashdrive": 1.08,
+        "flashdrive_delete_works": true,
+        "flashdrive_undelete_works": false,
+        "remotessd": 0.39,
+        "remotessd_works": true,
+        "test": "delete_and_undelete",
+        "unit": "seconds"
+      }
+    ]
+  },
+  "how_to_reproduce": {
+    "steps": [
+      "Obtain a scoped API key for remoteSSD and a scoped API key for FlashDrive, each with read/write access to a scratch folder/drive",
+      "On a Linux machine with Python 3.12, install httpx and the flashdrive SDK package (used only for its proxy settings helper)",
+      "Save the reproduction script from the 'reproduction_script' field of this package to bench_api.py, and bench_common.py from 'reproduction_support_module'",
+      "Feed the two keys to the script on stdin, one per line, remoteSSD key first, FlashDrive key second; the script reads keys only from stdin and embeds them in no file",
+      "Run the script; it creates the scratch folder on each drive, executes each operation in order, times it with time.perf_counter(), hash-verifies read-backs, prints one line per test per product, and writes the collected timings to /tmp/api_results.json",
+      "Compare the printed timings and the JSON output against the 'results' field of this package"
+    ],
+    "reproduction_support_module_name": "bench_common.py",
+    "reproduction_support_module_sha256": "65dd6b0f53fa02674ebffd45f8dac31a84bad0abfb0a8ad8b18b120d0b0fb5aa",
+    "reproduction_support_module": "import hashlib\n\nPHRASE = \"zqxwv-needle-phrase\"\nPHRASE_IDX = {3, 7, 11, 15, 18}\nBENCH = \"bench-20261203\"\n\ndef small_content(i, updated=False):\n    tag = \"updated\" if updated else \"bench\"\n    body = f\"{tag} file {i:02d}\\n\"\n    if i in PHRASE_IDX:\n        body += PHRASE + \"\\n\"\n    body += \"x\" * (1024 - len(body))\n    return body.encode()\n\ndef big_content():\n    return bytes(range(256)) * (10 * 1024 * 1024 // 256)\n\ndef sha(b):\n    return hashlib.sha256(b).hexdigest()\n",
+    "reproduction_script_name": "bench_api.py",
+    "reproduction_script_sha256": "35d6507efb2f9735a2f2cdbf02140de3aa4605d6412b07ee24310950884ddfff",
+    "reproduction_script": "import sys, os, json, time, uuid, hashlib\nsys.path.insert(0, \"/tmp\")\nsys.path.insert(0, \"/home/hatch/workspace/flashdrive-cli-venv/lib/python3.12/site-packages\")\nfrom bench_common import *\nimport httpx\nfrom flashdrive._proxy import proxy_settings\nfrom concurrent.futures import ThreadPoolExecutor\n\nlines = sys.stdin.read().splitlines()\nRSSD_KEY = lines[0].strip(); FD_KEY = lines[1].strip()\nassert RSSD_KEY.startswith(\"rssd_\") and FD_KEY.startswith(\"ws_\")\nB = BENCH + \"-api\"\nnames = [f\"f{i:02d}.txt\" for i in range(20)]\nRESULTS = {\"rssd\": {}, \"fd\": {}}\ndef rec(side, name, seconds=None, ok=None, note=\"\"):\n    RESULTS[side][name] = {\"s\": None if seconds is None else round(seconds, 2), \"ok\": ok, \"note\": note}\n    print(side, name, RESULTS[side][name], flush=True)\n\n# ================= remoteSSD (direct HTTPS API) =================\ndef rssd_client():\n    return httpx.Client(base_url=\"https://app.remotessd.com\", timeout=180,\n                        headers={\"Authorization\": f\"Bearer {RSSD_KEY}\"}, **proxy_settings())\nR = rssd_client()\ndef rw(cl, path, data):\n    r = cl.post(\"/d/-/write\", params={\"path\": path}, content=data, headers={\"Content-Type\": \"application/octet-stream\"})\n    r.raise_for_status(); return r\ndef rr(cl, path):\n    r = cl.get(\"/d/-/read\", params={\"path\": path}); r.raise_for_status(); return r.content\ndef rlist(cl, path):\n    r = cl.get(\"/d/-/list\", params={\"path\": path}); r.raise_for_status()\n    return [e[\"path\"] for e in r.json()[\"entries\"]]\ndef rrm(cl, path):\n    r = cl.post(\"/d/-/rm\", params={\"path\": path}); r.raise_for_status()\n\n# pre-clean probe leftovers + any prior partial bench (untimed)\nfor p in (f\"/{B}/sub/probe.txt\", f\"/{B}/probe.txt\"):\n    try: rrm(R, p)\n    except Exception: pass\ntry:\n    for e in rlist(R, f\"/{B}/sub\"):\n        try: rrm(R, e)\n        except Exception: pass\nexcept Exception: pass\ntry:\n    for e in rlist(R, f\"/{B}\"):\n        try: rrm(R, e)\n        except Exception: pass\nexcept Exception: pass\nfor p in (f\"/{B}/sub\", f\"/{B}\"):\n    try: rrm(R, p)\n    except Exception: pass\n\nBP = f\"/{B}\"\n# 1 create 20\nt = time.perf_counter()\nfor i, n in enumerate(names): rw(R, f\"{BP}/{n}\", small_content(i))\nrec(\"rssd\", \"create20\", time.perf_counter() - t, True)\n# 2 list\nt = time.perf_counter(); entries = rlist(R, BP); dt = time.perf_counter() - t\nrec(\"rssd\", \"list\", dt, sum(1 for n in names if f\"{BP}/{n}\" in entries) == 20, f\"{len(entries)} entries\")\n# 3 read 20\nt = time.perf_counter(); ok = 0\nfor i, n in enumerate(names):\n    if sha(rr(R, f\"{BP}/{n}\")) == sha(small_content(i)): ok += 1\nrec(\"rssd\", \"read20\", time.perf_counter() - t, ok == 20, f\"hash ok {ok}/20\")\n# 4 update 20\nt = time.perf_counter()\nfor i, n in enumerate(names): rw(R, f\"{BP}/{n}\", small_content(i, True))\ndt = time.perf_counter() - t\nrec(\"rssd\", \"update20\", dt, sha(rr(R, f\"{BP}/f00.txt\")) == sha(small_content(0, True)), \"spot hash f00 checked\")\n# 5 search\nt = time.perf_counter()\nr = R.get(\"/d/-/search\", params={\"q\": PHRASE, \"path\": BP}); r.raise_for_status()\nfound = {os.path.basename(x[\"path\"]) for x in r.json()[\"results\"]}\ndt = time.perf_counter() - t\nwant = {names[i] for i in PHRASE_IDX}\nrec(\"rssd\", \"search\", dt, found == want, f\"recall {len(found & want)}/5, extra {len(found - want)}\")\n# 6 big file\nbig = big_content()\nt = time.perf_counter(); rw(R, f\"{BP}/big.bin\", big); w = time.perf_counter() - t\nt = time.perf_counter(); back = rr(R, f\"{BP}/big.bin\"); rd = time.perf_counter() - t\nrec(\"rssd\", \"big_write\", w, True)\nrec(\"rssd\", \"big_read\", rd, sha(back) == sha(big), f\"size {len(back)}, hash {'ok' if sha(back)==sha(big) else 'MISMATCH'}\")\n# 7 move 10\n_mk = R.post(\"/d/-/mkdir\", params={\"path\": f\"{BP}/sub\"})\nif _mk.status_code not in (200, 409): _mk.raise_for_status()\nt = time.perf_counter()\nfor n in names[:10]:\n    R.post(\"/d/-/mv\", params={\"path\": f\"{BP}/{n}\", \"to\": f\"{BP}/sub/{n}\"}).raise_for_status()\ndt = time.perf_counter() - t\nrec(\"rssd\", \"move10\", dt, len(rlist(R, f\"{BP}/sub\")) == 10)\n# 8 saves 20\nrw(R, f\"{BP}/same.txt\", b\"save 0\")\nt = time.perf_counter()\nfor k in range(1, 21): rw(R, f\"{BP}/same.txt\", f\"save {k}\".encode())\ndt = time.perf_counter() - t\nrec(\"rssd\", \"saves20\", dt, rr(R, f\"{BP}/same.txt\").decode().strip() == \"save 20\")\n# 9 parallel 10\ndef rp_create(i):\n    cl = rssd_client(); rw(cl, f\"{BP}/p{i:02d}.txt\", f\"parallel {i}\".encode()); cl.close()\nt = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=10) as ex: list(ex.map(rp_create, range(10)))\nrec(\"rssd\", \"parallel10\", time.perf_counter() - t, True)\n# 10 version restore\nrw(R, f\"{BP}/ver.txt\", b\"version-one-content\"); rw(R, f\"{BP}/ver.txt\", b\"version-two-content\")\nt = time.perf_counter()\nvs = R.get(\"/d/-/versions\", params={\"path\": f\"{BP}/ver.txt\"}).json()\nvid = [v[\"vid\"] for v in vs[\"versions\"] if v[\"version\"] == 1][0]\nR.post(\"/d/-/revert\", params={\"path\": f\"{BP}/ver.txt\", \"vid\": vid}).raise_for_status()\ndt = time.perf_counter() - t\nrec(\"rssd\", \"version_restore\", dt, rr(R, f\"{BP}/ver.txt\").decode().strip() == \"version-one-content\", \"versions+revert timed; content verified\")\n# 11 delete + undelete\nrw(R, f\"{BP}/del.txt\", b\"delete-me-content\")\nt = time.perf_counter()\nrrm(R, f\"{BP}/del.txt\")\nR.post(\"/d/-/undelete\", params={\"path\": f\"{BP}/del.txt\"}).raise_for_status()\ndt = time.perf_counter() - t\nrec(\"rssd\", \"delete_undelete\", dt, rr(R, f\"{BP}/del.txt\").decode().strip() == \"delete-me-content\")\n# cleanup rssd\nfor p in [f\"{BP}/sub/{n}\" for n in names[:10]] + [f\"{BP}/{n}\" for n in names[10:]] + \\\n         [f\"{BP}/big.bin\", f\"{BP}/same.txt\", f\"{BP}/ver.txt\", f\"{BP}/del.txt\"] + \\\n         [f\"{BP}/p{i:02d}.txt\" for i in range(10)] + [f\"{BP}/sub\", BP]:\n    try: rrm(R, p)\n    except Exception as e: print(\"rssd cleanup miss\", p, str(e)[:80], flush=True)\ntry:\n    root = R.get(\"/d/-/list\", params={\"path\": \"/\"}).json()\n    print(\"rssd bench gone:\", not any(e[\"path\"].rstrip(\"/\") == BP for e in root[\"entries\"]), flush=True)\nexcept Exception as e: print(\"rssd cleanup check err\", str(e)[:100], flush=True)\nR.close()\n\n# ================= FlashDrive (direct HTTPS API) =================\nFDH = {\"Authorization\": f\"Bearer {FD_KEY}\", \"Flashdrive-Client\": \"flashdrive-sdk/1.1.3\",\n       \"Flashdrive-Source\": \"sdk\", \"Flashdrive-Write-Protocol\": \"server-v1\"}\ndef fd_client(): return httpx.Client(base_url=\"https://api.flashdrive.space\", timeout=300, headers=FDH, **proxy_settings())\ndef tx_client(): return httpx.Client(timeout=300, **proxy_settings())\nF = fd_client(); T = tx_client()\nctx = F.get(\"/v1/sdk/context\").json(); DRIVE = ctx[\"default_drive_id\"]\n\n# pre-clean: delete existing bench folder if present (untimed)\ndef fd_delete_folder_recursive(fid_):\n    g = F.get(f\"/v1/drives/{DRIVE}/folders/{fid_}\")\n    etag = g.headers.get(\"etag\") or (g.json().get(\"etag\") if g.status_code < 300 else None)\n    r = F.delete(f\"/v1/drives/{DRIVE}/folders/{fid_}\", params={\"recursive\": \"true\"},\n                 headers={\"Idempotency-Key\": str(uuid.uuid4()), \"If-Match\": etag})\n    if r.status_code >= 300: return\n    try: op = r.json().get(\"operation_id\")\n    except Exception: op = None\n    for _ in range(60):\n        if not op: break\n        s = F.post(f\"/v1/drives/{DRIVE}/folder-deletions/{op}/step\", json={}, headers={\"Idempotency-Key\": str(uuid.uuid4())})\n        if s.status_code >= 300: break\n        if s.json().get(\"state\") == \"finished\": break\n        time.sleep(0.5)\n\nfl = F.get(f\"/v1/drives/{DRIVE}/folders\", params={\"limit\": 100}).json()\nfor f in fl.get(\"data\", []):\n    if f[\"name\"] == B: fd_delete_folder_recursive(f[\"id\"])\n\nfid = F.post(f\"/v1/drives/{DRIVE}/folders/ensure\", json={\"paths\": [B]},\n             headers={\"Idempotency-Key\": str(uuid.uuid4())}).json()[\"folders\"][0][\"id\"]\n\ndef fd_upload(cl, tc, name, data, folder_id):\n    fmt = name.rsplit(\".\", 1)[-1].lower()\n    if fmt not in (\"txt\", \"md\", \"pdf\", \"docx\"): fmt = \"file\"\n    body = {\"filename\": name, \"format\": fmt, \"size_bytes\": len(data),\n            \"sha256\": hashlib.sha256(data).hexdigest(),\n            \"external_id\": str(uuid.uuid4()), \"metadata\": {}, \"folder_id\": folder_id}\n    op = str(uuid.uuid4())\n    r = cl.post(f\"/v1/drives/{DRIVE}/uploads\", json=body, headers={\"Idempotency-Key\": op + \"-create\"})\n    r.raise_for_status(); uid_ = r.json()[\"id\"]\n    st = cl.get(f\"/v1/drives/{DRIVE}/uploads/{uid_}\").json()\n    if st.get(\"state\") == \"awaiting_content\":\n        tr = cl.post(f\"/v1/drives/{DRIVE}/uploads/{uid_}/transfer\", json={}, headers={\"Idempotency-Key\": op + \"-transfer\"}).json()\n        if tr.get(\"transport\") == \"direct\":\n            hdrs = dict(tr[\"headers\"]); hdrs[\"Content-Length\"] = str(len(data))\n            pr = tc.put(tr[\"url\"], content=data, headers=hdrs); pr.raise_for_status()\n            comp = {\"transport\": \"direct\"}\n        elif tr.get(\"transport\") == \"proxy\":\n            pr = cl.put(f\"/v1/drives/{DRIVE}/uploads/{uid_}/content\", content=data,\n                        headers={\"Idempotency-Key\": op + \"-content\", \"Content-Type\": \"application/octet-stream\"})\n            pr.raise_for_status(); comp = {}\n        else:\n            raise RuntimeError(f\"transport {tr.get('transport')}\")\n        cl.post(f\"/v1/drives/{DRIVE}/uploads/{uid_}/complete\", json=comp, headers={\"Idempotency-Key\": op + \"-complete\"}).raise_for_status()\n    for _ in range(600):\n        v = cl.get(f\"/v1/drives/{DRIVE}/uploads/{uid_}\").json()\n        if v.get(\"state\") == \"accepted\":\n            doc_id = v.get(\"document_id\")\n            if not doc_id:\n                fin = v.get(\"finalization\") or {}\n                for k in (\"original\", \"recovery\"):\n                    if isinstance(fin.get(k), dict) and fin[k].get(\"id\"): doc_id = fin[k][\"id\"]\n            return doc_id\n        if v.get(\"state\") in (\"failed\", \"expired\"): raise RuntimeError(f\"upload {v.get('state')}\")\n        time.sleep(0.25)\n    raise RuntimeError(\"upload poll timeout\")\n\ndef fd_doc(cl, doc_id):\n    return cl.get(f\"/v1/drives/{DRIVE}/documents/{doc_id}\").json()\ndef fd_read_bytes(cl, tc, doc_id):\n    r = cl.post(f\"/v1/drives/{DRIVE}/documents/{doc_id}/source/link\", json={}); r.raise_for_status()\n    g = tc.get(r.json()[\"url\"]); g.raise_for_status(); return g.content\ndef fd_update(cl, doc_id, text):\n    snap = fd_doc(cl, doc_id)\n    body = {\"text\": text, \"metadata\": snap.get(\"metadata\") or {}, \"folder_id\": snap.get(\"folder_id\")}\n    r = cl.put(f\"/v1/drives/{DRIVE}/documents/{doc_id}\", json=body,\n               headers={\"Idempotency-Key\": str(uuid.uuid4()), \"If-Match\": f'\"{snap[\"latest_revision\"]}\"'})\n    r.raise_for_status()\n    return r.json()[\"documents\"][0][\"revision\"]\n\n# 1 create 20\ndocs = {}\nt = time.perf_counter()\nfor i, n in enumerate(names): docs[n] = fd_upload(F, T, n, small_content(i), fid)\nrec(\"fd\", \"create20\", time.perf_counter() - t, len(docs) == 20, f\"{len(docs)}/20 uploaded+accepted\")\n# 2 list\nt = time.perf_counter()\nlst = F.get(f\"/v1/drives/{DRIVE}/documents\", params={\"limit\": 100, \"folder_id\": fid}).json()[\"data\"]\ndt = time.perf_counter() - t\nrec(\"fd\", \"list\", dt, len(lst) == 20, f\"{len(lst)} docs\")\n# 3 read 20 (byte mode via /text offset/length)\nt = time.perf_counter(); ok = 0\nfor i, n in enumerate(names):\n    r = F.get(f\"/v1/drives/{DRIVE}/documents/{docs[n]}/text\", params={\"offset\": 0, \"length\": 32768})\n    if sha(r.json()[\"text\"].encode()) == sha(small_content(i)): ok += 1\nrec(\"fd\", \"read20\", time.perf_counter() - t, ok == 20, f\"hash ok {ok}/20\")\n# 4 update 20\nt = time.perf_counter()\nfor i, n in enumerate(names): fd_update(F, docs[n], small_content(i, True).decode())\ndt = time.perf_counter() - t\nr = F.get(f\"/v1/drives/{DRIVE}/documents/{docs['f00.txt']}/text\", params={\"offset\": 0, \"length\": 32768})\nrec(\"fd\", \"update20\", dt, sha(r.json()[\"text\"].encode()) == sha(small_content(0, True)), \"spot hash f00 checked\")\n# 5 search with indexing retries\nwant_ids = {docs[names[i]] for i in PHRASE_IDX}\nt0 = time.perf_counter(); found = set(); attempts = 0\nwhile attempts < 10:\n    attempts += 1\n    r = F.post(f\"/v1/drives/{DRIVE}/full-text-search\",\n               json={\"query\": PHRASE, \"mode\": \"phrase\", \"folder_id\": fid, \"limit\": 50})\n    r.raise_for_status()\n    found = {x[\"document_id\"] for x in r.json()[\"results\"]}\n    if want_ids <= found: break\n    time.sleep(6)\ndt = time.perf_counter() - t0\nrec(\"fd\", \"search\", dt, want_ids <= found and not (found - set(docs.values())),\n    f\"recall {len(found & want_ids)}/5, extra {len(found - set(docs.values()))}, attempts {attempts} (incl. indexing waits)\")\n# 6 big file\nt = time.perf_counter(); bid = fd_upload(F, T, \"big.bin\", big, fid); w = time.perf_counter() - t\nt = time.perf_counter(); back = fd_read_bytes(F, T, bid); rd = time.perf_counter() - t\nrec(\"fd\", \"big_write\", w, bid is not None)\nrec(\"fd\", \"big_read\", rd, sha(back) == sha(big), f\"size {len(back)}, hash {'ok' if sha(back)==sha(big) else 'MISMATCH'}\")\ndocs[\"big.bin\"] = bid\n# 7 move 10\nsub_id = F.post(f\"/v1/drives/{DRIVE}/folders\", json={\"name\": \"sub\", \"parent_folder_id\": fid},\n                headers={\"Idempotency-Key\": str(uuid.uuid4())}).json()[\"id\"]\nt = time.perf_counter()\nfor n in names[:10]:\n    snap = fd_doc(F, docs[n])\n    r = F.patch(f\"/v1/drives/{DRIVE}/documents/{docs[n]}\", json={\"folder_id\": sub_id},\n                headers={\"Idempotency-Key\": str(uuid.uuid4()), \"If-Match\": f'\"{snap[\"latest_revision\"]}\"'})\n    r.raise_for_status()\ndt = time.perf_counter() - t\nlst2 = F.get(f\"/v1/drives/{DRIVE}/documents\", params={\"limit\": 100, \"folder_id\": sub_id}).json()[\"data\"]\nrec(\"fd\", \"move10\", dt, len(lst2) == 10, f\"{len(lst2)} in sub\")\n# 8 saves 20\nsid = fd_upload(F, T, \"same.txt\", b\"save 0\", fid); docs[\"same.txt\"] = sid\nrev = fd_doc(F, sid)[\"latest_revision\"]\nt = time.perf_counter()\nfor k in range(1, 21):\n    snap_rev = rev\n    body = {\"text\": f\"save {k}\", \"metadata\": {}, \"folder_id\": fid}\n    r = F.put(f\"/v1/drives/{DRIVE}/documents/{sid}\", json=body,\n              headers={\"Idempotency-Key\": str(uuid.uuid4()), \"If-Match\": f'\"{snap_rev}\"'})\n    r.raise_for_status(); rev = r.json()[\"documents\"][0][\"revision\"]\ndt = time.perf_counter() - t\nr = F.get(f\"/v1/drives/{DRIVE}/documents/{sid}/text\", params={\"offset\": 0, \"length\": 32768})\nrec(\"fd\", \"saves20\", dt, r.json()[\"text\"].strip() == \"save 20\")\n# 9 parallel 10\ndef fd_pcreate(i):\n    cl = fd_client(); tc = tx_client()\n    d = fd_upload(cl, tc, f\"p{i:02d}.txt\", f\"parallel {i}\".encode(), fid)\n    cl.close(); tc.close(); return d\nt = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=10) as ex: pdocs = list(ex.map(fd_pcreate, range(10)))\nrec(\"fd\", \"parallel10\", time.perf_counter() - t, all(pdocs), f\"{sum(1 for d in pdocs if d)}/10\")\n# 10 version restore\nrec(\"fd\", \"version_restore\", None, False, \"not available: no document version/restore endpoint in the FlashDrive API contract\")\n# 11 delete + undelete attempt\ndid = fd_upload(F, T, \"del.txt\", b\"delete-me-content\", fid)\nsnap = fd_doc(F, did)\nt = time.perf_counter()\nr = F.delete(f\"/v1/drives/{DRIVE}/documents/{did}\",\n             headers={\"Idempotency-Key\": str(uuid.uuid4()), \"If-Match\": f'\"{snap[\"latest_revision\"]}\"'})\nr.raise_for_status()\ndt = time.perf_counter() - t\ngone = F.get(f\"/v1/drives/{DRIVE}/documents/{did}\").status_code == 404\nrestore_note = \"no restore endpoint in API contract\"\ntry:\n    rr_ = F.post(f\"/v1/drives/{DRIVE}/documents/{did}/restore\", json={})\n    restore_note = f\"POST /documents/{{id}}/restore answered HTTP {rr_.status_code}\"\nexcept Exception as e:\n    restore_note = f\"restore attempt error: {str(e)[:80]}\"\nrec(\"fd\", \"delete_undelete\", dt, False, f\"delete works (doc gone: {gone}, to 1-hour trash); undelete not available \u2014 {restore_note}\")\n# cleanup fd\ntry:\n    fd_delete_folder_recursive(fid)\n    fl2 = F.get(f\"/v1/drives/{DRIVE}/folders\", params={\"limit\": 100}).json()\n    print(\"fd bench gone:\", not any(f[\"name\"] == B for f in fl2.get(\"data\", [])), flush=True)\nexcept Exception as e:\n    print(\"fd cleanup err\", str(e)[:150], flush=True)\nF.close(); T.close()\njson.dump(RESULTS, open(\"/tmp/api_results.json\", \"w\"), indent=1)\nprint(\"ALL DONE\", flush=True)\n"
+  }
+}

@@ -182,4 +182,5 @@ export function brandEmail({ intro, button, link, foot, extra = "" }) {
 <p style="font-size:12px;line-height:1.5;color:#8a8fa3;margin:16px 0 0;word-break:break-all">Or paste this address into your browser: ${esc(link)}</p>
 </td></tr></table></td></tr></table></body></html>`;
 }
+
 export { esc as escapeHtml };

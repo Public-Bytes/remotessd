@@ -2,10 +2,12 @@
 // The session is a bearer key kept in localStorage (no cookies), so the same code works in a browser tab,
 // the Electron shell and the Capacitor shells.
 
+import { split } from "./cdc";
+
 const SESSION = "remotessd_session";
 const EMAIL = "remotessd_email";
 export const CLIENT_ID = "web-" + Math.random().toString(36).slice(2, 10);
-export const CHUNK = 4 * 1024 * 1024;
+export const CHUNK = 4 * 1024 * 1024; // files up to this size upload in one request
 
 const store = {
   get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
@@ -92,63 +94,79 @@ const q = (o: Record<string, string | number | undefined>) =>
 const d = (op: string, o: Record<string, string | number | undefined> = {}) => `/d/-/${op}?${q(o)}`;
 
 export const drive = {
-  list: (path: string) => json<{ dir: Entry; entries: Entry[] }>(d("list", { path })),
+  // A long folder comes in pages of 1000; the pages are joined here.
+  async list(path: string): Promise<{ dir: Entry; entries: Entry[] }> {
+    let r = await json<{ dir: Entry; entries: Entry[]; next?: string | null }>(d("list", { path, limit: 1000 }));
+    const entries = r.entries;
+    while (r.next) { r = await json(d("list", { path, limit: 1000, cursor: r.next })); entries.push(...r.entries); }
+    return { dir: r.dir, entries };
+  },
   stat: (path: string) => json<Entry>(d("stat", { path })),
   mkdir: (path: string) => json<Entry>(d("mkdir", { path }), { method: "POST" }),
   mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
-  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
+  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
   read: (path: string, vid?: number) => req(d("read", { path, vid })),
   versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
   undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
+  // Permanently removes the history of deleted files at path ("/" is the whole drive); repeats until the drive says it is done.
+  emptyDeleted: async (path: string) => { let r; do r = await json<{ removed: number; more?: boolean }>(d("emptydeleted", { path }), { method: "POST" }); while (r.more); },
   deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
   restore: (o: { t: number } | { bookmark: string }) =>
     json<{ bookmark: string; undo: string; how: "recorded" | "approximate" | "bookmark"; at: number | null; exact: boolean }>(d("restore", o), { method: "POST" }),
   clone: (b: { url: string; path: string; ref?: string; token?: string }) =>
     json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
   cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),
-  async removeTree(path: string, onStep?: (p: string) => void): Promise<void> {
-    const { entries } = await drive.list(path);
-    for (const e of entries) {
-      if (e.kind === "d") await drive.removeTree(e.path, onStep);
-      else { onStep?.(e.path); await drive.rm(e.path); }
+  // The server deletes a folder tree a few thousand files per request; onStep gets the count so far.
+  async removeTree(path: string, onStep?: (removed: number) => void): Promise<void> {
+    for (let n = 0, more = true; more;) {
+      const r = await json<{ removed: number; more: boolean }>(d("rmtree", { path }), { method: "POST" });
+      n += r.removed; more = r.more; onStep?.(n);
     }
-    await drive.rmdir(path);
   },
-  // Small files in one request; bigger ones in 4 MB parts, 4 at a time, then one commit, so the file
-  // appears all at once. onProgress gets bytes sent so far.
+  // Files up to 4 MB in one request. A bigger file is cut into content-defined chunks (cdc.ts, the same
+  // cuts as the mount); one commit lists them, the drive answers with the chunks it lacks, only those go up
+  // (4 at a time), and a second commit makes the file appear all at once. onProgress gets bytes sent so far
+  // (a chunk the drive already has counts as sent at once).
   async upload(path: string, file: Blob, onProgress?: (sent: number) => void, signal?: AbortSignal): Promise<Entry> {
     if (file.size <= CHUNK) {
       const r = await json<Entry>(d("write", { path }), { method: "POST", body: file, signal });
       onProgress?.(file.size);
       return r;
     }
-    const n = Math.ceil(file.size / CHUNK);
-    const keys: [string, number][] = new Array(n); // the drive's chunk list: [key, size]
-    let next = 0, sent = 0;
-    const worker = async () => {
-      while (next < n) {
-        const i = next++;
-        const part = file.slice(i * CHUNK, Math.min((i + 1) * CHUNK, file.size));
-        let tries = 0;
-        for (;;) {
-          try {
-            const r = await json<{ key: string }>(d("chunk"), { method: "PUT", body: part, signal });
-            keys[i] = [r.key, part.size]; break;
-          } catch (e) {
-            if (signal?.aborted || (e instanceof ApiError && e.status < 500) || ++tries >= 3) throw e;
-            await new Promise((res) => setTimeout(res, 500 * tries));
+    const pieces = await split(file);
+    const chunks = pieces.map((p) => [`${session.drive}/c/${p.hash}`, p.len]);
+    const commit = () => json<Entry>(d("commit", { path }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size: file.size, chunks }), signal });
+    let sent = 0;
+    try { return await commit(); } catch (e) {
+      if (!(e instanceof ApiError && e.errno === "EMISSING")) throw e;
+      const missing = new Set<string>(e.body.missing);
+      sent = pieces.reduce((n, p, i) => n + (missing.has(chunks[i][0] as string) ? 0 : p.len), 0);
+      onProgress?.(sent);
+      const todo = pieces.filter((_, i) => missing.delete(chunks[i][0] as string));
+      let next = 0;
+      const worker = async () => {
+        while (next < todo.length) {
+          const p = todo[next++];
+          const part = file.slice(p.off, p.off + p.len);
+          let tries = 0;
+          for (;;) {
+            try { await json(d("chunk"), { method: "PUT", body: part, signal }); break; } catch (err) {
+              if (signal?.aborted || (err instanceof ApiError && err.status < 500) || ++tries >= 3) throw err;
+              await new Promise((res) => setTimeout(res, 500 * tries));
+            }
           }
+          sent += p.len; onProgress?.(sent);
         }
-        sent += part.size; onProgress?.(sent);
-      }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
-    return json<Entry>(d("commit", { path }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size: file.size, chunks: keys }), signal });
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+    }
+    return commit();
   },
 };
+
 
 // ---- change feed
 export type FeedEvent = { type: string; path: string; to?: string; dir?: boolean; c?: string; t: number };

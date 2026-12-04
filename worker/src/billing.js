@@ -143,7 +143,8 @@ async function webhook(req, env) {
       break;
     }
   }
-  // Recorded after it worked: if it failed, Stripe sends it again and it is applied then.
+  // Recorded only after the plan change was applied: otherwise answer 500, so Stripe sends the event again.
+  if (result.applied === false) return J({ errno: "EIO", error: "the plan change was not applied", result }, 500);
   await db.prepare("INSERT OR IGNORE INTO stripe_events(id,type,received) VALUES(?,?,?)").bind(ev.id, ev.type, Date.now()).run();
   if (Math.random() < 0.01) await db.prepare("DELETE FROM stripe_events WHERE received<?").bind(Date.now() - 90 * 86400_000).run();
   console.log(JSON.stringify({ stripeEvent: ev.id, type: ev.type, result }));
@@ -198,7 +199,10 @@ export async function billingApi(req, env, u, path, session) {
       success_url: `${back}${back.includes("?") ? "&" : "?"}ok=1`, cancel_url: back,
       metadata: meta, subscription_data: { metadata: meta },
       managed_payments: env.MANAGED_PAYMENTS === "on" ? undefined : { enabled: false },
-    });
+    }, `remotessd-checkout-${acct.id}-${plan}-${seats}-${Math.floor(Date.now() / 600_000)}`);
+    // One checkout in progress per account: a repeat of the same request (same ten minutes) gets the same
+    // session back from Stripe, and any other open session of this customer is expired.
+    for (const o of (await stripe(env, "GET", "checkout/sessions", { customer, status: "open", limit: 100 })).data) if (o.id !== cs.id) await stripe(env, "POST", `checkout/sessions/${o.id}/expire`);
     return J({ url: cs.url, id: cs.id, plan, seats });
   }
 

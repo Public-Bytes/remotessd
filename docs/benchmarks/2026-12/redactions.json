@@ -1,0 +1,119 @@
+{
+  "description": "Fields and lines changed before publication. Every other byte of each file is unchanged. Original values are not included. JSON reports list changed fields by path; text files list changed lines by line number.",
+  "files": {
+    "grok-bot.json": {
+      "original_sha256": "d924955eb98bcdcbf3f41a5b485d60aea5b7b3d8eccfbe724a3c651f58c1d9e1",
+      "published_sha256": "55df8a79bd851181f4d85ee02866dc724a18f0877960d85a09bdc3ddcc36d1bb",
+      "changes": [
+        {
+          "path": "provenance.requested_by",
+          "reason": "Private name of the person who commissioned the run.",
+          "replacement": "the remoteSSD developer"
+        },
+        {
+          "path": "provenance.credentials",
+          "reason": "Private name of the person who commissioned the run.",
+          "replacement": "API keys supplied by the remoteSSD developer for his own FlashDrive workspace and RemoteSSD drive. Keys are NOT included in this bundle."
+        },
+        {
+          "path": "artifacts.raw_csv.path",
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "raw-20261203-223035.csv"
+        },
+        {
+          "path": "artifacts.chart_png.path",
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "raw-20261203-223035-chart.png"
+        },
+        {
+          "path": "artifacts.summary_json.path",
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "raw-20261203-223035-summary.json"
+        },
+        {
+          "path": "artifacts.scripts[\"bench.py\"].path",
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "bench.py"
+        },
+        {
+          "path": "artifacts.scripts[\"analyze.py\"].path",
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "analyze.py"
+        }
+      ]
+    },
+    "muse-meta.json": {
+      "original_sha256": "b086da21919a28e636e517f9ef9eb015df34e867e60523fef21db412b13c07af",
+      "published_sha256": "b086da21919a28e636e517f9ef9eb015df34e867e60523fef21db412b13c07af",
+      "changes": []
+    },
+    "openai-codex.json": {
+      "original_sha256": "44e335deb19050c107b4483fc5216e43f033f601ae16a2a4a685bd97c76b1e2d",
+      "published_sha256": "44e335deb19050c107b4483fc5216e43f033f601ae16a2a4a685bd97c76b1e2d",
+      "changes": []
+    },
+    "cursor-cloud-agent.json": {
+      "original_sha256": "ba3222c464d725af2d590104ba31ad7fb222afc1a91197330407b53eb8f1db39",
+      "published_sha256": "86d7a17e3418acc9c25c1765c7921977128eba06a1619043be6d0aa97215cfd3",
+      "changes": [
+        {
+          "path": "independence.executor.agentRunUrl",
+          "reason": "Link to a private agent run.",
+          "replacement": "withheld"
+        },
+        {
+          "path": "independence.executor.agentRunId",
+          "reason": "Identifier of a private agent run.",
+          "replacement": "withheld"
+        },
+        {
+          "path": "methodology.environment.repository",
+          "reason": "Address of a temporary private repository.",
+          "replacement": "withheld (temporary private repository)"
+        },
+        {
+          "path": "integrity.howToCite",
+          "reason": "Contains the identifier of a private agent run.",
+          "replacement": "Independent H2H (Cursor Cloud Agent run withheld), FlashDrive vs RemoteSSD HTTPS create+read, 2026-12-04."
+        }
+      ]
+    },
+    "grok-bot/full-run.log": {
+      "original_sha256": "24c3510fd9caf68f1ea0eda4a0bc9f71e2689c1b6770635e6fd30a0fea7f13bd",
+      "published_sha256": "f03aea4be96c76e77d09fbfd9e624f38bc8b3afe6d17be01e31fb1f9be472549",
+      "changes": [
+        {
+          "line": 59,
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "22:42:59 CSV raw-20261203-223035.csv"
+        }
+      ]
+    },
+    "grok-bot/make_bundle.py": {
+      "original_sha256": "c24008aa182a064a282fa6b36f659f4f2aee0bcd40fda4d0641a4ce2255b5200",
+      "published_sha256": "b9e397a2a61ef8fd888ffe189f5f50b680e37865676fdaf0a5ba74c263647ad5",
+      "changes": [
+        {
+          "line": 60,
+          "reason": "Private name of the person who commissioned the run, replaced as in grok-bot.json.",
+          "replacement": "  \"requested_by\": \"the remoteSSD developer\","
+        },
+        {
+          "line": 61,
+          "reason": "Private name of the person who commissioned the run, replaced as in grok-bot.json.",
+          "replacement": "  \"credentials\": \"API keys supplied by the remoteSSD developer for his own FlashDrive workspace and RemoteSSD drive. Keys are NOT included in this bundle.\","
+        },
+        {
+          "line": 124,
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "  \"summary_json\": {\"path\": \"raw-20261203-223035-summary.json\", \"sha256\": sha(\"results/raw-20261203-223035-summary.json\")},"
+        },
+        {
+          "line": 125,
+          "reason": "Absolute path on the evaluator's machine, reduced to the file name.",
+          "replacement": "  \"scripts\": {n: {\"path\": n, \"sha256\": sha(n), \"source\": open(n).read()} for n in (\"bench.py\", \"analyze.py\")}"
+        }
+      ]
+    }
+  }
+}

@@ -242,13 +242,26 @@ func (a *API) holdBulk() {
 type apiErr struct {
 	status  int
 	errno   string
-	missing []string // chunk keys the drive lacks (EMISSING)
+	missing []string      // chunk keys the drive lacks (EMISSING)
+	retry   time.Duration // how long the drive asked us to wait (Retry-After, or retry_after in the body)
 }
 
 func (e *apiErr) Error() string { return fmt.Sprintf("drive: %d %s", e.status, e.errno) }
 
 var errnos = map[string]syscall.Errno{"ENOENT": syscall.ENOENT, "EEXIST": syscall.EEXIST, "ENOTEMPTY": syscall.ENOTEMPTY,
 	"EISDIR": syscall.EISDIR, "ENOTDIR": syscall.ENOTDIR, "EINVAL": syscall.EINVAL, "ECONFLICT": syscall.EBUSY, "EQUOTA": syscall.EDQUOT}
+
+// retryAfter reads the wait the drive asked for: the Retry-After header in seconds, else the body's
+// retry_after.
+func retryAfter(h http.Header, body *float64) time.Duration {
+	if n, err := strconv.ParseFloat(h.Get("Retry-After"), 64); err == nil && n > 0 {
+		return time.Duration(n * float64(time.Second))
+	}
+	if body != nil && *body > 0 {
+		return time.Duration(*body * float64(time.Second))
+	}
+	return 0
+}
 
 // netErr reports a failure to reach the drive (as opposed to an answer from it).
 func netErr(err error) bool {
@@ -335,7 +348,7 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		a.cnt.misc("bytesDown", int64(len(b)))
 		a.cnt.misc("bytesUp", int64(len(body)))
 		if res.StatusCode >= 500 {
-			lastErr = &apiErr{status: res.StatusCode, errno: "EIO"}
+			lastErr = &apiErr{status: res.StatusCode, errno: "EIO", retry: retryAfter(res.Header, nil)}
 			log.Printf("%s %s: %d %s", op, q.Get("path"), res.StatusCode, string(b[:min(len(b), 200)]))
 			if res.StatusCode == 503 && bytes.Contains(b, []byte(`"EBUSY"`)) && busy < 5 {
 				// The drive turned the request away without running it: safe to send again, even a
@@ -349,18 +362,47 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		}
 		if res.StatusCode != 200 {
 			var m struct {
-				Errno string `json:"errno"`
+				Errno      string  `json:"errno"`
+				RetryAfter float64 `json:"retry_after"`
 			}
 			json.Unmarshal(b, &m)
 			if res.StatusCode == 429 {
 				log.Printf("drive refused request (429): cap reached")
 			}
-			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno}
+			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno, retry: retryAfter(res.Header, &m.RetryAfter)}
 		}
 		return b, res.Header, nil
 	}
 	log.Printf("%s %s failed: %v", op, q.Get("path"), lastErr)
 	return nil, nil, lastErr
+}
+
+// listPage is the most entries one list request asks for (the drive's own maximum), so a long folder
+// comes in several answers of bounded size. A drive that doesn't page ignores limit and sends no next.
+const listPage = 10000
+
+// listDir fetches a folder's entries, with the bytes of its small files, following the drive's pages.
+func (a *API) listDir(dir string) ([]*Meta, error) {
+	q := url.Values{"path": {dir}, "data": {"1"}, "limit": {strconv.Itoa(listPage)}}
+	var all []*Meta
+	for {
+		b, _, err := a.call("GET", "list", q, nil)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Entries []*Meta `json:"entries"`
+			Next    string  `json:"next"`
+		}
+		if err := json.Unmarshal(b, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Entries...)
+		if res.Next == "" {
+			return all, nil
+		}
+		q.Set("cursor", res.Next)
+	}
 }
 
 func (a *API) meta(method, op string, q url.Values, body []byte) (*Meta, error) {
@@ -529,7 +571,7 @@ func (b *Batcher) send(items []*bItem, extra bool) {
 		if err == nil {
 			x := r.Results[i]
 			if x.Status != 200 {
-				res.err = &apiErr{x.Status, x.Errno, x.Missing}
+				res.err = &apiErr{status: x.Status, errno: x.Errno, missing: x.Missing}
 			} else {
 				m := x.Meta
 				res.m = &m
@@ -847,17 +889,11 @@ func (f *FS) listing(dir string) (map[string]*Meta, syscall.Errno) {
 func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) {
 	live := f.live.Load()
 	since := f.j.mark()
-	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}, "data": {"1"}}, nil)
+	list, err := f.api.listDir(dir)
 	f.cnt.misc("listFetch", 1)
-	var res struct {
-		Entries []*Meta `json:"entries"`
-	}
-	if err == nil {
-		err = json.Unmarshal(b, &res)
-	}
 	ents := map[string]*Meta{}
 	if err == nil {
-		for _, m := range res.Entries {
+		for _, m := range list {
 			if m.Kind == "f" && m.Data != nil {
 				f.cache.put(contentName(m, 0), m.Data)
 				m.Data = nil
@@ -3339,6 +3375,7 @@ func main() {
 	drainWait := flag.Duration("drain-timeout", 2*time.Minute, "on unmount, how long to wait for pending uploads")
 	status := flag.Bool("status", false, "print the status of the mount using -cache, and exit")
 	syncNow := flag.Bool("sync", false, "wait (up to -drain-timeout) until the mount using -cache has uploaded everything, and exit")
+	retryKept := flag.Bool("retry-refused", false, "save the files kept in <cache>/.remotessd-conflicts again by writing them back under -mount (the mount must be running), and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	nfsMode := flag.Bool("nfs", runtime.GOOS == "darwin", "serve the drive over NFS on 127.0.0.1 and mount it with the system NFS client (the macOS route)")
 	flag.Parse()
@@ -3354,6 +3391,17 @@ func main() {
 	}
 	if *status || *syncNow {
 		os.Exit(statusCmd(*cacheDir, *syncNow, *drainWait))
+	}
+	if *retryKept {
+		if *mnt == "" {
+			log.Fatal("-retry-refused needs -mount")
+		}
+		sent, failed := retryRefused(*cacheDir, *mnt)
+		fmt.Printf("sent %d kept files again, %d could not be sent\n", sent, failed)
+		if failed > 0 {
+			os.Exit(1)
+		}
+		return
 	}
 	base, key := os.Getenv("DRIVE_URL"), os.Getenv("DRIVE_KEY")
 	if *mnt == "" || base == "" || key == "" {

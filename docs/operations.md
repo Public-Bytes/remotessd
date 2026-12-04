@@ -45,6 +45,7 @@ The Worker writes one JSON object per line, with `level` (`info`, `warn` or `err
 | `alarm_failed` | error | a drive's background alarm (history moves, cleanup) threw; the runtime retries it |
 | `account_created`, `account_erased` | info | sign-ups and finished account deletions |
 | `account_self_delete` | warn | a person deleted their own account (`DELETE /api/account`) |
+| `admin_call` | warn | every call to an admin route (`/api/admin/*`, `/__stats`, `/_purge`): `path`, `method` and `status`, also when the key was wrong |
 | `admin_action` | warn | every admin action on an account (an audit trail) |
 | `email_sent`, `email_failed` | info, error | Cloudflare Email Sending results |
 | `alert`, `alert_email_failed` | warn, error | alert rules that fired |

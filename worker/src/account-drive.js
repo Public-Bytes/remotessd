@@ -92,8 +92,10 @@ export function segments(chunks, start, end) {
   for (let i = 0, cs = 0; i < chunks.length && cs < end; cs += chunks[i][1], i++) if (Math.min(end, cs + chunks[i][1]) > Math.max(start, cs)) n++;
   return n;
 }
+const isActive = (k) => !k.revoked && !(k.expires && Date.now() >= k.expires);
+const KEY_KEEP = 24 * 3600 * 1000; // a revoked or expired key stays listed this long, then its row is deleted
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
-  revoked: k.revoked || null, created: k.created, active: !k.revoked && !(k.expires && Date.now() >= k.expires) });
+  revoked: k.revoked || null, created: k.created, active: isActive(k) });
 
 export class AccountDrive extends BaseDrive {
   constructor(ctx, env) {
@@ -222,7 +224,7 @@ export class AccountDrive extends BaseDrive {
     this.mark("alarm");
     this.used.alarms++;
     this.inAlarm = true;
-    try { await super.alarm(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
+    try { await super.alarm(); this.pruneKeys(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
   }
   recountBytes() {
     const n = this.sql.exec("SELECT COALESCE(SUM(size),0) AS n FROM files WHERE kind='f'").toArray()[0].n
@@ -325,9 +327,8 @@ export class AccountDrive extends BaseDrive {
     this.settle(); // anything used since the last request (an alarm, another request's await) is charged first
     const k = this.check(auth, false, name === "read" && !!(auth && auth.dl));
     if (k.status) return k;
-    if (k.kind === "dlticket") { // one use, for the current version of its one file
+    if (k.kind === "dlticket") { // for the current version of its one file, until it expires (a resumed Range download reads again)
       if (norm(a.path) !== k.scope || a.vid != null || a.version != null) return err(403, "EACCES", "this download ticket is for another file");
-      this.deleteKey(k);
       const by = this.check({ h: (this.keysById.get(k.name) || {}).hash }); // the session that asked for it
       if (by.status) return by;
     }
@@ -347,6 +348,7 @@ export class AccountDrive extends BaseDrive {
     a.by = k.id || k.kind;
     const below = name === "tree" && k.scope && ancestorOf(norm(a.path), k.scope);
     const r = below ? await this.treeDown(norm(a.path), k.scope, a)
+      : name === "list" && k.scope && ancestorOf(norm(a.path), k.scope) ? this.listDown(norm(a.path), k.scope)
       : name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
@@ -398,6 +400,15 @@ export class AccountDrive extends BaseDrive {
     const sub = way.length && way[way.length - 1].path === scope ? await this.tree(scope, after, a.limit, a.data) : { status: 200, entries: [], next: null };
     if (sub.status !== 200) return sub;
     return { status: 200, dir: top, entries: [...way, ...sub.entries], next: sub.next };
+  }
+  // A listing of a folder above a scoped key's folder shows only the folder on the way down to it, so it
+  // reads that one entry (a page of the whole folder would also give away, in its cursor, a name outside the scope).
+  listDown(dir, scope) {
+    const top = this.row(dir);
+    if (!top) return { status: 404, errno: "ENOENT" };
+    if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
+    const child = this.row((dir === "/" ? "" : dir) + "/" + scope.slice(dir === "/" ? 1 : dir.length + 1).split("/")[0]);
+    return { status: 200, dir: top, entries: child ? [child] : [] };
   }
   // Clients send only "ping", which the runtime answers without waking the object. Anything else wakes
   // it (billed), so the socket is closed instead.
@@ -614,9 +625,12 @@ export class AccountDrive extends BaseDrive {
           ops: Math.ceil(this.monthOps), opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth(),
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
-      case "keys_list":
-        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created).map(publicKey) };
-      case "link_create": { // one-time ticket for one file, valid 5 minutes: a download link the web app opens in a browser
+      case "keys_list": { // oldest first, a page of at most 1000 starting at offset; next is the offset of the following page
+        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created);
+        const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
+        return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
+      }
+      case "link_create": { // ticket for one file, valid 5 minutes: a download link the web app opens in a browser
         const now = Date.now(), path = norm(a.path);
         // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
         for (const x of [...this.keys.values()]) if ((x.kind === "dlticket" || x.kind === "link") && x.expires < now) this.deleteKey(x);
@@ -629,7 +643,8 @@ export class AccountDrive extends BaseDrive {
         const folder = norm(a.folder || "/");
         const ttl = a.ttl == null || a.ttl === "" ? null : Number(a.ttl);
         if (ttl != null && !(ttl >= MIN_TTL && ttl <= MAX_TTL)) return err(400, "EINVAL", `ttl must be from ${MIN_TTL} to ${MAX_TTL} seconds (5 minutes to 12 hours)`);
-        if (this.keys.size >= 1000) return err(400, "EINVAL", "too many keys; revoke some first");
+        this.pruneKeys();
+        if ([...this.keys.values()].filter(isActive).length >= 1000) return err(400, "EINVAL", "too many keys; revoke some first");
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
@@ -650,6 +665,11 @@ export class AccountDrive extends BaseDrive {
     this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created) VALUES(?,?,?,?,?,?,?,?,?)`,
       r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created);
     this.keys.set(r.hash, r); this.keysById.set(r.id, r);
+  }
+  // Deletes the rows of keys that were revoked or expired more than KEY_KEEP ago.
+  pruneKeys() {
+    const cut = Date.now() - (Number(this.env.KEY_KEEP_MS) || KEY_KEEP);
+    for (const r of this.sql.exec("DELETE FROM keys WHERE revoked<? OR expires<? RETURNING id,hash", cut, cut).toArray()) { this.keys.delete(r.hash); this.keysById.delete(r.id); }
   }
   deleteKey(k) {
     this.sql.exec("DELETE FROM keys WHERE id=?", k.id); this.keys.delete(k.hash); this.keysById.delete(k.id);

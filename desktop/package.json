@@ -1,7 +1,7 @@
 {
   "name": "remotessd-desktop",
   "productName": "remoteSSD",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "description": "remoteSSD desktop app: your drive as a folder, with sign-in, status and updates",
   "homepage": "https://remotessd.com",
   "author": {
@@ -13,7 +13,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/update-check.js && node test/update-check.mjs",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/update-check.js && node --check src/updater.js && node --check src/log-file.js && node test/update-check.mjs && node test/updater.mjs",
     "dist": "electron-builder --linux AppImage deb",
     "dist:x64": "electron-builder --linux AppImage deb --x64",
     "dist:arm64": "electron-builder --linux AppImage deb --arm64",
@@ -27,6 +27,17 @@
   "devDependencies": {
     "electron": "45.3.2",
     "electron-builder": "26.18.1"
+  },
+  "overrides": {
+    "tar": "^8.0.2",
+    "app-builder-lib": {
+      "minimatch": "^11.0.8",
+      "glob": { "minimatch": "^3.1.5" },
+      "@electron/universal": { "minimatch": "^11.0.8", "dir-compare": { "minimatch": "^3.1.5" } },
+      "dir-compare": { "minimatch": "^3.1.5" },
+      "filelist": { "minimatch": "^5.1.9" },
+      "@electron/asar": { "minimatch": "^3.1.5" }
+    }
   },
   "build": {
     "appId": "com.remotessd.desktop",

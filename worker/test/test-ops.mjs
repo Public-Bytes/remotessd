@@ -3,6 +3,7 @@
 // big API writes are split on the server; chunk lists are [key, size] and commits check their chunks.
 // Usage: BASE=https://... TEST_KEY=... node worker/test/test-ops.mjs
 import { createHash, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 
 const BASE = process.env.BASE, TEST_KEY = process.env.TEST_KEY;
 let fails = 0, passes = 0;
@@ -122,6 +123,13 @@ r = await d(RW, "commit", { path: "/c/bad2.bin" }, { method: "POST", body: { siz
 ok(r.status === 400, "commit whose sizes don't add up: 400", r.j);
 r = await d(RW, "commit", { path: "/c/old.bin" }, { method: "POST", body: { size: p1.length, chunks: [k1.key] } });
 ok(r.status === 400, "old plain-key chunk list refused", r.status);
+
+// A gzip body is refused once it inflates past the limit of its request (a chunk is at most 4 MiB), and a small one is accepted.
+const gz = (b) => ({ method: "PUT", body: gzipSync(b), raw: true, headers: { "x-gz": "1" } });
+r = await d(RW, "chunk", {}, gz(Buffer.alloc(20 * 1024 * 1024)));
+ok(r.status === 413, "a 20 MB body that gzips to a few KB is refused for a chunk: 413", { status: r.status, j: r.j });
+r = await d(RW, "chunk", {}, gz(randomBytes(3000)));
+ok(r.status === 200, "a small gzip chunk is accepted", r.j);
 
 console.log(fails ? `${passes} passed, ${fails} FAILED` : `${passes}/${passes} passed`);
 process.exit(fails ? 1 : 0);

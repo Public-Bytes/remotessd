@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
 import { navigate, busy, Link } from "../App";
 import { startDownload } from "../shell";
@@ -42,13 +43,14 @@ export function Files({ path }: { path: string }) {
   const [live, setLive] = useState(false);
   const [flash, setFlash] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<Dialog>(null);
-  const [menu, setMenu] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ entry: Entry; anchor: HTMLElement } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  useEffect(() => { setMenu(null); }, [path]);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState("");
-  const [regex, setRegex] = useState(false);
   const [cursor, setCursor] = useState("");
-  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] } | null>(null);
+  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] } | null>(null);
   const [searching, setSearching] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pathRef = useRef(path); pathRef.current = path;
@@ -134,12 +136,13 @@ export function Files({ path }: { path: string }) {
     let active = true;
     setSearching(true);
     const h = setTimeout(async () => {
-      try { const r = await drive.search(qs, path, regex, cursor); if (active) setHits({ q: qs, ...r }); }
+      const m = /^\/(.+)\/$/.exec(qs); // /pattern/ searches by regular expression
+      try { const r = await drive.search(m ? m[1] : qs, path, !!m, cursor); if (active) setHits({ q: qs, ...r }); }
       catch (e) { if (active) { setHits(null); toast(errText(e)); } }
       finally { if (active) setSearching(false); }
     }, 350);
     return () => { active = false; clearTimeout(h); };
-  }, [query, path, regex, cursor]);
+  }, [query, path, cursor]);
 
   const download = async (p: string) => {
     try { startDownload((await api.link(p)).url); } catch (e) { toast(errText(e)); }
@@ -161,7 +164,6 @@ export function Files({ path }: { path: string }) {
         <div className="search">
           <Icon n="search" />
           <input type="search" placeholder={narrow ? "Search" : path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => { setCursor(""); setQuery(e.target.value); }} aria-label="Search" />
-          <label className="search-regex"><input type="checkbox" checked={regex} onChange={e => { setCursor(""); setRegex(e.target.checked); }} />Regex</label>
         </div>
         <button aria-label="Clone a repository" title="Clone a Git repository into this folder" onClick={() => setDialog({ t: "clone" })}><Icon n="branch" /><span className="hide-phone">Clone a repository</span></button>
         <button aria-label="New folder" onClick={() => setDialog({ t: "mkdir" })}><Icon n="newfolder" /><span className="hide-phone">New folder</span></button>
@@ -184,7 +186,7 @@ export function Files({ path }: { path: string }) {
 
       {hits ? (
         <div className="card flush">
-          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b><button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
+          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b>{hits.searched != null && !searching && <span className="tiny">Searched {hits.searched.toLocaleString()} files{hits.cursor ? " on this page" : ""}</span>}<button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
           {hits.results.length === 0 && !searching && <div className="empty">No matches on this page.</div>}
           {!!hits.partialReasons?.length && <div className="empty">Partial results. Some files exceed search limits or could not be read.</div>}
           {hits.cursor && <button disabled={searching} onClick={() => setCursor(hits.cursor!)}>Next page</button>}
@@ -224,17 +226,16 @@ export function Files({ path }: { path: string }) {
                     <td className="num col-date">{fmtDate(e.mtime)}</td>
                     <td className="acts">
                       <div className="menu" onClick={(x) => x.stopPropagation()}>
-                        <button className="icon ghost" aria-label={`Actions for ${baseName(e.path)}`} onClick={() => setMenu(menu === e.path ? null : e.path)}><Icon n="more" /></button>
-                        {menu === e.path && (
-                          <div className="pop" role="menu" onClick={() => setMenu(null)}>
-                            {e.kind === "f" && <button role="menuitem" onClick={() => setDialog({ t: "preview", e })}><Icon n="eye" />Preview</button>}
-                            {e.kind === "f" && <button role="menuitem" onClick={() => download(e.path)}><Icon n="download" />Download</button>}
-                            {e.kind === "f" && <button role="menuitem" onClick={() => setDialog({ t: "versions", path: e.path })}><Icon n="history" />Versions</button>}
-                            <button role="menuitem" onClick={() => setDialog({ t: "rename", e })}><Icon n="edit" />Rename</button>
-                            <button role="menuitem" onClick={() => setDialog({ t: "move", e })}><Icon n="move" />Move</button>
-                            <button role="menuitem" className="danger" onClick={() => setDialog({ t: "delete", e })}><Icon n="trash" />Delete</button>
-                          </div>
-                        )}
+                        <button
+                          className="icon ghost"
+                          aria-label={`Actions for ${baseName(e.path)}`}
+                          aria-haspopup="menu"
+                          aria-expanded={menu?.entry.path === e.path}
+                          onClick={(ev) => {
+                            const anchor = ev.currentTarget;
+                            setMenu((cur) => (cur?.entry.path === e.path ? null : { entry: e, anchor }));
+                          }}
+                        ><Icon n="more" /></button>
                       </div>
                     </td>
                   </tr>
@@ -245,6 +246,19 @@ export function Files({ path }: { path: string }) {
         </div>
       )}
 
+      {menu && (
+        <RowMenu
+          entry={menu.entry}
+          anchor={menu.anchor}
+          onClose={closeMenu}
+          onPreview={() => setDialog({ t: "preview", e: menu.entry })}
+          onDownload={() => download(menu.entry.path)}
+          onVersions={() => setDialog({ t: "versions", path: menu.entry.path })}
+          onRename={() => setDialog({ t: "rename", e: menu.entry })}
+          onMove={() => setDialog({ t: "move", e: menu.entry })}
+          onDelete={() => setDialog({ t: "delete", e: menu.entry })}
+        />
+      )}
       {dragging && <div className="drop"><div>Drop to upload to {path === "/" ? "My drive" : baseName(path)}</div></div>}
       {uploads.length > 0 && (
         <div className="uploads"><div className="card">
@@ -380,7 +394,7 @@ function DeleteDialog({ e, onClose, onDone }: { e: Entry; onClose: () => void; o
   const go = async () => {
     setWorking("Deleting…");
     try {
-      if (e.kind === "d") await drive.removeTree(e.path, (p) => setWorking(`Deleting ${baseName(p)}…`));
+      if (e.kind === "d") await drive.removeTree(e.path, (n) => setWorking(`Deleting… ${n} removed`));
       else await drive.rm(e.path);
       onDone(); onClose(); toast(`Deleted ${baseName(e.path)}`);
     } catch (x) { setErr(errText(x)); setWorking(null); onDone(); }
@@ -513,11 +527,20 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
   const [files, setFiles] = useState<Deleted[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
+  const [sure, setSure] = useState<string | null>(null); // the path (or "all") whose second click deletes it for good
   useEffect(() => { drive.deleted(dir).then((r) => setFiles(r.files), (x) => { setErr(errText(x)); setFiles([]); }); }, [dir]);
   const rel = (p: string) => (dir === "/" ? p.slice(1) : p.slice(dir.length + 1));
   const undelete = async (f: Deleted) => {
     setWorking(f.path);
     try { await drive.undelete(f.path); setFiles((x) => x!.filter((y) => y.path !== f.path)); onDone(); toast(`Brought back ${baseName(f.path)}`); }
+    catch (x) { setErr(errText(x)); }
+    setWorking(null);
+  };
+  // Deletes the history of one file or of everything listed here for good, so the space is free at once.
+  const forever = async (key: string, path: string) => {
+    if (sure !== key) { setSure(key); return; }
+    setWorking(key); setSure(null);
+    try { await drive.emptyDeleted(path); setFiles((x) => (key === "all" ? [] : x!.filter((y) => y.path !== path))); onDone(); toast(key === "all" ? "Emptied recently deleted" : `Deleted ${baseName(path)} for good`); }
     catch (x) { setErr(errText(x)); }
     setWorking(null);
   };
@@ -535,9 +558,15 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
                 <div className="tiny">{fmtWhen(f.deletedAt)} · {fmtBytes(f.size)} · {who(f.byName, f.by)}</div>
               </div>
               <button disabled={!!working} onClick={() => undelete(f)}><Icon n="undo" />{working === f.path ? "Undeleting…" : "Undelete"}</button>
+              <button className="ghost" disabled={!!working} aria-label={sure === f.path ? "Confirm delete forever" : "Delete forever"} title="Delete forever, can't be undone" onClick={() => forever(f.path, f.path)}>{working === f.path ? "…" : sure === f.path ? "Sure?" : <Icon n="trash" />}</button>
             </div>
           ))}
       </div>
+      {files !== null && files.length > 0 && (
+        <div className="acts">
+          <button className="ghost" disabled={!!working} onClick={() => forever("all", dir)}><Icon n="trash" />{working === "all" ? "Emptying…" : sure === "all" ? "Sure? Can't be undone" : "Empty recently deleted"}</button>
+        </div>
+      )}
     </Modal>
   );
 }
@@ -577,5 +606,78 @@ function GetStarted({ upload }: { upload: () => void }) {
         </li>
       </ol>
     </div>
+  );
+}
+
+function RowMenu({ entry, anchor, onClose, onPreview, onDownload, onVersions, onRename, onMove, onDelete }: {
+  entry: Entry;
+  anchor: HTMLElement;
+  onClose: () => void;
+  onPreview: () => void;
+  onDownload: () => void;
+  onVersions: () => void;
+  onRename: () => void;
+  onMove: () => void;
+  onDelete: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; ready: boolean }>({ top: 0, left: 0, ready: false });
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el) {
+      const r = anchor.getBoundingClientRect();
+      const m = el.getBoundingClientRect();
+      const pad = 8;
+      const gap = 4;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const left = Math.max(pad, Math.min(r.right - m.width, vw - m.width - pad));
+      let top = r.bottom + gap;
+      if (top + m.height > vh - pad && r.top - gap - m.height >= pad) {
+        top = r.top - gap - m.height;
+      } else if (top + m.height > vh - pad) {
+        top = Math.max(pad, vh - m.height - pad);
+      }
+      setPos({ top, left, ready: true });
+    }
+    const onDown = (ev: MouseEvent) => {
+      const t = ev.target as Node | null;
+      if (ref.current?.contains(t) || anchor.contains(t)) return;
+      onClose();
+    };
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === "Escape") onClose(); };
+    const onScroll = (ev: Event) => {
+      if (ref.current && ev.target instanceof Node && ref.current.contains(ev.target)) return;
+      onClose();
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [anchor, onClose]);
+
+  return createPortal(
+    <div
+      ref={ref}
+      className="pop"
+      role="menu"
+      style={{ top: pos.top, left: pos.left, visibility: pos.ready ? "visible" : "hidden" }}
+      onClick={(x) => { x.stopPropagation(); onClose(); }}
+    >
+      {entry.kind === "f" && <button role="menuitem" onClick={onPreview}><Icon n="eye" />Preview</button>}
+      {entry.kind === "f" && <button role="menuitem" onClick={onDownload}><Icon n="download" />Download</button>}
+      {entry.kind === "f" && <button role="menuitem" onClick={onVersions}><Icon n="history" />Versions</button>}
+      <button role="menuitem" onClick={onRename}><Icon n="edit" />Rename</button>
+      <button role="menuitem" onClick={onMove}><Icon n="move" />Move</button>
+      <button role="menuitem" className="danger" onClick={onDelete}><Icon n="trash" />Delete</button>
+    </div>,
+    document.body,
   );
 }

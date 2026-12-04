@@ -26,7 +26,7 @@ the Apple developer account. Everything else is a command, run from the reposito
 
 The commands below use two settings. Set them once per shell:
 
-    export RELEASE_VERSION=0.2.2     # the mount version being published (CHANGELOG.md, release/build.sh)
+    export RELEASE_VERSION=0.2.4     # the mount version being published (CHANGELOG.md, release/build.sh)
     set -a; . ./.env; set +a          # RELEASE_SIGNING_KEY: the production key, never in the repository; see step 0.4
 
 ## 0. Before launch day

@@ -8,6 +8,8 @@ const path = require("node:path");
 const keyStore = require("./key-store");
 const { Mount } = require("./mount");
 const { verifyFeed, RELEASE_KEY } = require("./update-check");
+const { createUpdater } = require("./updater");
+const { createLog } = require("./log-file");
 
 const env = process.env;
 const userData = app.getPath("userData");
@@ -29,7 +31,7 @@ const RELEASES = RELEASES_URL.replace(/\/+$/, "");
 const MOUNT_DIR = path.resolve(env.REMOTESSD_MOUNT_DIR || settings.mountDir || path.join(os.homedir(), "remoteSSD"));
 const UA_TOKEN = `remoteSSD-Desktop/${app.getVersion()}`;
 const TEST = env.REMOTESSD_DESKTOP_TEST === "1";
-const log = (...a) => console.log(new Date().toISOString(), ...a);
+const log = createLog({ dir: (() => { try { return app.getPath("logs"); } catch { return null; } })() });
 const MAC = process.platform === "darwin";
 
 app.userAgentFallback = `${app.userAgentFallback} ${UA_TOKEN}`;
@@ -214,6 +216,18 @@ const icons = {};
 const icon = (name) => icons[name] || (icons[name] = nativeImage.createFromPath(path.join(__dirname, "..", "assets", MAC ? `tray-${name}Template.png` : `tray-${name}.png`)));
 let state = { id: "signed-out", label: "Not signed in" }, lastStatus = null;
 
+// What the tray says while the mount keeps files and waits for the drive (status.held).
+const HELD = {
+  quota: "this month's limit is used up. Files are kept and will upload when it resets",
+  full: "the drive is full. Delete or empty Recently deleted to free space",
+  key: "the drive doesn't accept this key right now. Files are kept and will upload when it does",
+  rate: "the drive is limiting requests from this computer. Files are kept and will upload shortly",
+};
+function heldText(st) {
+  const at = st.retryAt && new Date(st.retryAt);
+  return `Paused: ${HELD[st.held] || "the drive can't take files right now. Files are kept"}.` + (at ? ` Next try ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : "");
+}
+
 function computeState(st) {
   if (busy) return { id: "busy", label: busy, icon: "sync" };
   if (!account) return { id: "signed-out", label: lastError ? `Not signed in (${lastError})`.slice(0, 120) : "Not signed in", icon: lastError ? "error" : "offline" };
@@ -225,6 +239,7 @@ function computeState(st) {
   }
   const pending = st?.pending || 0;
   if (st?.refused > 0) return { id: "error", label: `Error: ${st.refused} save${st.refused > 1 ? "s" : ""} refused by the drive`, icon: "error", pending };
+  if (st?.held) return { id: "held", label: heldText(st), icon: "offline", pending };
   if (st && (st.live === false || st.retryAt)) return { id: "offline", label: pending ? `Offline, ${pending} change${pending > 1 ? "s" : ""} waiting` : "Offline", icon: "offline", pending };
   if (pending > 0) return { id: "uploading", label: `Uploading ${pending} file${pending > 1 ? "s" : ""}`, icon: "sync", pending };
   return { id: "mounted", label: "Mounted, up to date", icon: "ok", pending: 0 };
@@ -241,6 +256,7 @@ function buildMenu() {
     signedIn && m ? { label: "Unmount drive", enabled: !busy, click: doUnmount } : { label: "Mount drive", enabled: signedIn && !busy, click: doMount },
     { type: "separator" },
     { label: "Start at login", type: "checkbox", checked: autostart.enabled(), click: (i) => autostart.set(i.checked) },
+    ...(updater.flow?.menuItem() ? [updater.flow.menuItem()] : []),
     { label: "Check for updates", click: () => updater.check(true) },
     { label: "Sign out", enabled: signedIn && !busy, click: () => signOut() },
     { label: "Quit remoteSSD", click: () => app.quit() },
@@ -251,7 +267,7 @@ let lastKey = "";
 function update() {
   if (!tray) return;
   state = computeState(lastStatus);
-  const key = `${state.id}|${state.label}|${!!account}|${mount.mounted}|${busy}`;
+  const key = `${state.id}|${state.label}|${!!account}|${mount.mounted}|${busy}|${updater.flow?.key()}`;
   if (key === lastKey) return;
   lastKey = key;
   log(`state: ${state.id} (${state.label})`);
@@ -282,30 +298,25 @@ const autostart = MAC ? {
 // ---------- updates (electron-updater, generic provider: <releases>/desktop/linux/latest-linux.yml,
 // <releases>/desktop/mac/latest-mac.yml) ----------
 const updater = {
-  au: null,
+  au: null, flow: null,
   init() {
     if (!app.isPackaged || env.REMOTESSD_NO_UPDATES === "1") return;
-    try {
-      const { autoUpdater } = require("electron-updater");
-      autoUpdater.setFeedURL({ provider: "generic", url: this.feedBase() });
-      autoUpdater.autoDownload = false; // downloaded only after the feed's signature checks out (check below)
-      autoUpdater.logger = { info: log, warn: log, error: log, debug: () => {} };
-      autoUpdater.on("update-downloaded", (i) => { log(`update ${i.version} downloaded; installs on quit`); });
-      this.au = autoUpdater;
-      this.check(false);
-      setInterval(() => this.check(false), 6 * 3600 * 1000).unref?.();
-    } catch (e) { log("updates off:", e.message); }
+    try { this.start(require("electron-updater").autoUpdater); } catch (e) { log("updates off:", e.message); }
+  },
+  // au: electron-updater's autoUpdater, or a stand-in from a test.
+  start(au) {
+    if (au.setFeedURL) au.setFeedURL({ provider: "generic", url: this.feedBase() });
+    au.autoDownload = false; // downloaded only after the feed's signature checks out (verifyFeed below)
+    au.logger = { info: log, warn: log, error: log, debug: () => {} };
+    this.au = au;
+    this.flow = createUpdater({ au, version: app.getVersion(), verify: (info) => this.verifyFeed(info), ask: showDialog,
+      restart: restartToInstall, log, onChange: update });
+    this.check(false);
+    setInterval(() => this.check(false), 6 * 3600 * 1000).unref?.();
   },
   async check(manual) {
-    if (!this.au) { if (manual) dialog.showMessageBox({ message: "Updates are handled by your package manager for this install." }); return; }
-    try {
-      const r = await this.au.checkForUpdates();
-      if (manual && (!r || !r.isUpdateAvailable)) dialog.showMessageBox({ message: `remoteSSD ${app.getVersion()} is the newest version.` });
-      if (r?.isUpdateAvailable) {
-        await this.verifyFeed(r.updateInfo);
-        await this.au.downloadUpdate();
-      }
-    } catch (e) { log("update check:", e.message); if (manual) dialog.showMessageBox({ type: "warning", message: "Couldn't check for updates", detail: e.message }); }
+    if (!this.flow) { if (manual) showDialog({ message: "Updates are handled by your package manager for this install." }); return; }
+    await this.flow.check(manual);
   },
 };
 
@@ -326,26 +337,44 @@ Object.assign(updater, {
 });
 
 // ---------- quit: warn while uploads are pending, then unmount ----------
+// Resolves false when the person cancels; otherwise the mount is stopped and quitting is set.
+let preparing = null;
+function prepareQuit() {
+  return preparing || (preparing = (async () => {
+    try {
+      if (!mount.ours || !mount.mounted) { quitting = true; return true; }
+      const st = await mount.status();
+      const pending = st?.pending || 0;
+      let force = false;
+      if (pending > 0) {
+        const { response } = await showDialog({ type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
+          message: `${pending} change${pending > 1 ? "s haven't" : " hasn't"} reached the drive yet`,
+          detail: "They are saved on this computer. If you quit now, they upload the next time remoteSSD runs, and other computers won't see them until then." });
+        if (response === 0) return false;
+        force = response === 2;
+      }
+      busy = force ? "Quitting…" : "Finishing uploads…"; update();
+      let r = await mount.stop({ force });
+      if (!r.ok) r = await mount.stop({ force: true });
+      quitting = true;
+      return true;
+    } finally { preparing = null; }
+  })());
+}
 app.on("before-quit", async (e) => {
   if (quitting) return;
   if (!mount.ours || !mount.mounted) { quitting = true; return; }
   e.preventDefault();
-  const st = await mount.status();
-  const pending = st?.pending || 0;
-  let force = false;
-  if (pending > 0) {
-    const { response } = await showDialog({ type: "warning", buttons: ["Cancel", "Finish uploads, then quit", "Quit now"], defaultId: 1, cancelId: 0,
-      message: `${pending} change${pending > 1 ? "s haven't" : " hasn't"} reached the drive yet`,
-      detail: "They are saved on this computer. If you quit now, they upload the next time remoteSSD runs, and other computers won't see them until then." });
-    if (response === 0) return;
-    force = response === 2;
-  }
-  busy = force ? "Quitting…" : "Finishing uploads…"; update();
-  let r = await mount.stop({ force });
-  if (!r.ok) r = await mount.stop({ force: true });
-  quitting = true;
-  app.quit();
+  if (await prepareQuit()) app.quit();
 });
+// The same steps as quitting (uploads finish or the person chooses), then the updater replaces the app
+// and starts it again.
+let installing = false;
+async function restartToInstall() {
+  if (installing || (!quitting && !(await prepareQuit()))) return;
+  installing = true;
+  updater.au.quitAndInstall();
+}
 
 // ---------- start ----------
 app.on("second-instance", () => { if (win) { win.show(); win.focus(); } });
@@ -387,6 +416,8 @@ app.whenReady().then(() => {
       popupMenu: () => { win.show(); win.focus(); (globalThis.__rssdMenu = buildMenu()).popup({ window: win, x: 40, y: 40 }); },
       closeMenu: () => globalThis.__rssdMenu?.closePopup(win), mountDir: MOUNT_DIR, unmount: doUnmount, mount: doMount, signOut,
       answerDialog: (n) => answerDialog?.(n),
+      // Updates with a stand-in autoUpdater (updates are off in a development run): start(au), then check(manual).
+      updates: { start: (au) => updater.start(au), check: (manual) => updater.check(manual), state: () => updater.flow && { phase: updater.flow.phase, version: updater.flow.version, percent: updater.flow.percent }, logFile: log.file },
       // Sign in with an existing drive key, without the web page (a locked Mac screen stops the renderer).
       useKey: ({ key, drive }) => { account = { origin: ORIGIN, key, id: null, name: `Desktop: ${os.hostname()}`, drive }; const where = keyStore.save(keyFile, account); doMount(); return where; }, loginItem: (on) => { if (on !== undefined) autostart.set(on); return autostart.enabled(); } };
   }

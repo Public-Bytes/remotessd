@@ -5,6 +5,18 @@ import { useTurnstile } from "../turnstile";
 
 const sentence = (m: string) => m.charAt(0).toUpperCase() + m.slice(1);
 
+// Six boxes drawn over one real input, so paste, the keyboard's code suggestion and password managers all work.
+function CodeBoxes({ value, bad, disabled, onChange }: { value: string; bad: boolean; disabled: boolean; onChange: (v: string) => void }) {
+  const [focus, setFocus] = useState(false);
+  return (
+    <div className={"otp" + (bad ? " bad" : "")}>
+      {[0, 1, 2, 3, 4, 5].map((i) => <i key={i} className={focus && i === Math.min(value.length, 5) ? "cur" : ""}>{value[i] || ""}</i>)}
+      <input autoFocus aria-label="Sign-in code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]*" maxLength={6} disabled={disabled}
+        value={value} onFocus={() => setFocus(true)} onBlur={() => setFocus(false)} onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 6))} />
+    </div>
+  );
+}
+
 // Sign in by email link: enter email -> "check your inbox" -> the emailed link opens /signin?token=...,
 // which signs in with a POST (so mail scanners that open links can't use it up) and lands in the app.
 export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
@@ -31,6 +43,15 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
       (e) => { setErr(e instanceof ApiError ? e.message : "Couldn't reach remoteSSD. Check your connection and try again."); setStep("failed"); },
     );
   }, []);
+
+  const submitCode = async (c: string) => {
+    if (busy || c.length !== 6) return;
+    setBusy(true); setErr(null);
+    try {
+      const r = await api.verify(undefined, challenge, c);
+      session.save(r.session, r.account.email); onSignedIn(then);
+    } catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Check your connection and try again."); setBusy(false); }
+  };
 
   const send = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -65,16 +86,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
           <div className="stack" data-testid="check-inbox">
             <h1 style={{ fontSize: 20 }}>Check your inbox</h1>
             <p className="muted">We sent a six-digit code to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>
-            <form className="stack" onSubmit={async (e) => {
-              e.preventDefault(); setBusy(true); setErr(null);
-              try {
-                const r = await api.verify(undefined, challenge, code);
-                session.save(r.session, r.account.email); onSignedIn(then);
-              } catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Check your connection and try again."); }
-              finally { setBusy(false); }
-            }}>
-              <label className="field">Sign-in code<input autoFocus required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={code} onChange={e => setCode(e.target.value)} /></label>
-              <button className="primary" disabled={busy || !/^[0-9]{6}$/.test(code)}>Sign in</button>
+            <form className="stack" onSubmit={(e) => { e.preventDefault(); submitCode(code); }}>
+              <CodeBoxes value={code} bad={!!err} disabled={busy} onChange={(v) => { setCode(v); setErr(null); if (v.length === 6) submitCode(v); }} />
+              <button className="primary" disabled={busy || code.length !== 6}>{busy ? "Checking…" : "Sign in"}</button>
             </form>
             {err && <div className="notice err" role="alert">{err}</div>}
             <div className="row wrap">

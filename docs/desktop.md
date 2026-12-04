@@ -228,6 +228,14 @@ Check for updates, Sign out and Quit. Pausing uploads is not offered because the
 Quitting with uploads pending asks whether to finish them first or quit now; either way they are safe in
 the journal and resume at the next start.
 
+While an update downloads, the menu shows "Downloading update <version>… N%", and once it is ready
+"Restart to install <version>". After "Check for updates" the app says whether it is up to date or that
+a new version is downloading, and asks whether to restart now or later when the download is done.
+Restarting to install handles pending uploads the same way quitting does.
+
+The app logs to `main.log` (one older copy kept as `main.old.log`) in `~/Library/Logs/remoteSSD` on
+macOS and `~/.config/remoteSSD/logs` on Linux. Drive keys and bearer tokens are blanked out of it.
+
 ### Packaging and updates
 
 `npm run dist:x64` / `dist:arm64` build an AppImage and a `.deb` with electron-builder (the `.deb`
@@ -255,7 +263,7 @@ Build on a Mac with Go, Node and Xcode's command line tools:
 
 ```sh
 cd desktop && npm ci
-sh scripts/prepare-mount-mac.sh 0.2.2      # universal remotessd-mount <mount version> into bin/darwin-universal
+sh scripts/prepare-mount-mac.sh 0.2.4      # universal remotessd-mount <mount version> into bin/darwin-universal
 npm run dist:mac                           # dist/remoteSSD-<version>-universal.dmg and .zip, latest-mac.yml
 mkdir -p ../dist/releases/desktop/mac && cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
 ```
