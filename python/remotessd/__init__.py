@@ -12,17 +12,19 @@ subclasses of RemoteSSDError (NotFound, Conflict, AuthError, QuotaExceeded, ...)
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
 import random
 import re
+import threading
 import time
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Callable, Iterator, Optional, Union
+from typing import TYPE_CHECKING, BinaryIO, Callable, Optional, Union
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -36,8 +38,59 @@ __all__ = [
 __version__ = "0.2.3"
 
 DEFAULT_URL = "https://app.remotessd.com"
-CHUNK = 4 * 1024 * 1024  # upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
+CHUNK = 4 * 1024 * 1024  # download ranges, and the biggest chunk an upload is cut into; chunks are listed as [key, size]
 SMALL = 8 * 1024 * 1024  # up to this size a file goes up or down in one request
+
+
+# Content-defined chunking (FastCDC with normalized chunking, 32-bit gear hash), the same as mount/cdc.go
+# and worker/src/cdc.js: identical content gives identical chunks in every client, so a chunk stored by
+# one client is never uploaded again by another. scripts/test-cdc-cross-client.mjs checks it.
+_MIN, _AVG, _MAX = 256 * 1024, 1024 * 1024, CHUNK
+_MASK_S, _MASK_L = (0xFFFFFFFF << 10) & 0xFFFFFFFF, (0xFFFFFFFF << 14) & 0xFFFFFFFF  # 22 and 18 high bits
+
+
+def _gear() -> list:
+    x, out = 0x9E3779B9, []
+    for _ in range(256):
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        out.append(x)
+    return out
+
+
+_GEAR = _gear()
+
+
+def _cut(b: bytes) -> int:
+    """Length of the next chunk at the start of b, which holds _MAX bytes or all the rest of the data."""
+    n = min(len(b), _MAX)
+    if n <= _MIN:
+        return n
+    h, i, normal = 0, _MIN, min(_AVG, n)
+    while i < normal:
+        h = ((h << 1) + _GEAR[b[i]]) & 0xFFFFFFFF
+        i += 1
+        if not h & _MASK_S:
+            return i
+    while i < n:
+        h = ((h << 1) + _GEAR[b[i]]) & 0xFFFFFFFF
+        i += 1
+        if not h & _MASK_L:
+            return i
+    return n
+
+
+def _split(read, size: int) -> list:
+    """Chunks [(offset, length, sha256 hex)] of size bytes; read(offset, length) returns bytes."""
+    out, buf, off = [], b"", 0
+    while off < size:
+        if len(buf) < _MAX and off + len(buf) < size:
+            buf += read(off + len(buf), min(_MAX - len(buf), size - off - len(buf)))
+        n = _cut(buf)
+        out.append((off, n, hashlib.sha256(buf[:n]).hexdigest()))
+        buf, off = buf[n:], off + n
+    return out
 
 
 class RemoteSSDError(Exception):
@@ -372,34 +425,51 @@ class Drive:
         data = bytes(data)
         if len(data) <= SMALL:
             return Entry._from(self._req("POST", "write", {"path": path, "ifVersion": if_version}, content=data).json())
-        parts = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
-        return self._commit_chunks(path, len(data), parts, if_version)
+        return self._upload_chunked(path, lambda off, n: data[off:off + n], len(data), if_version)
 
-    def _commit_chunks(self, path: str, size: int, parts, if_version: Optional[int]) -> Entry:
-        def put(part: bytes) -> list:
-            return [self._req("PUT", "chunk", {"path": path}, content=part).json()["key"], len(part)]
+    def _chunk_prefix(self) -> str:
+        """The drive's own name, which starts every chunk key; a key for "-" is asked who it belongs to."""
+        if self.drive != "-":
+            return self.drive
+        return self._http.get(f"{self.url}/api/me").json()["drive"]
+
+    def _upload_chunked(self, path: str, read, size: int, if_version: Optional[int]) -> Entry:
+        """Cut the data into content-defined chunks and commit their list. The drive answers with the
+        chunks it lacks, only those go up (4 at a time), and a second commit finishes the file."""
+        prefix = self._chunk_prefix()
+        pieces = [(f"{prefix}/c/{h}", off, n) for off, n, h in _split(read, size)]
+
+        def commit() -> Entry:
+            return Entry._from(self._req("POST", "commit", {"path": path, "ifVersion": if_version},
+                                         json={"size": size, "chunks": [[k, n] for k, _, n in pieces]}).json())
+        try:
+            return commit()
+        except Conflict as e:
+            if e.errno != "EMISSING":
+                raise
+            missing = set(e.body["missing"])
+
+        def put(p) -> None:
+            self._req("PUT", "chunk", {"path": path}, content=read(p[1], p[2]))
 
         with ThreadPoolExecutor(4) as ex:
-            keys = list(ex.map(put, parts))
-        return Entry._from(self._req("POST", "commit", {"path": path, "ifVersion": if_version},
-                                     json={"size": size, "chunks": keys}).json())
+            list(ex.map(put, [p for p in {p[0]: p for p in pieces}.values() if p[0] in missing]))
+        return commit()
 
     def upload(self, src: Union[str, Path], path: str, if_version: Optional[int] = None) -> Entry:
-        """Copy a local file to the drive, in 4 MB parts for big files."""
+        """Copy a local file to the drive. A big file is cut into chunks by content and only the chunks
+        the drive does not have yet are sent."""
         src = Path(src)
         size = src.stat().st_size
         if size <= SMALL:
             return self.write(path, src.read_bytes(), if_version)
-
-        def parts() -> Iterator[bytes]:
-            with open(src, "rb") as f:
-                while True:
-                    b = f.read(CHUNK)
-                    if not b:
-                        return
-                    yield b
-
-        return self._commit_chunks(_norm(path), size, parts(), if_version)
+        lock = threading.Lock()
+        with open(src, "rb") as f:
+            def read(off: int, n: int) -> bytes:
+                with lock:
+                    f.seek(off)
+                    return f.read(n)
+            return self._upload_chunked(_norm(path), read, size, if_version)
 
     def safe_write(self, path: str, data: Union[bytes, str], expected_version: int) -> Entry:
         """Save only if the file is still at expected_version (0 = must not exist). Raises Conflict if not."""

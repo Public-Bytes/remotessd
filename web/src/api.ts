@@ -2,10 +2,12 @@
 // The session is a bearer key kept in localStorage (no cookies), so the same code works in a browser tab,
 // the Electron shell and the Capacitor shells.
 
+import { split } from "./cdc";
+
 const SESSION = "remotessd_session";
 const EMAIL = "remotessd_email";
 export const CLIENT_ID = "web-" + Math.random().toString(36).slice(2, 10);
-export const CHUNK = 4 * 1024 * 1024;
+export const CHUNK = 4 * 1024 * 1024; // files up to this size upload in one request
 
 const store = {
   get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
@@ -124,38 +126,47 @@ export const drive = {
       n += r.removed; more = r.more; onStep?.(n);
     }
   },
-  // Small files in one request; bigger ones in 4 MB parts, 4 at a time, then one commit, so the file
-  // appears all at once. onProgress gets bytes sent so far.
+  // Files up to 4 MB in one request. A bigger file is cut into content-defined chunks (cdc.ts, the same
+  // cuts as the mount); one commit lists them, the drive answers with the chunks it lacks, only those go up
+  // (4 at a time), and a second commit makes the file appear all at once. onProgress gets bytes sent so far
+  // (a chunk the drive already has counts as sent at once).
   async upload(path: string, file: Blob, onProgress?: (sent: number) => void, signal?: AbortSignal): Promise<Entry> {
     if (file.size <= CHUNK) {
       const r = await json<Entry>(d("write", { path }), { method: "POST", body: file, signal });
       onProgress?.(file.size);
       return r;
     }
-    const n = Math.ceil(file.size / CHUNK);
-    const keys: [string, number][] = new Array(n); // the drive's chunk list: [key, size]
-    let next = 0, sent = 0;
-    const worker = async () => {
-      while (next < n) {
-        const i = next++;
-        const part = file.slice(i * CHUNK, Math.min((i + 1) * CHUNK, file.size));
-        let tries = 0;
-        for (;;) {
-          try {
-            const r = await json<{ key: string }>(d("chunk"), { method: "PUT", body: part, signal });
-            keys[i] = [r.key, part.size]; break;
-          } catch (e) {
-            if (signal?.aborted || (e instanceof ApiError && e.status < 500) || ++tries >= 3) throw e;
-            await new Promise((res) => setTimeout(res, 500 * tries));
+    const pieces = await split(file);
+    const chunks = pieces.map((p) => [`${session.drive}/c/${p.hash}`, p.len]);
+    const commit = () => json<Entry>(d("commit", { path }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size: file.size, chunks }), signal });
+    let sent = 0;
+    try { return await commit(); } catch (e) {
+      if (!(e instanceof ApiError && e.errno === "EMISSING")) throw e;
+      const missing = new Set<string>(e.body.missing);
+      sent = pieces.reduce((n, p, i) => n + (missing.has(chunks[i][0] as string) ? 0 : p.len), 0);
+      onProgress?.(sent);
+      const todo = pieces.filter((_, i) => missing.delete(chunks[i][0] as string));
+      let next = 0;
+      const worker = async () => {
+        while (next < todo.length) {
+          const p = todo[next++];
+          const part = file.slice(p.off, p.off + p.len);
+          let tries = 0;
+          for (;;) {
+            try { await json(d("chunk"), { method: "PUT", body: part, signal }); break; } catch (err) {
+              if (signal?.aborted || (err instanceof ApiError && err.status < 500) || ++tries >= 3) throw err;
+              await new Promise((res) => setTimeout(res, 500 * tries));
+            }
           }
+          sent += p.len; onProgress?.(sent);
         }
-        sent += part.size; onProgress?.(sent);
-      }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
-    return json<Entry>(d("commit", { path }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size: file.size, chunks: keys }), signal });
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+    }
+    return commit();
   },
 };
+
 
 // ---- change feed
 export type FeedEvent = { type: string; path: string; to?: string; dir?: boolean; c?: string; t: number };
