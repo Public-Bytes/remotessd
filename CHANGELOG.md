@@ -11,6 +11,19 @@ All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0
   for many different drives from one network still block the network for a minute.
 - A key with a made-up drive id is refused with 401 and leaves nothing stored on the service.
 
+## Desktop 0.1.5
+
+The desktop app is at 0.1.5 and still bundles mount 0.2.4; the CLI stays at 0.2.5 and the Python SDK at
+0.2.3.
+
+- "Check for updates" now says when a new version is available and downloading, instead of saying
+  nothing until the next start.
+- While an update downloads, the tray menu shows "Downloading update <version>… N%". When it is ready,
+  the menu offers "Restart to install", and a manual check asks whether to restart now or later.
+  Restarting handles pending uploads the same way quitting does.
+- The app keeps a log file at `~/Library/Logs/remoteSSD/main.log` on macOS (one older copy is kept as
+  `main.old.log`). Drive keys and tokens are blanked out of it.
+
 ## Mount 0.2.4 and desktop 0.1.4
 
 The mount (`remotessd-mount`, from `install.sh`) is at 0.2.4 and the desktop app, which bundles it, at

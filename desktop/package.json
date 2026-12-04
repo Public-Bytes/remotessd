@@ -1,7 +1,7 @@
 {
   "name": "remotessd-desktop",
   "productName": "remoteSSD",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "remoteSSD desktop app: your drive as a folder, with sign-in, status and updates",
   "homepage": "https://remotessd.com",
   "author": {
@@ -13,7 +13,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/update-check.js && node test/update-check.mjs",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/mount.js && node --check src/key-store.js && node --check src/update-check.js && node --check src/updater.js && node --check src/log-file.js && node test/update-check.mjs && node test/updater.mjs",
     "dist": "electron-builder --linux AppImage deb",
     "dist:x64": "electron-builder --linux AppImage deb --x64",
     "dist:arm64": "electron-builder --linux AppImage deb --arm64",
