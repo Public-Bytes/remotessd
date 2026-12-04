@@ -715,7 +715,9 @@ export class RemotessdDrive extends DurableObject {
   verRow(path, vid, version) {
     const r = vid != null
       ? this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND path=? AND kind='f'`, Number(vid), path)[0]
-      : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY vid DESC LIMIT 1`, path, Number(version))[0];
+      // A rename over a file (or onto a path with a deleted file's history) brings two version chains to one
+      // path, so a number can appear twice: the chain of the file now at the path wins.
+      : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY fid IS (SELECT id FROM files WHERE path=?) DESC, vid DESC LIMIT 1`, path, Number(version), path)[0];
     if (!r) return r;
     const v = { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
     if (v.inline && v.data == null && !v.chunks.length && v.size > 0) {
@@ -859,7 +861,9 @@ export class RemotessdDrive extends DurableObject {
         if (mine.status !== 200) return mine;
         if (!merged) return { ...mine, overwrote: cur.version };
         const r = this.commit(path, merged, { ...o, ifVersion: mine.version, replace: false, how: "merge" });
-        return r.status === 200 ? { ...r, merged: true, saved: mine.version, base: o.ifVersion } : r;
+        // This save is already applied: when the merged version can't follow it (e.g. the storage limit),
+        // the answer is the last-save-wins result, not an error for a save that took effect.
+        return r.status === 200 ? { ...r, merged: true, saved: mine.version, base: o.ifVersion } : { ...mine, overwrote: cur.version, mergeRefused: r.errno || r.status };
       });
     }
     return this.ctx.storage.transactionSync(() => this.commit(path, f, { ...o, ifVersion: undefined }));
@@ -1394,6 +1398,9 @@ async function bodyOf(req, max = 100e6) {
 const jsonOf = async (req) => JSON.parse(new TextDecoder().decode(await bodyOf(req, BATCH_BYTES)));
 
 const num = (v) => (v == null || v === "" ? undefined : Number(v));
+// JSON for a response header: non-ASCII characters as \u escapes. Header bytes have no declared charset, and
+// clients such as Node's fetch decode them as Latin-1, which would garble UTF-8 file names.
+const asciiJson = (v) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const out = (r) => {
   const { status, ...rest } = r;
   return Response.json(rest, { status: status || 200 });
@@ -1484,7 +1491,7 @@ export default {
         const r = await stub.op("read", { ...a, vid: num(u.searchParams.get("vid")), version: num(u.searchParams.get("version")) });
         if (r.status !== 200) return out(r);
         const { data, status, ...md } = r;
-        const headers = { "x-meta": JSON.stringify(md), "accept-ranges": "bytes" };
+        const headers = { "x-meta": asciiJson(md), "accept-ranges": "bytes" };
         if (r.kind === "d") return out({ status: 400, errno: "EISDIR" });
         // Optional byte range: Range: bytes=a-b (or a-, or -n), or ?off=&len=. Answered with 206.
         let start = 0, end = r.size; // end is exclusive

@@ -85,7 +85,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 `GET /d/<drive>/read?path=/docs/a.txt`
 
-The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It is plain ASCII: characters outside it, as in a file name, are JSON `\u` escapes, so any JSON parser reads them correctly. Use that version for a safe write afterward. A separate `stat` could race with another writer.
 
 Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
 
@@ -104,7 +104,8 @@ Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `b
   mounted folder sends. If the file changed since, the drive merges the two saves when the file is text
   and the changes are on different lines (the answer has `"merged": true` and the file holds both).
   Otherwise the last save wins (the answer has `"overwrote": <version>`), and the other save stays in
-  history. It is never refused. See "Two saves of the same file" below.
+  history. It is never refused. When the merged result doesn't fit (for example the storage limit), the
+  save itself is still applied: the answer is last save wins, with `"mergeRefused": "<errno>"`. See "Two saves of the same file" below.
 - One request can carry up to about 100 MB, Cloudflare's request body limit. For anything over a few MB, use chunked upload (below), which can be retried part by part.
 
 ### Safe write: only if unchanged
@@ -155,7 +156,7 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | Request | What it does |
 | --- | --- |
 | `GET versions?path=[&limit=&before=]` | The file's current version and its history, newest first: `{"current": {...} or null, "versions": [{"vid", "version", "saved", "ended", "size", "hash", "by", "byName", "how", "deleted"}], "next"}`. `how` is `"merge"`, `"restore"`, `"delete"` (an entry marking a delete, `"deleted": true`) or null. Pass `next` as `before` for older entries. |
-| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). |
+| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). After a file was renamed over another one, both files' versions are in the path's history and a number can appear twice: `version=` means the file now at the path, and `vid=` reads any entry. |
 | `POST revert?path=&vid=[&ifVersion=]` | Makes an old version current again, as a new version. Works on a deleted file too. |
 | `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
 | `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
