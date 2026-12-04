@@ -49,7 +49,6 @@ export function Files({ path }: { path: string }) {
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState("");
-  const [regex, setRegex] = useState(false);
   const [cursor, setCursor] = useState("");
   const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] } | null>(null);
   const [searching, setSearching] = useState(false);
@@ -137,12 +136,13 @@ export function Files({ path }: { path: string }) {
     let active = true;
     setSearching(true);
     const h = setTimeout(async () => {
-      try { const r = await drive.search(qs, path, regex, cursor); if (active) setHits({ q: qs, ...r }); }
+      const m = /^\/(.+)\/$/.exec(qs); // /pattern/ searches by regular expression
+      try { const r = await drive.search(m ? m[1] : qs, path, !!m, cursor); if (active) setHits({ q: qs, ...r }); }
       catch (e) { if (active) { setHits(null); toast(errText(e)); } }
       finally { if (active) setSearching(false); }
     }, 350);
     return () => { active = false; clearTimeout(h); };
-  }, [query, path, regex, cursor]);
+  }, [query, path, cursor]);
 
   const download = async (p: string) => {
     try { startDownload((await api.link(p)).url); } catch (e) { toast(errText(e)); }
@@ -164,7 +164,6 @@ export function Files({ path }: { path: string }) {
         <div className="search">
           <Icon n="search" />
           <input type="search" placeholder={narrow ? "Search" : path === "/" ? "Search files" : `Search in ${baseName(path)}`} value={query} onChange={(e) => { setCursor(""); setQuery(e.target.value); }} aria-label="Search" />
-          <label className="search-regex"><input type="checkbox" checked={regex} onChange={e => { setCursor(""); setRegex(e.target.checked); }} />Regex</label>
         </div>
         <button aria-label="Clone a repository" title="Clone a Git repository into this folder" onClick={() => setDialog({ t: "clone" })}><Icon n="branch" /><span className="hide-phone">Clone a repository</span></button>
         <button aria-label="New folder" onClick={() => setDialog({ t: "mkdir" })}><Icon n="newfolder" /><span className="hide-phone">New folder</span></button>

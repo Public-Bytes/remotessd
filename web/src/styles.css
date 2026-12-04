@@ -104,9 +104,7 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .crumbs .sep { color: var(--ink-3); }
 .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .search { position: relative; flex: 1; min-width: 180px; }
-.search input[type=search] { padding-left: 36px; padding-right: 64px; }
-.search-regex { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: 3px; font-size: 11px; }
-.search-regex input { width: auto; margin: 0; }
+.search input[type=search] { padding-left: 36px; padding-right: 12px; }
 .search svg { position: absolute; left: 11px; top: 11px; color: var(--ink-3); }
 @media (max-width: 760px) { .search { min-width: 110px; } } /* search, two icon buttons and Upload share one row at 360 px */
 .files { width: 100%; border-collapse: collapse; }
