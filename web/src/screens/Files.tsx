@@ -394,7 +394,7 @@ function DeleteDialog({ e, onClose, onDone }: { e: Entry; onClose: () => void; o
   const go = async () => {
     setWorking("Deleting…");
     try {
-      if (e.kind === "d") await drive.removeTree(e.path, (p) => setWorking(`Deleting ${baseName(p)}…`));
+      if (e.kind === "d") await drive.removeTree(e.path, (n) => setWorking(`Deleting… ${n} removed`));
       else await drive.rm(e.path);
       onDone(); onClose(); toast(`Deleted ${baseName(e.path)}`);
     } catch (x) { setErr(errText(x)); setWorking(null); onDone(); }

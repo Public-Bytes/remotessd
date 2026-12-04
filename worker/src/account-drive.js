@@ -347,6 +347,7 @@ export class AccountDrive extends BaseDrive {
     a.by = k.id || k.kind;
     const below = name === "tree" && k.scope && ancestorOf(norm(a.path), k.scope);
     const r = below ? await this.treeDown(norm(a.path), k.scope, a)
+      : name === "list" && k.scope && ancestorOf(norm(a.path), k.scope) ? this.listDown(norm(a.path), k.scope)
       : name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
@@ -398,6 +399,15 @@ export class AccountDrive extends BaseDrive {
     const sub = way.length && way[way.length - 1].path === scope ? await this.tree(scope, after, a.limit, a.data) : { status: 200, entries: [], next: null };
     if (sub.status !== 200) return sub;
     return { status: 200, dir: top, entries: [...way, ...sub.entries], next: sub.next };
+  }
+  // A listing of a folder above a scoped key's folder shows only the folder on the way down to it, so it
+  // reads that one entry (a page of the whole folder would also give away, in its cursor, a name outside the scope).
+  listDown(dir, scope) {
+    const top = this.row(dir);
+    if (!top) return { status: 404, errno: "ENOENT" };
+    if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
+    const child = this.row((dir === "/" ? "" : dir) + "/" + scope.slice(dir === "/" ? 1 : dir.length + 1).split("/")[0]);
+    return { status: 200, dir: top, entries: child ? [child] : [] };
   }
   // Clients send only "ping", which the runtime answers without waking the object. Anything else wakes
   // it (billed), so the socket is closed instead.
