@@ -558,7 +558,7 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
                 <div className="tiny">{fmtWhen(f.deletedAt)} · {fmtBytes(f.size)} · {who(f.byName, f.by)}</div>
               </div>
               <button disabled={!!working} onClick={() => undelete(f)}><Icon n="undo" />{working === f.path ? "Undeleting…" : "Undelete"}</button>
-              <button className="ghost" disabled={!!working} onClick={() => forever(f.path, f.path)}><Icon n="trash" />{working === f.path ? "Deleting…" : sure === f.path ? "Sure? Can't be undone" : "Delete forever"}</button>
+              <button className="ghost" disabled={!!working} aria-label={sure === f.path ? "Confirm delete forever" : "Delete forever"} title="Delete forever, can't be undone" onClick={() => forever(f.path, f.path)}>{working === f.path ? "…" : sure === f.path ? "Sure?" : <Icon n="trash" />}</button>
             </div>
           ))}
       </div>

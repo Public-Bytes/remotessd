@@ -268,7 +268,7 @@ async function run(combo) {
     const gone = page.locator(`.modal [data-deleted="${F}"]`);
     await gone.waitFor();
     await gone.getByRole("button", { name: "Delete forever" }).click(); // the first click asks, the second deletes
-    await gone.getByRole("button", { name: /Sure/ }).click();
+    await gone.getByRole("button", { name: "Confirm delete forever" }).click();
     await gone.waitFor({ state: "detached" });
     await page.getByRole("button", { name: "Close" }).click();
     await page.getByRole("button", { name: "Recently deleted" }).click();
