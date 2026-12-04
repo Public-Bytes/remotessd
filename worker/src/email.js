@@ -4,8 +4,12 @@
 //   "cloudflare" sends through Cloudflare Email Sending with the `send_email` binding named EMAIL,
 //                from EMAIL_FROM (for example "remoteSSD <signin@remotessd.com>"). The domain must have
 //                Email Sending enabled (wrangler email sending enable remotessd.com).
+//   "relay"      posts the message to EMAIL_RELAY_URL with the FORWARD_SECRET header, for a deployment whose
+//                sending domain's zone is in another Cloudflare account; the forwarder (forward/) in that
+//                account sends it with its own send_email binding.
 import { log, count, emailId } from "./obs.js";
 import { sha } from "./account-drive.js";
+import { FORWARD_HEADER } from "./forwarded.js";
 
 export async function sendEmail(env, msg) {
   const mode = env.EMAIL_MODE || "log";
@@ -34,6 +38,18 @@ export async function sendEmail(env, msg) {
       log("error", "email_failed", { to: await emailId(env, msg.to), code: e && e.code, message: String(e && e.message || e) });
       throw e;
     }
+  }
+  if (mode === "relay") {
+    if (!env.EMAIL_RELAY_URL || !env.FORWARD_SECRET || !env.EMAIL_FROM) throw new Error("EMAIL_RELAY_URL, FORWARD_SECRET or EMAIL_FROM missing");
+    const r = await fetch(env.EMAIL_RELAY_URL, { method: "POST", headers: { "content-type": "application/json", [FORWARD_HEADER]: env.FORWARD_SECRET },
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: msg.to, subject: msg.subject, text: msg.text, html: msg.html }) });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok || !b.ok) {
+      log("error", "email_failed", { to: await emailId(env, msg.to), code: b.code, message: String(b.error || r.status) });
+      const e = new Error(b.error || "email relay answered " + r.status); e.code = b.code; throw e;
+    }
+    log("info", "email_sent", { to: await emailId(env, msg.to), messageId: b.id });
+    return { ok: true, mode, id: b.id };
   }
   throw new Error("unknown EMAIL_MODE " + mode);
 }

@@ -12,6 +12,7 @@ import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
 import { stripe } from "./billing.js";
 import { sendEmail, trustClientIp } from "./email.js";
+import { unforward } from "./forwarded.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { log, logLimited, count, maybeFlush, addHourly, emailId, hourOf, COUNTERS } from "./obs.js";
 
@@ -436,6 +437,7 @@ export async function purgeExpired(env, now = Date.now()) {
 
 const worker = {
   async fetch(req, env, ctx) {
+    req = await unforward(req, env);
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
     const t0 = Date.now();

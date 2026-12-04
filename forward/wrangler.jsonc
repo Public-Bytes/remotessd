@@ -1,0 +1,11 @@
+// The forwarder, deployed in the account that holds the public zone. TARGETS and the custom domains are set
+// per deployment; FORWARD_SECRET is a secret shared with the drive and MCP Workers.
+{
+  "name": "remotessd-forward",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "send_email": [{ "name": "EMAIL" }],
+  "vars": { "TARGETS": "{}" }
+}

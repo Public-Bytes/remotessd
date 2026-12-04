@@ -11,6 +11,7 @@
 // Either way the drive checks the key on every call, so turning the key off cuts the connection off.
 import { OAuthProvider, OAuthError } from "@cloudflare/workers-oauth-provider";
 import { signin, driveApi } from "./signin.js";
+import { unforward } from "../../worker/src/forwarded.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -446,7 +447,8 @@ function makeProvider(env, origin) {
 
 let provider = null, providerFor = null;
 export default {
-  fetch(request, env, ctx) {
+  async fetch(request, env, ctx) {
+    request = await unforward(request, env);
     const origin = new URL(request.url).origin;
     const want = resourceOf(env, origin);
     if (!provider || providerFor !== want) { provider = makeProvider(env, origin); providerFor = want; }
