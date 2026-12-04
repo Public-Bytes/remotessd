@@ -10,6 +10,7 @@ import app, { harden } from "./app.js";
 import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
+import { synthetic } from "./synthetic.js";
 import { stripe } from "./billing.js";
 import { sendEmail, trustClientIp } from "./email.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -419,7 +420,7 @@ export async function checkAlerts(env, { send = true } = {}) {
 
 // Retention: deletion records are kept DELETION_RETENTION_DAYS (365), then removed. Expired sign-in links
 // and agent sign-ups are also removed here a day after they expire, so they don't wait for the next request.
-export const DELETION_RETENTION_DAYS = 365;
+const DELETION_RETENTION_DAYS = 365;
 export async function purgeExpired(env, now = Date.now()) {
   const db = env.DB;
   const r = await db.batch([
@@ -438,6 +439,7 @@ const worker = {
   async fetch(req, env, ctx) {
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
+    if (u.pathname === "/__synthetic") return synthetic(env, u.origin, (r) => app.fetch(r, env, ctx));
     const t0 = Date.now();
     count("requests");
     let res;

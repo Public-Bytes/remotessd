@@ -1,5 +1,8 @@
 // The sign-in code email: a branded layout with the code large and first, a plain-text twin, and the code in the
 // subject so it shows in notifications. Colors switch with prefers-color-scheme; the .dk classes only apply in dark mode.
+// An agent's free-text name as it appears in the agent sign-up email: letters, digits, spaces and . _ ( ) - only,
+// so it can't carry markup, links or punctuation tricks into an email that comes from our address.
+export const mailName = (name) => String(name).replace(/[^\p{L}\p{N} ._()-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 40) || "An agent";
 const ICON = "https://app.remotessd.com/mail-icon.png";
 export function codeEmail(code) {
   const note = "This code works once. If you didn't ask for it, you can ignore this email. Nobody can sign in without the code.";

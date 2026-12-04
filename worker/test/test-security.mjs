@@ -2,7 +2,7 @@
 // Usage: BASE=https://... TEST_KEY=... DEV_KEY=<dev x-key> node worker/test/test-security.mjs
 // Checks: a folder-limited key can't learn other files' names or bytes (pack references, tree paging),
 // new paths can't hold "." or ".." names, a file read in a browser can't run as a page on the app's origin,
-// download links carry a one-time ticket instead of a key, and clone URLs and git names are checked. The
+// download links carry a ticket (valid 5 minutes, several reads) instead of a key, and clone URLs and git names are checked. The
 // git-name checks also run without BASE. QUICK=1 skips the 5-minute wait for a download ticket to expire.
 import { badName, goodBranch } from "../src/gitnames.js";
 
@@ -87,7 +87,7 @@ ok(page.status === 200 && page.h.get("content-type") === "application/octet-stre
 ok(page.h.get("x-content-type-options") === "nosniff", "read answers with nosniff");
 ok(/sandbox/.test(page.h.get("content-security-policy") || ""), "read answers with a sandbox CSP", page.h.get("content-security-policy"));
 
-// --- download links: a one-time ticket for one file, never a key ---
+// --- download links: a ticket for one file, valid 5 minutes, never a key ---
 await write(A, "/in/dl.txt", "download me");
 const mkLink = async (p = "/in/dl.txt") => (await http("POST", "/api/links", { key: A, body: { path: p } })).j;
 const ticketOf = (l) => new URL(l.url).searchParams.get("ticket");
@@ -106,7 +106,8 @@ ok((await viaLink(L1, (q) => q.set("version", "1"))).status === 403, "a download
 ok(!(await http("GET", "/api/keys", { key: A })).j.keys.some((x) => x.kind === "dlticket"), "download tickets don't show in the key list");
 const got = await viaLink(L1);
 ok(got.status === 200 && got.b.toString() === "download me" && /attachment/.test(got.h.get("content-disposition") || ""), "the download link reads its file; refused tries don't use it up", got.status);
-ok((await viaLink(L1)).status === 401, "the download link works only once");
+const ranged = await http("GET", new URL(L1.url).pathname + new URL(L1.url).search, { headers: { range: "bytes=3-6" } });
+ok(ranged.status === 206 && ranged.b.toString() === "nloa", "the same link answers a resumed Range read", ranged.status);
 ok((await http("POST", "/api/links", { key: K, body: { path: "/in/dl.txt" } })).status === 403, "an agent key can't make download links");
 
 // --- clone URLs ---
