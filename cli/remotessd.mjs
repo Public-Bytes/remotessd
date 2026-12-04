@@ -266,7 +266,7 @@ const cmds = {
     const { opts, pos } = parseArgs(argv, { l: "bool", json: "bool", alias: { long: "l" } });
     const path = rpath(pos[0]);
     let b;
-    try { b = await c.json("list", { path }); }
+    try { b = await listAll(c, path); }
     catch (e) { if (e.code !== EXIT.ERROR) throw e; const s = await c.json("stat", { path }); b = { entries: [s] }; } // ls of a file
     const es = b.entries.map(({ data, chunks, ...e }) => e).sort((x, y) => x.path.localeCompare(y.path));
     if (opts.json) return out(JSON.stringify(es, null, 2) + "\n");
@@ -480,13 +480,15 @@ const cmds = {
 };
 
 async function rmTree(c, dir) {
-  const { entries } = await c.json("list", { path: dir });
-  await pool(8, entries.length, async (i) => {
-    const e = entries[i];
-    if (e.kind === "d") await rmTree(c, e.path);
-    else await c.json("rm", { path: e.path });
-  });
-  await c.json("rmdir", { path: dir });
+  while ((await c.json("rmtree", { path: dir }, { method: "POST" })).more);
+}
+
+// A folder comes in pages of 1000 entries.
+async function listAll(c, path) {
+  let b = await c.json("list", { path, limit: 1000 });
+  const entries = b.entries;
+  while (b.next) { b = await c.json("list", { path, limit: 1000, cursor: b.next }); entries.push(...b.entries); }
+  return { ...b, entries };
 }
 
 // ---------- mount (Linux, through the native remotessd-mount client) ----------

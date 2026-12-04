@@ -92,13 +92,19 @@ const q = (o: Record<string, string | number | undefined>) =>
 const d = (op: string, o: Record<string, string | number | undefined> = {}) => `/d/-/${op}?${q(o)}`;
 
 export const drive = {
-  list: (path: string) => json<{ dir: Entry; entries: Entry[] }>(d("list", { path })),
+  // A long folder comes in pages of 1000; the pages are joined here.
+  async list(path: string): Promise<{ dir: Entry; entries: Entry[] }> {
+    let r = await json<{ dir: Entry; entries: Entry[]; next?: string | null }>(d("list", { path, limit: 1000 }));
+    const entries = r.entries;
+    while (r.next) { r = await json(d("list", { path, limit: 1000, cursor: r.next })); entries.push(...r.entries); }
+    return { dir: r.dir, entries };
+  },
   stat: (path: string) => json<Entry>(d("stat", { path })),
   mkdir: (path: string) => json<Entry>(d("mkdir", { path }), { method: "POST" }),
   mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
-  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
+  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
   read: (path: string, vid?: number) => req(d("read", { path, vid })),
   versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
@@ -111,13 +117,12 @@ export const drive = {
   clone: (b: { url: string; path: string; ref?: string; token?: string }) =>
     json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
   cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),
-  async removeTree(path: string, onStep?: (p: string) => void): Promise<void> {
-    const { entries } = await drive.list(path);
-    for (const e of entries) {
-      if (e.kind === "d") await drive.removeTree(e.path, onStep);
-      else { onStep?.(e.path); await drive.rm(e.path); }
+  // The server deletes a folder tree a few thousand files per request; onStep gets the count so far.
+  async removeTree(path: string, onStep?: (removed: number) => void): Promise<void> {
+    for (let n = 0, more = true; more;) {
+      const r = await json<{ removed: number; more: boolean }>(d("rmtree", { path }), { method: "POST" });
+      n += r.removed; more = r.more; onStep?.(n);
     }
-    await drive.rmdir(path);
   },
   // Small files in one request; bigger ones in 4 MB parts, 4 at a time, then one commit, so the file
   // appears all at once. onProgress gets bytes sent so far.

@@ -16,6 +16,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 
 const READ_MAX = 256 * 1024; // most bytes one read_file call returns
+const LIST_MAX = 200; // most entries one list_files call returns
 const WRITE_MAX = 10 * 1024 * 1024;
 
 const SAFE_WRITE_HELP = `How to update a file that others may also change (the safe-write loop):
@@ -68,17 +69,17 @@ function buildServer(call, limits = "", identity = null) {
 
   server.registerTool("list_files", {
     title: "List a folder",
-    description: "List the files and folders directly inside a folder on the shared drive. Returns one line per entry: type (file/folder/link), size in bytes, version, last change time (UTC), and path. Use path \"/\" for the top of the drive.",
-    inputSchema: { path: P.default("/") },
+    description: `List the files and folders directly inside a folder on the shared drive. Returns one line per entry: type (file/folder/link), size in bytes, version, last change time (UTC), and path. Use path "/" for the top of the drive. At most ${LIST_MAX} entries come back per call; when there are more, the answer ends with a cursor to pass in the next call.`,
+    inputSchema: { path: P.default("/"), cursor: z.string().optional().describe("Continuation returned by the preceding page.") },
     annotations: { readOnlyHint: true },
-  }, async ({ path }) => {
-    const r = await call("list", { path });
+  }, async ({ path, cursor }) => {
+    const r = await call("list", { path, limit: LIST_MAX, cursor });
     const b = await json(r);
     if (!r.ok) return fail(explain(r.status, b, path));
     const kind = { f: "file", d: "folder", l: "link" };
     const lines = b.entries.sort((a, c) => a.path.localeCompare(c.path)).map((e) =>
       `${kind[e.kind] || e.kind}\t${e.size}\tv${e.version}\t${new Date(e.mtime).toISOString()}\t${e.path}${e.kind === "d" ? "/" : ""}`);
-    return text(lines.length ? `${lines.length} entries in ${b.dir.path}\ntype\tsize\tversion\tmodified\tpath\n` + lines.join("\n") : `${b.dir.path} is empty.`);
+    return text(lines.length ? `${lines.length} entries in ${b.dir.path}\ntype\tsize\tversion\tmodified\tpath\n` + lines.join("\n") + (b.next ? `\nMore entries follow. Continue with cursor: ${b.next}` : "") : `${b.dir.path} is empty.`);
   });
 
   server.registerTool("read_file", {

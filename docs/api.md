@@ -67,13 +67,14 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 ### list: a folder's entries
 
-`GET /d/<drive>/list?path=/docs` (add `&data=1` for the bytes of small files)
+`GET /d/<drive>/list?path=/docs[&limit=1000][&cursor=...]` (add `&data=1` for the bytes of small files)
 
 ```json
-{"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...]}
+{"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...], "next": "/docs/m.txt"}
 ```
 
-- Entries are the folder's direct children, in no set order.
+- Entries are the folder's direct children, in path order.
+- With `limit` (1 to 10,000) a long folder comes in pages. `next` is the cursor for the following page, or `null` at the end. Pass it back as `cursor` with the same `path` and `limit`. Without `limit` the whole folder comes back in one answer and there is no `next`. The CLI, the SDK, the web app, the mount and the MCP `list_files` tool all use pages.
 - With `data=1`, files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request (the mount does this). Without it, only symlinks carry `data` (their target).
 - Listing a file returns `400 ENOTDIR`.
 
@@ -291,7 +292,9 @@ The commit doesn't yet check that the listed chunks exist. Only commit keys that
 - `POST /d/<drive>/rm?path=/a.txt[&ifVersion=V]` deletes a file or symlink. With `ifVersion` it's a safe delete, refused with `409 ECONFLICT` if the file changed. Calling `rm` on a folder gives `400 EISDIR`.
 - `POST /d/<drive>/rmdir?path=/folder` deletes an empty folder. If it isn't empty, you get `409 ENOTEMPTY`.
 
-There is no recursive delete on the server. Clients walk the tree. The CLI's `rm -r` and the SDK's `delete(recursive=True)` do this. Deleted files are kept in the drive's history for 30 days.
+- `POST /d/<drive>/rmtree?path=/folder` deletes a folder and everything in it. One request deletes at most 2,000 entries, files first and the folder last, and answers `{"ok": true, "removed": N, "more": true|false}`. Repeat the request while `more` is true. The CLI's `rm -r`, the SDK's `delete(recursive=True)` and the web app use it.
+
+Deleted files are kept in the drive's history for 30 days.
 
 ### search: by name and by content
 
@@ -310,7 +313,7 @@ There is no recursive delete on the server. Clients walk the tree. The CLI's `rm
 - Literal search is a case-insensitive substring match. Pass `regex=1` for a case-insensitive, line-based RE2 expression such as `invoice_[0-9]+`. Queries are limited to 512 characters and compiled regex programs to 512 instructions.
 - Content search covers UTF-8 text, up to 8 MiB and 64 storage reads per file. Binary data (invalid UTF-8 or a NUL byte) is skipped. Larger files remain searchable by name.
 - Each drive builds a compact trigram filter when files are written or changed. Keyword searches can skip files whose filter rules out a match. Pending files are searched directly, and candidate files are checked against current contents for exact line numbers. Regex searches scan eligible text.
-- Each request examines at most 256 entries across the name and content phases, reads up to 8 MiB and makes up to 64 file storage reads. Background indexing handles up to 32 files, 8 MiB and 64 reads per alarm. The drive’s usage meter includes database and R2 work. Drive statistics expose cumulative processed file versions and bytes as `searchIndexFilesProcessed` and `searchIndexBytesProcessed`.
+- Each request examines up to 20,000 entries across the name and content phases (stopping after 4 seconds, at the result `limit`, or after reading 8 MiB or making 64 file storage reads). The answer's `searched` is how many entries the request looked at in the phase it ended in. A regex that contains a required literal (no groups, alternatives, classes or escapes, e.g. `TODO.*fix`) skips files by the same trigram filter as a keyword. Background indexing handles up to 32 files, 8 MiB and 64 reads per alarm. The drive’s usage meter includes database and R2 work. Drive statistics expose cumulative processed file versions and bytes as `searchIndexFilesProcessed` and `searchIndexBytesProcessed`.
 - `limit` is 1 to 200 (default 50). Follow a non-null `cursor` with the same query and folder, including after an empty page. `truncated` indicates partial results. `partialReasons` reports `file_limit`, `unavailable`, or `regex_line_limit` on affected pages. Regex checks at most 32,768 lines per request and skips lines over 131,072 UTF-16 code units. `indexing` means this page encountered pending files. Folder-scoped keys search only inside their authorized folder.
 
 ### clone: copy a Git repository into the drive
