@@ -39,10 +39,12 @@ const K = (await http("POST", "/api/keys", { key: A, body: { name: "scoped", fol
 ok(!!K, "created a key limited to /in");
 
 // --- pack references: old versions of /in and /out end up in one R2 pack ---
-await write(A, "/in/a.txt", "inside v1\n");
-await write(A, "/out/secret.txt", "TOP-SECRET-" + run + "\n");
-await write(A, "/in/a.txt", "inside v2\n");
-await write(A, "/out/secret.txt", "replaced\n");
+// (An old version of 256 bytes or less keeps its bytes in its version row and is never packed, so these are longer.)
+const pad = "\n" + "x".repeat(300);
+await write(A, "/in/a.txt", "inside v1" + pad);
+await write(A, "/out/secret.txt", "TOP-SECRET-" + run + pad);
+await write(A, "/in/a.txt", "inside v2" + pad);
+await write(A, "/out/secret.txt", "replaced" + pad);
 // Packing on demand needs a dev deployment's x-key; elsewhere the scoped-key checks below still run.
 if (DEV_KEY) {
   const c = await http("GET", `/d/${drive}/cleanup`, { headers: { "x-key": DEV_KEY } });
@@ -51,7 +53,7 @@ if (DEV_KEY) {
   ok(full.status === 200 && !!full.meta.pack, "the old version is packed (a whole-drive session sees its pack)", full.meta);
 } else console.log("skip packing old versions (no DEV_KEY)");
 const mine = await d(K, "read", { path: "/in/a.txt", version: 1 });
-ok(mine.status === 200 && mine.b.toString() === "inside v1\n", "the scoped key reads its own old version");
+ok(mine.status === 200 && mine.b.toString() === "inside v1" + pad, "the scoped key reads its own old version");
 ok(!mine.meta.pack, "the scoped key is not told the pack's name", mine.meta);
 const leak = mine.meta.pack ? await d(K, "chunk", { k: mine.meta.pack }) : null;
 ok(!leak || !leak.b.toString().includes("TOP-SECRET"), "the scoped key can't read another folder's bytes from the pack");

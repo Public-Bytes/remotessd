@@ -23,11 +23,16 @@ mkdir -p ../web/dist && [ -e ../web/dist/index.html ] || echo ok > ../web/dist/i
 printf 'KEY=%s\nADMIN_KEY=%s\nTEST_KEY=%s\n' "$DEV_KEY" "$ADMIN_KEY" "$TEST_KEY" > .dev.vars
 $W d1 migrations apply remotessd-test-db --local -c wrangler.ci.jsonc --persist-to "$STATE" > /dev/null
 
-# Short timers so the suites that wait for cleanup, packing and retention finish in minutes.
-VARS=(NEW_EMAIL_PER_IP_HOURLY:500 OFFLOAD_DELAY_MS:3000 PACK_WAIT_MS:5000 HOT_BYTES:200000 VERSION_RETENTION_MS:15000 CHUNK_CHECK_SAMPLE:5 ALERT_EMAIL:ops@example.com)
-start() { # extra vars...
+# Two servers. The first has the default timers, for the suites that count operations (background work would
+# add to the counts). The second has short timers, so the suites that wait for cleanup, packing and retention
+# finish in minutes. Left out: test-accounts "restore" (needs Durable Object point-in-time recovery, which local
+# storage doesn't have), "expiry" (waits 5 minutes), and the suites that need Stripe, GitHub or a large drive
+# (test-billing, test-checkout, test-clone, test-capacity).
+BASEVARS=(NEW_EMAIL_PER_IP_HOURLY:500 CHUNK_CHECK_SAMPLE:5 ALERT_EMAIL:ops@example.com)
+SHORT=(OFFLOAD_DELAY_MS:3000 PACK_WAIT_MS:5000 HOT_BYTES:200000 VERSION_RETENTION_MS:15000)
+start() { # [--var name:value]...
   [ -n "$PID" ] && { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
-  $W dev -c wrangler.ci.jsonc --local --port "$PORT" --inspector-port $((PORT + 500)) --persist-to "$STATE" --var "${VARS[@]}" "$@" > "$LOG" 2>&1 &
+  $W dev -c wrangler.ci.jsonc --local --port "$PORT" --inspector-port $((PORT + 500)) --persist-to "$STATE" --var "${BASEVARS[@]}" "$@" > "$LOG" 2>&1 &
   PID=$!
   for _ in $(seq 90); do curl -sf "$BASE/__health" > /dev/null && return; sleep 1; done
   echo "wrangler dev did not start"; tail -30 "$LOG"; exit 1
@@ -37,15 +42,16 @@ run() { echo "=== $*"; "$@" || { FAILED=1; echo "FAILED: $*"; }; }
 
 start
 cd "$ROOT"
-run node worker/test/test-security.mjs
-run node worker/test/test-accounts.mjs
+run node worker/test/test-accounts.mjs signup,revoke,limited,refused,metering,quota,agentundo,ticket
 run node worker/test/test-metering.mjs
 run node worker/test/test-ops.mjs
 run node worker/test/test-operations.mjs
+cd worker && start --var "${SHORT[@]}" && cd "$ROOT"
+run node worker/test/test-security.mjs
 RETENTION_MS=15000 run node worker/test/test-versions.mjs
 WRANGLER_LOG=$LOG run node worker/test/test-chunkcheck.mjs
 # The real-path check needs the key of a test drive in a Worker secret, so make the drive, then restart with the key.
 SYNTH_KEY=$(MAKE_KEY=1 node worker/test/test-synthetic.mjs | tail -1)
-cd worker && start --var "SYNTH_KEY:$SYNTH_KEY" && cd "$ROOT"
+cd worker && start --var "${SHORT[@]}" --var "SYNTH_KEY:$SYNTH_KEY" && cd "$ROOT"
 SYNTH_KEY=$SYNTH_KEY run node worker/test/test-synthetic.mjs
 exit $FAILED
