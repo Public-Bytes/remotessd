@@ -8,7 +8,7 @@
   "bugs": { "url": "https://github.com/Public-Bytes/remotessd/issues" },
   "type": "module",
   "bin": { "remotessd": "remotessd.mjs" },
-  "files": ["remotessd.mjs", "README.md", "LICENSE", "NOTICE"],
+  "files": ["remotessd.mjs", "cdc.mjs", "README.md", "LICENSE", "NOTICE"],
   "engines": { "node": ">=20" },
   "license": "Apache-2.0"
 }

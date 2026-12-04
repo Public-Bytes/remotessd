@@ -214,6 +214,18 @@ const icons = {};
 const icon = (name) => icons[name] || (icons[name] = nativeImage.createFromPath(path.join(__dirname, "..", "assets", MAC ? `tray-${name}Template.png` : `tray-${name}.png`)));
 let state = { id: "signed-out", label: "Not signed in" }, lastStatus = null;
 
+// What the tray says while the mount keeps files and waits for the drive (status.held).
+const HELD = {
+  quota: "this month's limit is used up. Files are kept and will upload when it resets",
+  full: "the drive is full. Delete or empty Recently deleted to free space",
+  key: "the drive doesn't accept this key right now. Files are kept and will upload when it does",
+  rate: "the drive is limiting requests from this computer. Files are kept and will upload shortly",
+};
+function heldText(st) {
+  const at = st.retryAt && new Date(st.retryAt);
+  return `Paused: ${HELD[st.held] || "the drive can't take files right now. Files are kept"}.` + (at ? ` Next try ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : "");
+}
+
 function computeState(st) {
   if (busy) return { id: "busy", label: busy, icon: "sync" };
   if (!account) return { id: "signed-out", label: lastError ? `Not signed in (${lastError})`.slice(0, 120) : "Not signed in", icon: lastError ? "error" : "offline" };
@@ -225,6 +237,7 @@ function computeState(st) {
   }
   const pending = st?.pending || 0;
   if (st?.refused > 0) return { id: "error", label: `Error: ${st.refused} save${st.refused > 1 ? "s" : ""} refused by the drive`, icon: "error", pending };
+  if (st?.held) return { id: "held", label: heldText(st), icon: "offline", pending };
   if (st && (st.live === false || st.retryAt)) return { id: "offline", label: pending ? `Offline, ${pending} change${pending > 1 ? "s" : ""} waiting` : "Offline", icon: "offline", pending };
   if (pending > 0) return { id: "uploading", label: `Uploading ${pending} file${pending > 1 ? "s" : ""}`, icon: "sync", pending };
   return { id: "mounted", label: "Mounted, up to date", icon: "ok", pending: 0 };

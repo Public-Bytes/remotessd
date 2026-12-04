@@ -4,7 +4,9 @@ import { RE2JS } from "re2js";
 
 const FILE_BYTES = 8 * 1024 * 1024;
 const FILE_READS = 64;
-const PAGE_FILES = 256;
+const PAGE_FILES = 20000; // most files one search request looks at (a name is a cheap check; the byte and read limits bound the expensive ones)
+const PAGE_MS = 4000; // and the time it spends, which counts while it waits for R2
+const SLICE_FILES = 256; // files read from SQLite at a time (each row can carry a filter of up to 8 KB)
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const invalid = (error) => ({ status: 400, errno: "EINVAL", error });
 
@@ -38,6 +40,10 @@ function possible(bits, literal) {
   }
   return true;
 }
+
+// A literal that every match of a regular expression must contain, so the filter can rule files out; "" when
+// the pattern has groups, alternatives, classes or escapes and so isn't worked out. A character with * or ? after it may be absent.
+const required = (p) => /[\\[({|]/.test(p) ? "" : p.replace(/.[*?]/g, ".").split(/[.^$+*?]/).reduce((a, b) => (b.length > a.length ? b : a), "").toLowerCase();
 
 export function prepareSearch(drive, columns) {
   if (!columns.includes("search_bits")) drive.sql.exec("ALTER TABLE files ADD COLUMN search_bits BLOB");
@@ -137,17 +143,20 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
     } catch { return invalid("invalid search cursor"); }
   }
   const results = [], reasons = new Set(), work = { lines: 0 };
-  let indexing = false;
+  let indexing = false, searched = 0;
   let rowsLeft = PAGE_FILES, bytesLeft = FILE_BYTES, readsLeft = FILE_READS;
-  const answer = (more) => ({ status: 200, q, path, mode, results, truncated: more || reasons.size > 0,
+  const deadline = Date.now() + PAGE_MS, literal = regex ? required(q) : needle;
+  // searched: files looked at in the phase the answer ends in, so a person sees how far a search got.
+  const answer = (more) => ({ status: 200, q, path, mode, results, truncated: more || reasons.size > 0, searched,
     cursor: more ? JSON.stringify([phase, after]) : null, indexing, partialReasons: [...reasons] });
+  const full = () => !rowsLeft || results.length >= limit || (regex && work.lines >= 32768) || Date.now() > deadline;
   for (;;) {
     const filterColumn = phase === "content" ? ",search_bits" : "";
     const rows = drive.q(`SELECT id,path,kind,size,version,mtime${filterColumn} FROM files WHERE path>? AND path<? ORDER BY path LIMIT ?`,
-      after, prefix.slice(0, -1) + "0", rowsLeft + 1);
+      after, prefix.slice(0, -1) + "0", SLICE_FILES);
     for (const file of rows) {
-      if (!rowsLeft || results.length >= limit || (regex && work.lines >= 32768)) return answer(true);
-      rowsLeft--;
+      if (full()) return answer(true);
+      rowsLeft--; searched++;
       const { id, search_bits, ...meta } = file;
       if (phase === "name") {
         if (indexOf(file.path.slice(file.path.lastIndexOf("/") + 1)) >= 0) results.push({ ...meta, match: "name" });
@@ -157,7 +166,7 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
           const bits = search_bits == null ? null : new Uint8Array(search_bits);
           if (!bits) indexing = true;
           if (bits?.length === 1 && bits[0] === 0) reasons.add("file_limit");
-          else if (bits?.length === 1 || possible(bits, regex ? "" : needle)) {
+          else if (bits?.length === 1 || possible(bits, literal)) {
             if (file.size > bytesLeft) return answer(true);
             const row = source(drive, file);
             const gets = row && !row.data ? row.chunks.length : 0;
@@ -178,8 +187,9 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
       }
       after = file.path;
     }
+    if (rows.length === SLICE_FILES) continue;
     if (phase === "content" || mode === "name") return answer(false);
-    phase = "content"; after = prefix;
-    if (!rowsLeft || results.length >= limit || (regex && work.lines >= 32768)) return answer(true);
+    phase = "content"; after = prefix; searched = 0;
+    if (full()) return answer(true);
   }
 }

@@ -8,9 +8,10 @@ import { join, dirname, basename, resolve, delimiter } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { split } from "./cdc.mjs";
 
 const VERSION = "0.2.5";
-const CHUNK = 4 * 1024 * 1024; // upload pieces and download ranges; the drive takes chunks of up to 4 MB, listed as [key, size]
+const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
 const DEFAULT_URL = "https://app.remotessd.com";
@@ -32,7 +33,7 @@ Usage: remotessd <command> [options]
   cp SRC DST                                    copy; mark the drive side with a leading colon:
                                                   remotessd cp ./big.iso :/isos/big.iso
                                                   remotessd cp :/isos/big.iso ./big.iso
-                                                  use - for stdin or stdout. Big files move in 4 MB parts.
+                                                  use - for stdin or stdout. Big files move in chunks of up to 4 MB, and only the chunks the drive lacks go up.
   put PATH [FILE|-] [--if-unchanged V | --if-absent]
                                                 write FILE (or stdin) to PATH. --if-unchanged V saves only
                                                 if PATH is still at version V; --if-absent only if it doesn't exist
@@ -44,6 +45,9 @@ Usage: remotessd <command> [options]
   revert [--if-unchanged V] PATH VID            make old version VID the file's content again (as a new version)
   undelete PATH                                 bring back a deleted file with its last content
   deleted [--json] [--limit N] [DIR]            list files deleted in the last 30 days under DIR (default /)
+  empty-deleted PATH                            permanently remove the history of deleted files at PATH (a file,
+                                                a folder, or / for the whole drive) and free their storage now.
+                                                Can't be undone
   restore --at TIME | --undo BOOKMARK [--json]
                                                 roll the whole drive back to TIME (ISO 8601 such as
                                                 2026-12-01T09:30:00Z, or unix ms) in the last 30 days;
@@ -120,13 +124,15 @@ function client(cfg) {
     if (r.status === 409) {
       const err = new Fail(EXIT.CONFLICT, e === "ECONFLICT" ? `${what}: changed since version given (now version ${b.version})`
         : e === "EEXIST" ? `${what}: already exists${b.version != null ? ` (version ${b.version})` : ""}` : `${what}: ${b.error || e || "conflict"}`);
-      err.version = b.version; err.errno = e; throw err;
+      err.version = b.version; err.errno = e; err.missing = b.missing; throw err;
     }
     if (r.status >= 500) throw new Fail(EXIT.NETWORK, `${what}: server error ${r.status} ${b.error || ""}`.trim());
     throw new Fail(EXIT.ERROR, `${what}: ${e || r.status} ${b.error || ""}`.trim());
   };
   const json = async (op, q, init, what = q?.path ?? op) => (await check(await call(op, q, init), what)).json();
-  return { call, check, json };
+  // The drive's own name, which starts every chunk key; a key for "-" is asked who it belongs to.
+  const chunkPrefix = async () => driveOf(cfg) !== "-" ? driveOf(cfg) : (await (await check(await fetch(`${cfg.url}/api/me`, { headers: { authorization: `Bearer ${cfg.key}` } }), "me")).json()).drive;
+  return { call, check, json, chunkPrefix };
 }
 
 async function pool(n, total, fn) {
@@ -159,25 +165,34 @@ const out = (s) => process.stdout.write(s);
 
 async function readStdin() { const parts = []; for await (const c of process.stdin) parts.push(c); return Buffer.concat(parts); }
 
-// Uploads a local file (or a buffer) to PATH. Small data goes in one write request; bigger files go as
-// pieces of up to 4 MB (PAR at a time) followed by one commit that lists them as [key, size].
+// Uploads a local file (or a buffer) to PATH. Small data goes in one write request. A bigger file is cut
+// into content-defined chunks (cdc.mjs, the same cuts as the mount); one commit lists them as [key, size],
+// the drive answers with the ones it lacks, only those go up (PAR at a time), and a second commit finishes.
 // ifVersion makes it a safe write.
 async function upload(c, path, src, ifVersion) {
   const q = { path, ifVersion };
   if (Buffer.isBuffer(src) && src.length <= SMALL) return c.json("write", q, { method: "POST", body: src });
   const size = Buffer.isBuffer(src) ? src.length : statSync(src).size;
   if (size <= SMALL) return c.json("write", q, { method: "POST", body: readFileSync(src) });
-  const n = Math.ceil(size / CHUNK), keys = new Array(n);
   const fh = Buffer.isBuffer(src) ? null : await open(src, "r");
+  const read = async (off, len) => {
+    if (!fh) return src.subarray(off, off + len);
+    const b = Buffer.alloc(len);
+    await fh.read(b, 0, len, off);
+    return b;
+  };
   try {
-    await pool(PAR, n, async (i) => {
-      const len = Math.min(CHUNK, size - i * CHUNK);
-      let part;
-      if (fh) { part = Buffer.alloc(len); await fh.read(part, 0, len, i * CHUNK); } else part = src.subarray(i * CHUNK, i * CHUNK + len);
-      keys[i] = [(await c.json("chunk", { path }, { method: "PUT", body: part })).key, len];
+    const prefix = await c.chunkPrefix(), byKey = new Map();
+    const chunks = (await split(read, size)).map((p) => { const k = `${prefix}/c/${p.hash}`; byKey.set(k, p); return [k, p.len]; });
+    const commit = () => c.json("commit", q, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size, chunks }) });
+    let missing;
+    try { return await commit(); } catch (e) { if (e.errno !== "EMISSING") throw e; missing = e.missing; }
+    await pool(PAR, missing.length, async (i) => {
+      const p = byKey.get(missing[i]);
+      await c.json("chunk", { path }, { method: "PUT", body: await read(p.off, p.len) });
     });
+    return await commit();
   } finally { await fh?.close(); }
-  return c.json("commit", q, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size, chunks: keys }) });
 }
 
 // Downloads PATH to a local file (or stdout with "-"). Big files come down as 4 MB ranges, PAR at a
@@ -263,7 +278,7 @@ const cmds = {
     const { opts, pos } = parseArgs(argv, { l: "bool", json: "bool", alias: { long: "l" } });
     const path = rpath(pos[0]);
     let b;
-    try { b = await c.json("list", { path }); }
+    try { b = await listAll(c, path); }
     catch (e) { if (e.code !== EXIT.ERROR) throw e; const s = await c.json("stat", { path }); b = { entries: [s] }; } // ls of a file
     const es = b.entries.map(({ data, chunks, ...e }) => e).sort((x, y) => x.path.localeCompare(y.path));
     if (opts.json) return out(JSON.stringify(es, null, 2) + "\n");
@@ -418,6 +433,13 @@ const cmds = {
     if (opts.json) return out(JSON.stringify(b.files, null, 2) + "\n");
     for (const f of b.files) out(`${fmtTime(f.deletedAt)} ${String(f.size).padStart(12)} ${(f.byName || f.by || "-").padEnd(16)} ${f.path}\n`);
   },
+  async "empty-deleted"(argv, c) {
+    const { pos } = parseArgs(argv, {});
+    need(pos, 1, "empty-deleted PATH   (use / for every deleted file)");
+    let removed = 0, freed = 0, b;
+    do { b = await c.json("emptydeleted", { path: rpath(pos[0]) }, { method: "POST" }); removed += b.removed; freed += b.freed; } while (b.more);
+    out(`removed ${removed} saved versions, freed ${freed} bytes\n`);
+  },
   async restore(argv, c) {
     const { opts, pos } = parseArgs(argv, { at: "value", undo: "value", json: "bool" });
     if (pos.length || (opts.at == null) === (opts.undo == null)) throw new Fail(EXIT.USAGE, "usage: remotessd restore --at TIME | --undo BOOKMARK");
@@ -470,13 +492,15 @@ const cmds = {
 };
 
 async function rmTree(c, dir) {
-  const { entries } = await c.json("list", { path: dir });
-  await pool(8, entries.length, async (i) => {
-    const e = entries[i];
-    if (e.kind === "d") await rmTree(c, e.path);
-    else await c.json("rm", { path: e.path });
-  });
-  await c.json("rmdir", { path: dir });
+  while ((await c.json("rmtree", { path: dir }, { method: "POST" })).more);
+}
+
+// A folder comes in pages of 1000 entries.
+async function listAll(c, path) {
+  let b = await c.json("list", { path, limit: 1000 });
+  const entries = b.entries;
+  while (b.next) { b = await c.json("list", { path, limit: 1000, cursor: b.next }); entries.push(...b.entries); }
+  return { ...b, entries };
 }
 
 // ---------- mount (Linux, through the native remotessd-mount client) ----------

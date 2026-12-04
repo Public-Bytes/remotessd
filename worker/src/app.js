@@ -203,7 +203,7 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   const call = async (op, a = {}) => out(await k.stub.op(op, a, k.auth));
   if (path === "/api/me" && req.method === "GET") return call("whoami");
   if (path === "/api/usage" && req.method === "GET") return call("usage");
-  if (path === "/api/keys" && req.method === "GET") return call("keys_list");
+  if (path === "/api/keys" && req.method === "GET") return call("keys_list", { limit: u.searchParams.get("limit"), offset: u.searchParams.get("offset") });
   if (path === "/api/keys" && req.method === "POST") {
     const b = await body();
     return call("keys_create", { name: b.name, folder: b.folder, readOnly: !!b.readOnly, ttl: b.ttl });
@@ -291,6 +291,7 @@ export default {
       return J({ errno: "EIO", error: "internal error" }, 500);
     }
     const devKey = env.DEV === "1" && await safeEq(req.headers.get("x-key"), env.KEY);
+    if (u.pathname === "/_purge" && env.DEV !== "1") return J({ errno: "ENOENT", error: "not found" }, 404); // it empties the chunk bucket: test deployments only
     if (u.pathname === "/__stats" || u.pathname === "/_purge") {
       const admin = (await safeEq(req.headers.get("x-admin-key"), env.ADMIN_KEY)) || (await safeEq(req.headers.get("x-key"), env.ADMIN_KEY));
       if (!admin && !devKey) return J({ errno: "EAUTH", error: "admin only" }, 401);
@@ -359,6 +360,7 @@ export default {
     } catch (e) {
       // The runtime turned the request away before the drive ran it, so the client may send it again.
       if (/overloaded/i.test(String(e && e.message))) return J({ errno: "EBUSY", error: "the drive is busy; try again" }, 503);
+      if (e && e.status === 413) return J({ errno: "E2BIG", error: "the request is too large once decompressed" }, 413);
       throw e;
     }
     if (res.status === 429 && m && m[2] !== "watch") {

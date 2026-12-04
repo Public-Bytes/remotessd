@@ -67,13 +67,14 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 ### list: a folder's entries
 
-`GET /d/<drive>/list?path=/docs` (add `&data=1` for the bytes of small files)
+`GET /d/<drive>/list?path=/docs[&limit=1000][&cursor=...]` (add `&data=1` for the bytes of small files)
 
 ```json
-{"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...]}
+{"dir": {<entry of /docs>}, "entries": [{<entry>, "data": "<base64>"}, ...], "next": "/docs/m.txt"}
 ```
 
-- Entries are the folder's direct children, in no set order.
+- Entries are the folder's direct children, in path order.
+- With `limit` (1 to 10,000) a long folder comes in pages. `next` is the cursor for the following page, or `null` at the end. Pass it back as `cursor` with the same `path` and `limit`. Without `limit` the whole folder comes back in one answer and there is no `next`. The CLI, the SDK, the web app, the mount and the MCP `list_files` tool all use pages.
 - With `data=1`, files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request (the mount does this). Without it, only symlinks carry `data` (their target).
 - Listing a file returns `400 ENOTDIR`.
 
@@ -85,7 +86,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 `GET /d/<drive>/read?path=/docs/a.txt`
 
-The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It has no chunk list, which can be too big for a header; `stat` returns the `chunks`. It is plain ASCII: characters outside it, as in a file name, are JSON `\u` escapes, so any JSON parser reads them correctly. Use that version for a safe write afterward. A separate `stat` could race with another writer.
 
 Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
 
@@ -104,7 +105,8 @@ Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `b
   mounted folder sends. If the file changed since, the drive merges the two saves when the file is text
   and the changes are on different lines (the answer has `"merged": true` and the file holds both).
   Otherwise the last save wins (the answer has `"overwrote": <version>`), and the other save stays in
-  history. It is never refused. See "Two saves of the same file" below.
+  history. It is never refused. When the merged result doesn't fit (for example the storage limit), the
+  save itself is still applied: the answer is last save wins, with `"mergeRefused": "<errno>"`. See "Two saves of the same file" below.
 - One request can carry up to about 100 MB, Cloudflare's request body limit. For anything over a few MB, use chunked upload (below), which can be retried part by part.
 
 ### Safe write: only if unchanged
@@ -155,9 +157,10 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | Request | What it does |
 | --- | --- |
 | `GET versions?path=[&limit=&before=]` | The file's current version and its history, newest first: `{"current": {...} or null, "versions": [{"vid", "version", "saved", "ended", "size", "hash", "by", "byName", "how", "deleted"}], "next"}`. `how` is `"merge"`, `"restore"`, `"delete"` (an entry marking a delete, `"deleted": true`) or null. Pass `next` as `before` for older entries. |
-| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). |
+| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). After a file was renamed over another one, both files' versions are in the path's history and a number can appear twice: `version=` means the file now at the path, and `vid=` reads any entry. |
 | `POST revert?path=&vid=[&ifVersion=]` | Makes an old version current again, as a new version. Works on a deleted file too. |
 | `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
+| `POST emptydeleted?path=` | Permanently removes the history of files that are deleted now, at `path` (a file, a folder with everything in it, or `/` for the whole drive), so their bytes stop counting toward storage at once instead of after 30 days. `path` is required. Answers `{"removed", "freed", "more"}`; when `more` is true, call again for the rest. Files that exist keep their history. It can't be undone, and `undelete` no longer finds those files. |
 | `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
 
 A file that is deleted and brought back, or created again, continues its version numbers. Agent keys
@@ -263,10 +266,13 @@ took about 100 writes, not one per save); a packed `read` is one R2 read; a cold
 
 ### Chunked upload for big files
 
-1. `PUT /d/<drive>/chunk` with up to 4 MB of the file as the body. It returns `{"key": "<drive>/c/<sha256>", "size": N}`. Every chunk except the last must be exactly 4,194,304 bytes. Chunks can go up in parallel, and identical chunks are stored once.
-2. `POST /d/<drive>/commit?path=/big.iso[&ifVersion=V]` with the body `{"size": <total bytes>, "chunks": ["<key1>", "<key2>", ...]}`, in file order. It returns the new entry, and the file appears all at once.
+Cut the file by content so that identical content gives identical chunks in every client (the mount, the CLI, the Python SDK and the web app all do). The algorithm is FastCDC with normalized chunking and a 32-bit gear hash (minimum 256 KB, average 1 MB, maximum 4 MB); the reference code is [`worker/src/cdc.js`](../worker/src/cdc.js), and `scripts/test-cdc-cross-client.mjs` checks that every client cuts the same chunks. Each chunk's key is `<drive>/c/<sha256 of its bytes>`, where `<drive>` is the drive's own name (`GET /api/me` returns it).
 
-The commit doesn't yet check that the listed chunks exist. Only commit keys that a chunk upload returned.
+1. `POST /d/<drive>/commit?path=/big.iso[&ifVersion=V]` with the body `{"size": <total bytes>, "chunks": [["<key1>", <size1>], ["<key2>", <size2>], ...]}`, in file order. If the drive has every chunk, it returns the new entry and the file appears all at once. Otherwise it answers `409` with `{"errno": "EMISSING", "missing": ["<key>", ...]}`.
+2. `PUT /d/<drive>/chunk` with the bytes of each missing chunk (up to 4 MB) as the body. It returns `{"key": ..., "size": N, "stored": true|false}`, and the key must equal the one you listed. Chunks can go up in parallel.
+3. Send the same commit again.
+
+A file edited in the middle has mostly the same chunks as before, so step 2 sends only the chunks around the edit. A file that is already stored sends none.
 
 ### mkdir: create a folder
 
@@ -290,7 +296,9 @@ The commit doesn't yet check that the listed chunks exist. Only commit keys that
 - `POST /d/<drive>/rm?path=/a.txt[&ifVersion=V]` deletes a file or symlink. With `ifVersion` it's a safe delete, refused with `409 ECONFLICT` if the file changed. Calling `rm` on a folder gives `400 EISDIR`.
 - `POST /d/<drive>/rmdir?path=/folder` deletes an empty folder. If it isn't empty, you get `409 ENOTEMPTY`.
 
-There is no recursive delete on the server. Clients walk the tree. The CLI's `rm -r` and the SDK's `delete(recursive=True)` do this. Deleted files are kept in the drive's history for 30 days.
+- `POST /d/<drive>/rmtree?path=/folder` deletes a folder and everything in it. One request deletes at most 2,000 entries, files first and the folder last, and answers `{"ok": true, "removed": N, "more": true|false}`. Repeat the request while `more` is true. The CLI's `rm -r`, the SDK's `delete(recursive=True)` and the web app use it.
+
+Deleted files are kept in the drive's history for 30 days.
 
 ### search: by name and by content
 
@@ -309,7 +317,7 @@ There is no recursive delete on the server. Clients walk the tree. The CLI's `rm
 - Literal search is a case-insensitive substring match. Pass `regex=1` for a case-insensitive, line-based RE2 expression such as `invoice_[0-9]+`. Queries are limited to 512 characters and compiled regex programs to 512 instructions.
 - Content search covers UTF-8 text, up to 8 MiB and 64 storage reads per file. Binary data (invalid UTF-8 or a NUL byte) is skipped. Larger files remain searchable by name.
 - Each drive builds a compact trigram filter when files are written or changed. Keyword searches can skip files whose filter rules out a match. Pending files are searched directly, and candidate files are checked against current contents for exact line numbers. Regex searches scan eligible text.
-- Each request examines at most 256 entries across the name and content phases, reads up to 8 MiB and makes up to 64 file storage reads. Background indexing handles up to 32 files, 8 MiB and 64 reads per alarm. The drive’s usage meter includes database and R2 work. Drive statistics expose cumulative processed file versions and bytes as `searchIndexFilesProcessed` and `searchIndexBytesProcessed`.
+- Each request examines up to 20,000 entries across the name and content phases (stopping after 4 seconds, at the result `limit`, or after reading 8 MiB or making 64 file storage reads). The answer's `searched` is how many entries the request looked at in the phase it ended in. A regex that contains a required literal (no groups, alternatives, classes or escapes, e.g. `TODO.*fix`) skips files by the same trigram filter as a keyword. Background indexing handles up to 32 files, 8 MiB and 64 reads per alarm. The drive’s usage meter includes database and R2 work. Drive statistics expose cumulative processed file versions and bytes as `searchIndexFilesProcessed` and `searchIndexBytesProcessed`.
 - `limit` is 1 to 200 (default 50). Follow a non-null `cursor` with the same query and folder, including after an empty page. `truncated` indicates partial results. `partialReasons` reports `file_limit`, `unavailable`, or `regex_line_limit` on affected pages. Regex checks at most 32,768 lines per request and skips lines over 131,072 UTF-16 code units. `indexing` means this page encountered pending files. Folder-scoped keys search only inside their authorized folder.
 
 ### clone: copy a Git repository into the drive
@@ -579,6 +587,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |
 | `undelete_file` | Brings back a deleted file with its last content. Fails if a file is there now. |
 | `list_deleted` | Lists files deleted in the last 30 days under a folder. Read-only. |
+| `empty_deleted` | Permanently removes the history of deleted files at a path (or `/` for all), freeing their storage now. Can't be undone. |
 | `clone_repository` | Clones a Git repository into a folder of the drive, on the server (see "clone" above). Waits up to about 50 seconds, then reports the job. |
 | `clone_status` | Reports a clone job, or lists recent ones. Read-only. |
 
@@ -589,7 +598,7 @@ The tool descriptions tell the model the safe-write retry loop. A conflict answe
 ```
 node cli/remotessd.mjs login --url https://<drive service> --drive main   # paste the key when asked (or pipe it in); saved to ~/.config/remotessd/config.json (0600)
 remotessd ls -l /docs
-remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files go in 4 MB parts, 4 at a time
+remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files are cut into chunks by content and only the chunks the drive lacks go up, 4 at a time
 remotessd cp :/media/video.mp4 ./copy.mp4
 remotessd cat -v /shared/todo.md > todo.md 2> ver   # "version N" on stderr
 remotessd put /shared/todo.md todo.md --if-unchanged "$(cut -d' ' -f2 ver)"   # exit 4: changed since; read again
@@ -598,6 +607,7 @@ remotessd cat --version 3 /shared/todo.md        # an old version; or --vid V wi
 remotessd revert /shared/todo.md 42              # vid 42's content becomes a new version; --if-unchanged V makes it safe
 remotessd deleted /shared                        # files deleted in the last 30 days under /shared
 remotessd undelete /shared/old.md                # exit 4 if a file is there now, 3 if there is nothing to bring back
+remotessd empty-deleted /shared                  # delete that folder's recently deleted files for good, freeing storage now (/ = whole drive)
 remotessd restore --at 2026-12-01T09:30:00Z      # whole drive back to that time (session key only); prints the --undo command
 remotessd clone https://github.com/owner/repo /src/repo   # server-side clone; waits with progress (--no-wait, --ref, --depth, --token-stdin)
 ```
@@ -655,7 +665,8 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `GET /api/config` | `{"apiUrl","mcpUrl","billing","turnstileSiteKey"}` for the Connect and sign-in screens; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. `turnstileSiteKey` is null when the Turnstile check is off. |
 | `POST /api/auth/request {"email","captcha"?}` | Emails a one-time sign-in link (15 minutes): `{"ok":true,"expiresIn":900}`. `captcha` is a Turnstile token; it is required (and checked) only for an address that has no account yet, when the deployment has Turnstile on: without a passing one the answer is `400 ECAPTCHA`. Refusals: `429 ERATE` (per-address, per-network and hourly sign-up limits, docs/operations.md "Sign-up limits"), `503 EUNAVAIL` when email can't be sent right now or the human check can't run, `503 EBUSY` when the service is momentarily overloaded; each carries `retry_after` (seconds) and `Retry-After`. |
 | `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
-| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a one-time ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file once, within 5 minutes, while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file, not twice), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
+| `GET /api/keys[?limit=&offset=]` | Session only. The drive's keys, oldest first, at most 1,000 a page: `{"keys":[...],"next"}`; pass `next` as `offset` for the next page. A revoked or expired key stays listed for a day, then its row is deleted. Only active keys count toward the limit of 1,000. |
+| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file, as often as needed, within 5 minutes (so a resumed Range download works), while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |
 | `DELETE /api/account {"confirm"}` | Session only. Deletes the account and all its data (see below). `confirm` must be the account's email address (case and surrounding spaces don't matter). |

@@ -50,7 +50,7 @@ export function Files({ path }: { path: string }) {
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState("");
-  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] } | null>(null);
+  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] } | null>(null);
   const [searching, setSearching] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pathRef = useRef(path); pathRef.current = path;
@@ -186,7 +186,7 @@ export function Files({ path }: { path: string }) {
 
       {hits ? (
         <div className="card flush">
-          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b><button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
+          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b>{hits.searched != null && !searching && <span className="tiny">Searched {hits.searched.toLocaleString()} files{hits.cursor ? " on this page" : ""}</span>}<button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
           {hits.results.length === 0 && !searching && <div className="empty">No matches on this page.</div>}
           {!!hits.partialReasons?.length && <div className="empty">Partial results. Some files exceed search limits or could not be read.</div>}
           {hits.cursor && <button disabled={searching} onClick={() => setCursor(hits.cursor!)}>Next page</button>}
@@ -394,7 +394,7 @@ function DeleteDialog({ e, onClose, onDone }: { e: Entry; onClose: () => void; o
   const go = async () => {
     setWorking("Deleting…");
     try {
-      if (e.kind === "d") await drive.removeTree(e.path, (p) => setWorking(`Deleting ${baseName(p)}…`));
+      if (e.kind === "d") await drive.removeTree(e.path, (n) => setWorking(`Deleting… ${n} removed`));
       else await drive.rm(e.path);
       onDone(); onClose(); toast(`Deleted ${baseName(e.path)}`);
     } catch (x) { setErr(errText(x)); setWorking(null); onDone(); }
@@ -527,11 +527,20 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
   const [files, setFiles] = useState<Deleted[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
+  const [sure, setSure] = useState<string | null>(null); // the path (or "all") whose second click deletes it for good
   useEffect(() => { drive.deleted(dir).then((r) => setFiles(r.files), (x) => { setErr(errText(x)); setFiles([]); }); }, [dir]);
   const rel = (p: string) => (dir === "/" ? p.slice(1) : p.slice(dir.length + 1));
   const undelete = async (f: Deleted) => {
     setWorking(f.path);
     try { await drive.undelete(f.path); setFiles((x) => x!.filter((y) => y.path !== f.path)); onDone(); toast(`Brought back ${baseName(f.path)}`); }
+    catch (x) { setErr(errText(x)); }
+    setWorking(null);
+  };
+  // Deletes the history of one file or of everything listed here for good, so the space is free at once.
+  const forever = async (key: string, path: string) => {
+    if (sure !== key) { setSure(key); return; }
+    setWorking(key); setSure(null);
+    try { await drive.emptyDeleted(path); setFiles((x) => (key === "all" ? [] : x!.filter((y) => y.path !== path))); onDone(); toast(key === "all" ? "Emptied recently deleted" : `Deleted ${baseName(path)} for good`); }
     catch (x) { setErr(errText(x)); }
     setWorking(null);
   };
@@ -549,9 +558,15 @@ function DeletedDialog({ dir, onClose, onDone }: { dir: string; onClose: () => v
                 <div className="tiny">{fmtWhen(f.deletedAt)} · {fmtBytes(f.size)} · {who(f.byName, f.by)}</div>
               </div>
               <button disabled={!!working} onClick={() => undelete(f)}><Icon n="undo" />{working === f.path ? "Undeleting…" : "Undelete"}</button>
+              <button className="ghost" disabled={!!working} aria-label={sure === f.path ? "Confirm delete forever" : "Delete forever"} title="Delete forever, can't be undone" onClick={() => forever(f.path, f.path)}>{working === f.path ? "…" : sure === f.path ? "Sure?" : <Icon n="trash" />}</button>
             </div>
           ))}
       </div>
+      {files !== null && files.length > 0 && (
+        <div className="acts">
+          <button className="ghost" disabled={!!working} onClick={() => forever("all", dir)}><Icon n="trash" />{working === "all" ? "Emptying…" : sure === "all" ? "Sure? Can't be undone" : "Empty recently deleted"}</button>
+        </div>
+      )}
     </Modal>
   );
 }

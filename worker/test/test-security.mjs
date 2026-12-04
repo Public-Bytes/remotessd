@@ -2,7 +2,7 @@
 // Usage: BASE=https://... TEST_KEY=... DEV_KEY=<dev x-key> node worker/test/test-security.mjs
 // Checks: a folder-limited key can't learn other files' names or bytes (pack references, tree paging),
 // new paths can't hold "." or ".." names, a file read in a browser can't run as a page on the app's origin,
-// download links carry a one-time ticket instead of a key, and clone URLs and git names are checked. The
+// download links carry a ticket (valid 5 minutes, several reads) instead of a key, and clone URLs and git names are checked. The
 // git-name checks also run without BASE. QUICK=1 skips the 5-minute wait for a download ticket to expire.
 import { badName, goodBranch } from "../src/gitnames.js";
 
@@ -39,10 +39,12 @@ const K = (await http("POST", "/api/keys", { key: A, body: { name: "scoped", fol
 ok(!!K, "created a key limited to /in");
 
 // --- pack references: old versions of /in and /out end up in one R2 pack ---
-await write(A, "/in/a.txt", "inside v1\n");
-await write(A, "/out/secret.txt", "TOP-SECRET-" + run + "\n");
-await write(A, "/in/a.txt", "inside v2\n");
-await write(A, "/out/secret.txt", "replaced\n");
+// (An old version of 256 bytes or less keeps its bytes in its version row and is never packed, so these are longer.)
+const pad = "\n" + "x".repeat(300);
+await write(A, "/in/a.txt", "inside v1" + pad);
+await write(A, "/out/secret.txt", "TOP-SECRET-" + run + pad);
+await write(A, "/in/a.txt", "inside v2" + pad);
+await write(A, "/out/secret.txt", "replaced" + pad);
 // Packing on demand needs a dev deployment's x-key; elsewhere the scoped-key checks below still run.
 if (DEV_KEY) {
   const c = await http("GET", `/d/${drive}/cleanup`, { headers: { "x-key": DEV_KEY } });
@@ -51,7 +53,7 @@ if (DEV_KEY) {
   ok(full.status === 200 && !!full.meta.pack, "the old version is packed (a whole-drive session sees its pack)", full.meta);
 } else console.log("skip packing old versions (no DEV_KEY)");
 const mine = await d(K, "read", { path: "/in/a.txt", version: 1 });
-ok(mine.status === 200 && mine.b.toString() === "inside v1\n", "the scoped key reads its own old version");
+ok(mine.status === 200 && mine.b.toString() === "inside v1" + pad, "the scoped key reads its own old version");
 ok(!mine.meta.pack, "the scoped key is not told the pack's name", mine.meta);
 const leak = mine.meta.pack ? await d(K, "chunk", { k: mine.meta.pack }) : null;
 ok(!leak || !leak.b.toString().includes("TOP-SECRET"), "the scoped key can't read another folder's bytes from the pack");
@@ -87,7 +89,7 @@ ok(page.status === 200 && page.h.get("content-type") === "application/octet-stre
 ok(page.h.get("x-content-type-options") === "nosniff", "read answers with nosniff");
 ok(/sandbox/.test(page.h.get("content-security-policy") || ""), "read answers with a sandbox CSP", page.h.get("content-security-policy"));
 
-// --- download links: a one-time ticket for one file, never a key ---
+// --- download links: a ticket for one file, valid 5 minutes, never a key ---
 await write(A, "/in/dl.txt", "download me");
 const mkLink = async (p = "/in/dl.txt") => (await http("POST", "/api/links", { key: A, body: { path: p } })).j;
 const ticketOf = (l) => new URL(l.url).searchParams.get("ticket");
@@ -106,7 +108,8 @@ ok((await viaLink(L1, (q) => q.set("version", "1"))).status === 403, "a download
 ok(!(await http("GET", "/api/keys", { key: A })).j.keys.some((x) => x.kind === "dlticket"), "download tickets don't show in the key list");
 const got = await viaLink(L1);
 ok(got.status === 200 && got.b.toString() === "download me" && /attachment/.test(got.h.get("content-disposition") || ""), "the download link reads its file; refused tries don't use it up", got.status);
-ok((await viaLink(L1)).status === 401, "the download link works only once");
+const ranged = await http("GET", new URL(L1.url).pathname + new URL(L1.url).search, { headers: { range: "bytes=3-6" } });
+ok(ranged.status === 206 && ranged.b.toString() === "nloa", "the same link answers a resumed Range read", ranged.status);
 ok((await http("POST", "/api/links", { key: K, body: { path: "/in/dl.txt" } })).status === 403, "an agent key can't make download links");
 
 // --- clone URLs ---

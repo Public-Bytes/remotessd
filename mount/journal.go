@@ -63,10 +63,15 @@ package main
 //   - Conflicts: every upload says which version it started from. If the drive's version moved on,
 //     the last save wins (files are not merged) and the other version
 //     stays in the drive's history; the conflict is counted and logged. An upload refused for any
-//     other reason (quota, folder scope, read-only key, a folder in the way) is not retried: its
-//     content is kept in <cache>/.remotessd-conflicts with a note of why, and the status says so. A
-//     refused rename, delete or folder change is logged and counted; the drive's state then shows.
+//     other reason that can't change (folder scope, read-only key, a folder in the way) is not retried:
+//     its content is kept in <cache>/.remotessd-conflicts with a note of why, and the status says so
+//     (`remotessd-mount -retry-refused` sends those files again). A refused rename, delete or folder
+//     change is logged and counted; the drive's state then shows.
 //     Network errors and 5xx answers are retried, with a growing pause, for as long as it takes.
+//     So are answers that can pass: a spent monthly limit or a rate limit (429), full storage (507,
+//     which pauses only file content), and a key refused for the moment (401). The record stays in
+//     the journal and the file stays visible; the uploader waits for Retry-After, else up to 10 min,
+//     the status shows `held` and `retryAt`, and a restarted mount tries again at once.
 //   - A save waits a moment before it is sent (20 ms, or 300 ms when the same path was saved in the
 //     last 500 ms), so a file saved over and over uploads once while a file saved once reaches other
 //     computers quickly.
@@ -189,7 +194,9 @@ type Journal struct {
 	bytes     int64 // pending bytes
 	memB      int64 // bytes of small files held in memory
 	count     int
-	pause     time.Time
+	pause     time.Time // no request starts before this
+	pauseW    time.Time // no upload of file content starts before this (storage full)
+	heldWhy   string    // why the last hold began (quota, full, key or rate); shown in the status while a pause lasts
 	fails     int
 
 	uploaded, conflicts, refused int64
@@ -995,6 +1002,9 @@ func (j *Journal) insert(r *jrec) {
 // finished, and a rename, delete or attribute change waits for pending folders above its path.
 // Call with j.mu held.
 func (j *Journal) startable(r *jrec) bool {
+	if r.Op == "w" && j.pauseW.After(time.Now()) {
+		return false
+	}
 	for _, p := range r.paths() {
 		if l := j.chain[p]; len(l) == 0 || l[0] != r {
 			return false
@@ -1834,10 +1844,7 @@ func (j *Journal) opResult(r *jrec, m *Meta, err error) {
 	if r.Op != "md" {
 		j.nOps--
 	}
-	if err != nil && (!isApi || ae.status >= 500 || (ae.status == 429 && ae.errno == "")) {
-		j.fails++
-		j.pause = time.Now().Add(time.Duration(min(1<<min(j.fails, 5), 30)) * time.Second)
-		j.noteErr(fmt.Sprintf("%s of %s failed (%v); retrying", r.Op, r.Path, err))
+	if err != nil && j.retry(err, r.Op+" of "+r.Path) {
 		r.state = jQueued
 		delete(j.busy, r.Path)
 		j.cond.Broadcast()
@@ -2083,18 +2090,14 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 		j.mu.Unlock()
 		return
 	}
-	if !isApi || ae.status >= 500 || (ae.status == 429 && ae.errno == "") {
-		// Network or server trouble: try again after a pause that grows to 30 s.
-		j.fails++
-		j.pause = time.Now().Add(time.Duration(min(1<<min(j.fails, 5), 30)) * time.Second)
-		j.noteErr(fmt.Sprintf("upload of %s failed (%v); retrying", r.Path, err))
+	if j.retry(err, "upload of "+r.Path) {
 		r.state = jQueued
 		delete(j.busy, r.Path)
 		j.cond.Broadcast()
 		j.mu.Unlock()
 		return
 	}
-	// Refused by the drive (quota, scope, read-only, a folder in the way): keep the content here.
+	// Refused for good by the drive (folder scope, read-only key, a folder in the way): keep the content here.
 	latest := j.pend[r.Path] == r
 	j.refused++
 	j.mu.Unlock()
@@ -2114,6 +2117,57 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 		j.f.mu.Unlock()
 		go j.f.notify(r.Path)
 	}
+}
+
+// holds reports an answer that says "not now" and can pass: a spent quota or rate limit (429), full
+// storage (507, ENOSPC) or a key the drive refuses for the moment (401).
+func (e *apiErr) holds() bool {
+	return e.status == 429 || e.status == 401 || e.status == 507 || e.errno == "ENOSPC"
+}
+
+// retry decides what a failed request does. A network error, a 5xx answer or a holds() answer keeps
+// the record queued, and retry pauses the uploader (only file content when the storage is full, so
+// deletes can free space) for what the drive asked, else for a growing pause: up to 30 s, and up to
+// 10 min for a held answer. It returns true then. Any other answer (EACCES, EROFS, EISDIR ...) can't
+// change, so it returns false. Call with j.mu held.
+func (j *Journal) retry(err error, what string) bool {
+	var ae *apiErr
+	isApi := errors.As(err, &ae)
+	held := isApi && ae.holds()
+	if isApi && ae.status < 500 && !held {
+		return false
+	}
+	j.fails++
+	d := time.Duration(min(1<<min(j.fails, 5), 30)) * time.Second
+	if held {
+		d = time.Duration(min(30<<min(j.fails, 5), 600)) * time.Second
+	}
+	if isApi && ae.retry > 0 {
+		d = min(ae.retry, time.Hour)
+	}
+	until := &j.pause
+	j.heldWhy = ""
+	if held {
+		switch {
+		case ae.status == 507 || ae.errno == "ENOSPC":
+			j.heldWhy, until = "full", &j.pauseW
+		case ae.errno == "EQUOTA":
+			j.heldWhy = "quota"
+		case ae.status == 401:
+			j.heldWhy = "key"
+		default:
+			j.heldWhy = "rate"
+		}
+	}
+	if t := time.Now().Add(d); t.After(*until) {
+		*until = t
+	}
+	if held {
+		j.noteErr(fmt.Sprintf("%s failed (%v); held (%s). The file stays here and is sent when the drive allows it", what, err, j.heldWhy))
+	} else {
+		j.noteErr(fmt.Sprintf("%s failed (%v); retrying", what, err))
+	}
+	return true
 }
 
 // noteErr records the last error. Call with j.mu held.
@@ -2148,6 +2202,50 @@ func (j *Journal) keepRefused(r *jrec, why string) string {
 	return dst
 }
 
+// retryRefused saves the files kept in <cache>/.remotessd-conflicts again, by writing each one back
+// to its path under the mount point, so the running mount journals and uploads it like any save. A
+// file that was written is removed from the folder with its note. Files damaged in the journal are
+// left alone. It returns how many were sent and how many could not be.
+func retryRefused(cacheDir, mnt string) (sent, failed int) {
+	notes, _ := filepath.Glob(filepath.Join(cacheDir, ".remotessd-conflicts", "*.json"))
+	for _, nf := range notes {
+		var n struct{ Path, Reason string }
+		if b, err := os.ReadFile(nf); err != nil || json.Unmarshal(b, &n) != nil || n.Path == "" || strings.HasPrefix(n.Reason, "damaged") {
+			continue
+		}
+		content := strings.TrimSuffix(nf, ".json")
+		if err := copyTo(content, filepath.Join(mnt, filepath.Clean("/"+n.Path))); err != nil {
+			log.Printf("retry-refused: %s: %v", n.Path, err)
+			failed++
+			continue
+		}
+		os.Remove(content)
+		os.Remove(nf)
+		sent++
+	}
+	return
+}
+
+func copyTo(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 // ---------- status ----------
 
 func (j *Journal) status() map[string]any {
@@ -2168,8 +2266,15 @@ func (j *Journal) status() map[string]any {
 	if j.replayNote != "" {
 		s["replay"] = j.replayNote
 	}
-	if j.pause.After(time.Now()) {
-		s["retryAt"] = j.pause.UTC().Format(time.RFC3339)
+	until := j.pause
+	if j.pauseW.After(until) {
+		until = j.pauseW
+	}
+	if until.After(time.Now()) {
+		s["retryAt"] = until.UTC().Format(time.RFC3339)
+		if j.heldWhy != "" {
+			s["held"] = j.heldWhy
+		}
 	}
 	return s
 }
