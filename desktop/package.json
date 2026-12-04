@@ -28,6 +28,17 @@
     "electron": "45.3.2",
     "electron-builder": "26.18.1"
   },
+  "overrides": {
+    "tar": "^8.0.2",
+    "app-builder-lib": {
+      "minimatch": "^11.0.8",
+      "glob": { "minimatch": "^3.1.5" },
+      "@electron/universal": { "minimatch": "^11.0.8", "dir-compare": { "minimatch": "^3.1.5" } },
+      "dir-compare": { "minimatch": "^3.1.5" },
+      "filelist": { "minimatch": "^5.1.9" },
+      "@electron/asar": { "minimatch": "^3.1.5" }
+    }
+  },
   "build": {
     "appId": "com.remotessd.desktop",
     "productName": "remoteSSD",
