@@ -14,8 +14,18 @@ STATE=$(mktemp -d) LOG=$(mktemp) VARS=$(mktemp)
 PID=
 HAD_VARS=0
 [ -e .dev.vars ] && cp -p .dev.vars "$VARS" && HAD_VARS=1
+# wrangler runs in its own process group: `npx wrangler` and wrangler itself start child processes (the CLI and
+# workerd) that outlive a kill of the parent alone and keep serving the port with the old settings.
+stop() {
+  [ -n "$PID" ] || return 0
+  kill -TERM -- "-$PID" 2>/dev/null || true
+  for _ in $(seq 30); do curl -s -o /dev/null -m 1 "$BASE/__health" || break; sleep 1; done
+  kill -KILL -- "-$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  PID=
+}
 cleanup() {
-  [ -n "$PID" ] && kill "$PID" 2>/dev/null || true
+  stop
   rm -f "$ROOT/worker/wrangler.ci.jsonc" "$ROOT/worker/.dev.vars"
   [ "$HAD_VARS" = 1 ] && cp -p "$VARS" "$ROOT/worker/.dev.vars"
   rm -rf "$STATE" "$LOG" "$VARS"
@@ -38,8 +48,9 @@ $W d1 migrations apply remotessd-test-db --local -c wrangler.ci.jsonc --persist-
 BASEVARS=(NEW_EMAIL_PER_IP_HOURLY:500 CHUNK_CHECK_SAMPLE:5 ALERT_EMAIL:ops@example.com)
 SHORT=(OFFLOAD_DELAY_MS:3000 PACK_WAIT_MS:5000 HOT_BYTES:200000 VERSION_RETENTION_MS:15000 CHUNK_GRACE_MS:10000 CHUNK_SWEEP_MS:30000)
 start() { # [--var name:value]...
-  [ -n "$PID" ] && { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
-  $W dev -c wrangler.ci.jsonc --local --port "$PORT" --inspector-port $((PORT + 500)) --persist-to "$STATE" --var "${BASEVARS[@]}" "$@" > "$LOG" 2>&1 &
+  stop
+  if curl -s -o /dev/null -m 1 "$BASE/__health"; then echo "port $PORT still answers after stopping wrangler dev"; exit 1; fi
+  setsid $W dev -c wrangler.ci.jsonc --local --port "$PORT" --inspector-port $((PORT + 500)) --persist-to "$STATE" --var "${BASEVARS[@]}" "$@" > "$LOG" 2>&1 &
   PID=$!
   for _ in $(seq 90); do curl -sf "$BASE/__health" > /dev/null && return; sleep 1; done
   echo "wrangler dev did not start"; tail -30 "$LOG"; exit 1
@@ -59,6 +70,7 @@ RETENTION_MS=15000 run node worker/test/test-versions.mjs
 WRANGLER_LOG=$LOG run node worker/test/test-chunkcheck.mjs
 # The real-path check needs the key of a test drive in a Worker secret, so make the drive, then restart with the key.
 SYNTH_KEY=$(MAKE_KEY=1 node worker/test/test-synthetic.mjs | tail -1)
+[ -n "$SYNTH_KEY" ] && [ "$SYNTH_KEY" != undefined ] || { echo "could not make the test drive's key for SYNTH_KEY"; exit 1; }
 cd worker && start --var "${SHORT[@]}" --var "SYNTH_KEY:$SYNTH_KEY" && cd "$ROOT"
 SYNTH_KEY=$SYNTH_KEY run node worker/test/test-synthetic.mjs
 exit $FAILED
