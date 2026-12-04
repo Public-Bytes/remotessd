@@ -191,8 +191,13 @@ class Drive:
             return False
 
     def list(self, path: str = "/") -> list[Entry]:
-        b = self._req("GET", "list", {"path": _norm(path)}).json()
-        return sorted((Entry._from(e) for e in b["entries"]), key=lambda e: e.path)
+        entries, cursor = [], None
+        while True:  # a folder comes in pages of 1000 entries
+            b = self._req("GET", "list", {"path": _norm(path), "limit": 1000, "cursor": cursor}).json()
+            entries += b["entries"]
+            cursor = b.get("next")
+            if not cursor:
+                return sorted((Entry._from(e) for e in entries), key=lambda e: e.path)
 
     def read(self, path: str, offset: int = 0, length: Optional[int] = None, with_version: bool = False):
         """Bytes of a file, or of the range [offset, offset+length). Big files are fetched in 4 MB parts."""
@@ -447,9 +452,10 @@ class Drive:
         except RemoteSSDError as e:
             if e.errno != "EISDIR":
                 raise
-        if recursive:
-            for e in self.list(path):
-                self.delete(e.path, recursive=True)
+        if recursive:  # the server deletes a few thousand entries per request
+            while self._req("POST", "rmtree", {"path": path}).json()["more"]:
+                pass
+            return
         self._req("POST", "rmdir", {"path": path})
 
     # ---------- server-side clone ----------

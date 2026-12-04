@@ -50,7 +50,7 @@ export function Files({ path }: { path: string }) {
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState("");
-  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; cursor?: string; partialReasons?: string[] } | null>(null);
+  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] } | null>(null);
   const [searching, setSearching] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pathRef = useRef(path); pathRef.current = path;
@@ -186,7 +186,7 @@ export function Files({ path }: { path: string }) {
 
       {hits ? (
         <div className="card flush">
-          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b><button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
+          <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b>{hits.searched != null && !searching && <span className="tiny">Searched {hits.searched.toLocaleString()} files{hits.cursor ? " on this page" : ""}</span>}<button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
           {hits.results.length === 0 && !searching && <div className="empty">No matches on this page.</div>}
           {!!hits.partialReasons?.length && <div className="empty">Partial results. Some files exceed search limits or could not be read.</div>}
           {hits.cursor && <button disabled={searching} onClick={() => setCursor(hits.cursor!)}>Next page</button>}
