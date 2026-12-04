@@ -225,3 +225,9 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .crumbs-row > button svg { width: 16px; height: 16px; }
 /* The Turnstile widget only takes space when it shows a challenge. */
 .turnstile.shown { margin-top: 16px; }
+
+.otp { position: relative; display: grid; grid-template-columns: repeat(6, minmax(0, 48px)); justify-content: center; gap: 8px; }
+.otp i { height: 54px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font: 600 24px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-style: normal; color: var(--ink); }
+.otp i.cur { border-color: var(--ink); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 12%, transparent); }
+.otp.bad i { border-color: var(--danger); }
+.otp input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: .011; background: transparent; color: transparent; caret-color: transparent; font-size: 16px; letter-spacing: 40px; outline: 0; }
