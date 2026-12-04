@@ -255,7 +255,7 @@ Build on a Mac with Go, Node and Xcode's command line tools:
 
 ```sh
 cd desktop && npm ci
-sh scripts/prepare-mount-mac.sh 0.2.2      # universal remotessd-mount <mount version> into bin/darwin-universal
+sh scripts/prepare-mount-mac.sh 0.2.3      # universal remotessd-mount <mount version> into bin/darwin-universal
 npm run dist:mac                           # dist/remoteSSD-<version>-universal.dmg and .zip, latest-mac.yml
 mkdir -p ../dist/releases/desktop/mac && cp dist/*.dmg dist/*.zip dist/latest-mac.yml ../dist/releases/desktop/mac/
 ```
