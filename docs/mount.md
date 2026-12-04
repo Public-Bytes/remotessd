@@ -83,6 +83,15 @@ Every upload says which version of the file it started from. If the drive has a 
 (`merged`), the saves that replaced a change made elsewhere (`conflicts`), refused uploads and the last
 error.
 
+When the drive answers that it can't take a save for now (the monthly limit is used up, a rate limit,
+storage is full, or it refuses the key for the moment), the save stays in the journal and the file
+stays visible in the mount. The mount waits for the `Retry-After` the drive sent, else up to 10
+minutes, then tries again by itself, and it tries again at once when the mount starts. While it waits,
+`-status` shows `held` (the reason) and `retryAt`. When storage is full only file content waits, so
+deletes still go through. Only answers that can't change, such as a folder outside the key's scope or a
+read-only key, keep the content in `<cache>/.remotessd-conflicts`. `remotessd-mount -retry-refused
+-cache <dir> -mount <dir>` writes those files back into the running mount to be sent again.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -91,6 +100,7 @@ error.
 | `-excl-async` | on | Exclusive creates of files other than `*.lock` are checked at upload. |
 | `-lock-barrier` | on | A lock file's rename reaches the drive only after the changes it depends on (see Lock files). |
 | `-close-fsync` | off | `close()` also waits for the journal fsync (safe against power cuts at every close, slower). |
+| `-retry-refused` | off | Write the files kept in `.remotessd-conflicts` back under `-mount` and exit. |
 | `-drain-timeout` | 2m | On unmount, how long to wait for pending uploads. They resume at the next mount either way. |
 | `-symlinks` | `inside` | `inside`: see Symbolic links and devices. `all`: show every link as a link. |
 | `-allow-devices` | off | Let programs create device nodes on the drive (they never act as devices here). |
