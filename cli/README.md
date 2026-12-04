@@ -142,3 +142,7 @@ version brought back from history, and `deleted` for a delete. A revert never re
 | 5 | Key refused |
 | 6 | Network or server error |
 | 7 | Request limit reached |
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

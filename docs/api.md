@@ -322,7 +322,7 @@ Deleted files are kept in the drive's history for 30 days.
 
 ### clone: copy a Git repository into the drive
 
-The drive can clone a Git repository itself, on Cloudflare's side. Your computer downloads nothing and writes nothing: the files and a real `.git` folder appear in the drive at once, as entries whose contents download when something opens them. Afterwards `git status`, `git log`, `git pull` and commits work from any computer that mounts the drive.
+The drive can clone a Git repository itself on the server. Your computer downloads nothing and writes nothing: the files and a real `.git` folder appear in the drive at once, as entries whose contents download when something opens them. Afterwards `git status`, `git log`, `git pull` and commits work from any computer that mounts the drive.
 
 `POST /d/<drive>/clone` with a JSON body starts a job:
 
@@ -407,7 +407,7 @@ The same drive is reachable four ways.
 
 ### MCP (Claude, Cursor and other MCP clients)
 
-The remote MCP server uses Streamable HTTP, is stateless and runs on Cloudflare Workers. Its address is:
+The remote MCP server uses Streamable HTTP and is stateless. Its address is:
 
 ```
 https://mcp.remotessd.com/mcp
@@ -704,3 +704,7 @@ Most people sign up through their agent: they paste `Read https://remotessd.com/
 - The key is made when the agent collects it, as an ordinary agent key named after the agent, so it shows in `GET /api/keys` and is turned off with `POST /api/keys/<id>/revoke`.
 - These calls aren't counted as operations. The emails they send are limited: 5 an hour and 5 a day per address, and per network with the `EMAIL_RL` binding; emails to addresses with no account yet have tighter limits (docs/operations.md, "Sign-up limits").
 - Tests: with the `TEST_KEY` secret in `x-test-key`, `POST /api/join` also returns `testLink` and sends no email. `web/test/join-e2e.mjs` plays both sides against a deployment.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

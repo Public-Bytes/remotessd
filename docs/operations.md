@@ -430,3 +430,7 @@ npx wrangler d1 execute remotessd-db --remote --command "SELECT COUNT(*) AS n, M
 `scripts/deploy.sh` applies the D1 migrations, deploys with `src/ops.js` as the entry and the alert cron, sets `ALERT_EMAIL` from the environment, creates a random `LOG_SALT` on the first deploy (keeping it afterwards) unless one is given, and sets `TURNSTILE_SECRET` when it is in the environment (staging: Cloudflare's always-pass test pair, and `NEW_EMAIL_PER_IP_HOURLY` 50 so test runs from one machine aren't capped).
 
 D1 tables used by operations (migration `0004_ops.sql`): `ops_hourly`, `drive_usage`, `ops_alerts` and `deletions`. Apply it with `npx wrangler d1 migrations apply remotessd-db --remote` before deploying this version.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

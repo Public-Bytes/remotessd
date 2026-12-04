@@ -21,7 +21,7 @@
 
 ---
 
-remoteSSD is a shared drive built on Cloudflare Workers, Durable Objects, R2 and D1. The same files are
+remoteSSD is a shared drive for people and AI agents. The same files are
 reachable from a mounted folder on Linux and macOS, a web app, a CLI, a Python SDK, an MCP server and
 plain HTTPS. Versioned safe writes let several people and agents edit the same files without losing
 each other's changes. Search file names and UTF-8 text by keyword or regex directly on the drive. Results include the path and matching lines. [Search examples](https://remotessd.com/docs#server-side-search)
@@ -44,7 +44,7 @@ remoteSSD is open source under the Apache License 2.0. See [License](#license).
 - **Built for agents.** Agent keys can be limited to one folder, made read-only and set to expire. Agents
   connect over MCP with OAuth sign-in or an agent key, check their access with the `whoami` tool, and,
   with the person's go-ahead, sign them up through [`join.txt`](https://remotessd.com/join.txt).
-- **Server-side Git clone.** The drive clones a repository on Cloudflare's side; the files and a real
+- **Server-side Git clone.** The drive clones a repository on the server; the files and a real
   `.git` folder appear at once.
 
 ## Quick start
@@ -181,7 +181,7 @@ The other tests run against a deployed drive (see below) and are configured with
 
 Each test file's header describes its variables in detail.
 
-## Deploy to your own Cloudflare account
+## Self-hosting
 
 `scripts/deploy.sh staging|production` does everything below in one idempotent run: it creates or finds
 the D1 database, R2 buckets (chunks, and release files in a bucket of their own) and KV namespace,
@@ -269,3 +269,7 @@ Every Worker variable, secret and binding, and the environment variables the cli
 
 Apache License 2.0. You may use, modify and sell it; keep the [NOTICE](NOTICE) file, which credits remoteSSD by Public Bytes.
 The remoteSSD name and logo are not licensed for use by other products. See [LICENSE](LICENSE).
+
+---
+
+A program of [Public Bytes](https://github.com/Public-Bytes).

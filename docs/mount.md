@@ -201,3 +201,7 @@ password is needed. The journal, write-back, caches and change feed are the same
 - Limits: uploads aren't prioritized per program, since an NFS server doesn't see which program made a
   call. Finder keeps extended attributes in `._name` files, which are
   synced like other files.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).
