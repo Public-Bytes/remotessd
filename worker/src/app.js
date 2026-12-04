@@ -360,6 +360,7 @@ export default {
     } catch (e) {
       // The runtime turned the request away before the drive ran it, so the client may send it again.
       if (/overloaded/i.test(String(e && e.message))) return J({ errno: "EBUSY", error: "the drive is busy; try again" }, 503);
+      if (e && e.status === 413) return J({ errno: "E2BIG", error: "the request is too large once decompressed" }, 413);
       throw e;
     }
     if (res.status === 429 && m && m[2] !== "watch") {

@@ -34,7 +34,7 @@
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/d/*", "/__health", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
+    "run_worker_first": ["/api/*", "/d/*", "/__health", "/__synthetic", "/__stats", "/_purge", "/join.txt", "/releases/*", "/install.sh", "/assets/*"]
   },
   "vars": {
     // Marks this as production: a TEST_KEY secret, if one is ever set here, is ignored and logged as an error.
@@ -62,6 +62,9 @@
     "DRIVES": "",
     // Alerts (docs/operations.md): where they go, and thresholds per hour (0 turns a rule off).
     "ALERT_EMAIL": "",
+    // Weekly check that chunk rows have their object in R2: this many chunks per drive (0 turns it off). Optional second
+    // copy of the contents: add a CHUNKS_COPY bucket binding (docs/operations.md, "Second copy of file contents").
+    "CHUNK_CHECK_SAMPLE": "20",
     "ALERT_ERROR_RATE": "0.02",
     "ALERT_ROWS_WRITTEN_HOURLY": "5000000",
     "ALERT_R2_CLASS_A_HOURLY": "500000",

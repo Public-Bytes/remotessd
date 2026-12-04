@@ -740,7 +740,9 @@ export class RemotessdDrive extends DurableObject {
   verRow(path, vid, version) {
     const r = vid != null
       ? this.q(`SELECT vid,${VCOLS} FROM versions WHERE vid=? AND path=? AND kind='f'`, Number(vid), path)[0]
-      : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY vid DESC LIMIT 1`, path, Number(version))[0];
+      // A rename over a file (or onto a path with a deleted file's history) brings two version chains to one
+      // path, so a number can appear twice: the chain of the file now at the path wins.
+      : this.q(`SELECT vid,${VCOLS} FROM versions WHERE path=? AND version=? AND kind='f' ORDER BY fid IS (SELECT id FROM files WHERE path=?) DESC, vid DESC LIMIT 1`, path, Number(version), path)[0];
     if (!r) return r;
     const v = { ...r, chunks: JSON.parse(r.chunks), inline: !!r.inline };
     if (v.inline && v.data == null && !v.chunks.length && v.size > 0) {
@@ -908,7 +910,9 @@ export class RemotessdDrive extends DurableObject {
         if (mine.status !== 200) return mine;
         if (!merged) return { ...mine, overwrote: cur.version };
         const r = this.commit(path, merged, { ...o, ifVersion: mine.version, replace: false, how: "merge" });
-        return r.status === 200 ? { ...r, merged: true, saved: mine.version, base: o.ifVersion } : r;
+        // This save is already applied: when the merged version can't follow it (e.g. the storage limit),
+        // the answer is the last-save-wins result, not an error for a save that took effect.
+        return r.status === 200 ? { ...r, merged: true, saved: mine.version, base: o.ifVersion } : { ...mine, overwrote: cur.version, mergeRefused: r.errno || r.status };
       });
     }
     return this.ctx.storage.transactionSync(() => this.commit(path, f, { ...o, ifVersion: undefined }));
@@ -1263,6 +1267,7 @@ export class RemotessdDrive extends DurableObject {
       this.sweeping = { keys: new Set(dead), done: new Promise((r) => (done = r)) };
       try {
         await this.env.CHUNKS.delete(dead);
+        if (this.env.CHUNKS_COPY) await this.env.CHUNKS_COPY.delete(dead);
         for (const k of dead) deleted += this.q("DELETE FROM chunks WHERE key=? AND dead=1 RETURNING key", k).length;
       } finally { this.sweeping = null; done(); }
     }
@@ -1459,14 +1464,20 @@ async function putChunk(env, stub, drive, part, have) {
 }
 
 // Request bodies may be gzip-compressed by the client (header x-gz: 1): on a slow uplink this matters,
-// and source trees compress 3 to 5 times.
-async function bodyOf(req) {
-  if (req.headers.get("x-gz") === "1") return new Uint8Array(await new Response(req.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
-  return new Uint8Array(await req.arrayBuffer());
+// and source trees compress 3 to 5 times. The inflated size is capped at the limit of the request (max), so
+// a small body that inflates enormously is refused (app.js answers 413) instead of filling the Worker's memory.
+async function bodyOf(req, max = 100e6) {
+  if (req.headers.get("x-gz") !== "1") return new Uint8Array(await req.arrayBuffer());
+  let n = 0;
+  const cap = new TransformStream({ transform(c, ctl) { if ((n += c.length) > max) ctl.error(Object.assign(new Error("body too large"), { status: 413 })); else ctl.enqueue(c); } });
+  return new Uint8Array(await new Response(req.body.pipeThrough(new DecompressionStream("gzip")).pipeThrough(cap)).arrayBuffer());
 }
-const jsonOf = async (req) => JSON.parse(new TextDecoder().decode(await bodyOf(req)));
+const jsonOf = async (req) => JSON.parse(new TextDecoder().decode(await bodyOf(req, BATCH_BYTES)));
 
 const num = (v) => (v == null || v === "" ? undefined : Number(v));
+// JSON for a response header: non-ASCII characters as \u escapes. Header bytes have no declared charset, and
+// clients such as Node's fetch decode them as Latin-1, which would garble UTF-8 file names.
+const asciiJson = (v) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const out = (r) => {
   const { status, ...rest } = r;
   return Response.json(rest, { status: status || 200 });
@@ -1561,7 +1572,7 @@ export default {
         const r = await stub.op("read", { ...a, vid: num(u.searchParams.get("vid")), version: num(u.searchParams.get("version")) });
         if (r.status !== 200) return out(r);
         const { data, status, chunks, ...md } = r; // the chunk list can be megabytes; it stays out of the header
-        const headers = { "x-meta": JSON.stringify(md), "accept-ranges": "bytes" };
+        const headers = { "x-meta": asciiJson(md), "accept-ranges": "bytes" };
         if (r.kind === "d") return out({ status: 400, errno: "EISDIR" });
         // Optional byte range: Range: bytes=a-b (or a-, or -n), or ?off=&len=. Answered with 206.
         let start = 0, end = r.size; // end is exclusive
@@ -1608,7 +1619,7 @@ export default {
       }
       case "chunk": {
         if (req.method === "PUT") {
-          const body = await bodyOf(req);
+          const body = await bodyOf(req, CDC_MAX);
           if (body.length > CDC_MAX || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
           const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", body));
           const t = await stub.op("chunkhave", { key, size: body.length }); // counts the request
@@ -1636,7 +1647,7 @@ export default {
       }
       case "batch": { // body: 4-byte big-endian header length, JSON header {items:[...]}, then the bytes of
         // inline files back to back; an inline commit item has f.len (its byte count) instead of f.data
-        const body = await bodyOf(req);
+        const body = await bodyOf(req, BATCH_BYTES + 1024 * 1024);
         if (body.length > BATCH_BYTES + 1024 * 1024) return Response.json({ error: "batch too big" }, { status: 413 });
         const hl = new DataView(body.buffer, body.byteOffset).getUint32(0);
         const { items } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + hl)));

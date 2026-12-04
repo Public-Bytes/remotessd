@@ -10,8 +10,9 @@
 // stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard). Expired
 // rows are removed by the cron (purgeExpired in src/ops.js).
 import { sha, testKeyOk } from "./account-drive.js";
-import { sendEmail, brandEmail, escapeHtml, emailGuard, refusal, sendFailure, clientIp, ipHashOf } from "./email.js";
+import { sendEmail, brandEmail, emailGuard, refusal, sendFailure, clientIp, ipHashOf } from "./email.js";
 import { signIn } from "./signin.js";
+import { mailName } from "./code-email.js";
 import JOIN_TXT from "./join.txt";
 
 const JOIN_TTL = 15 * 60 * 1000;
@@ -89,14 +90,14 @@ export async function joinApi(req, env, u, path, keyStub) {
     const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
     // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
     if (await testKeyOk(env, req)) return J({ ...res, testLink: link });
-    const A = escapeHtml(ag.name);
+    const nm = mailName(ag.name);
     try { await sendEmail(env, {
-      to: email, subject: `Approve ${ag.name.slice(0, 40)} for remoteSSD (code ${c})`,
-      text: `"${ag.name}" asked for access to your remoteSSD drive for ${email}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
+      to: email, subject: `Approve an agent for remoteSSD (code ${c})`,
+      text: `"${nm}" asked for access to your remoteSSD drive for ${email}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
         `Open this link to sign in and approve or deny it:\n${link}\n\nThe link works once and expires in 15 minutes. ` +
         `If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.\n`,
       html: brandEmail({
-        intro: `<b>${A}</b> asked for access to your remoteSSD drive for <b>${email}</b>. Open the link to sign in and choose what it may reach.`,
+        intro: `<b>${nm}</b> asked for access to your remoteSSD drive for <b>${email}</b>. Open the link to sign in and choose what it may reach.`,
         extra: `<div style="margin:0 0 24px;padding:14px 16px;border:1px solid #e3e4eb;border-radius:8px;background:#f6f6f8">
 <div style="font-size:12px;color:#5b6074;margin-bottom:4px">Code. Check that your agent shows the same one.</div>
 <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:600;letter-spacing:2px">${c}</div></div>`,

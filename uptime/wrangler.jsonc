@@ -10,7 +10,7 @@
   "observability": { "enabled": true },
   "triggers": { "crons": ["*/2 * * * *"] },
   "vars": {
-    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com/__health\",\"body\":\"\\\"ok\\\":true\"},{\"name\":\"MCP server\",\"url\":\"https://mcp.remotessd.com/mcp\",\"status\":401,\"body\":\"missing_credentials\"},{\"name\":\"Website\",\"url\":\"https://remotessd.com/\",\"body\":\"remoteSSD\"},{\"name\":\"Status page\",\"url\":\"https://status.remotessd.com/api\",\"body\":\"\\\"services\\\"\"}]",
+    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com/__health\",\"body\":\"\\\"ok\\\":true\"},{\"name\":\"Real-path check (stat, read, change feed)\",\"url\":\"https://app.remotessd.com/__synthetic\",\"body\":\"\\\"ok\\\":true\"},{\"name\":\"MCP server\",\"url\":\"https://mcp.remotessd.com/mcp\",\"status\":401,\"body\":\"missing_credentials\"},{\"name\":\"Website\",\"url\":\"https://remotessd.com/\",\"body\":\"remoteSSD\"},{\"name\":\"Status page\",\"url\":\"https://status.remotessd.com/api\",\"body\":\"\\\"services\\\"\"}]",
     "FAIL_RUNS": "2",
     "EMAIL_FROM": "remoteSSD uptime <alerts@remotessd.com>"
   },

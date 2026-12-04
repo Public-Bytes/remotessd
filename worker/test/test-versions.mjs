@@ -113,6 +113,48 @@ r = await put(B, "/pic.png", bB, { base: b1 });
 ok(r.j.overwrote === b1 + 1 && !r.j.merged && (await d(A, "read", { path: "/pic.png" })).b.equals(bB), "binary file: last save wins", r.j);
 ok((await d(A, "read", { path: "/pic.png", version: b1 + 1 })).b.equals(bA), "binary file: the other save is in history");
 
+// A merge the storage limit has no room for: the save itself is applied, so the answer is last save wins
+// (200, overwrote), not an error for a save that took effect. The dev-only "tiny" plan has 100,000 bytes;
+// three versions of a 30,000-byte file fit, the merged fourth doesn't.
+if (process.env.ADMIN_KEY) {
+  const em = `versions-full-${Date.now().toString(36)}@example.com`;
+  const l = (await http("POST", "/api/auth/request", { body: { email: em }, headers: { "x-test-key": TEST_KEY } })).j.testLink;
+  const s = (await http("POST", "/api/auth/verify", { body: { token: new URL(l).searchParams.get("token") } })).j.session;
+  const p = await http("POST", "/api/admin/plan", { headers: { "x-admin-key": process.env.ADMIN_KEY }, body: { email: em, plan: "tiny" } });
+  const txt = lines(600, (i) => `line ${i} `.padEnd(49, "."));
+  const f1 = (await put(s, "/full.txt", txt)).j.version;
+  const mineF = txt.replace("line 2 ", "line 2 by the laptop "), theirsF = txt.replace("line 590 ", "line 590 by the agent ");
+  await put(s, "/full.txt", mineF, { base: f1 });
+  r = await put(s, "/full.txt", theirsF, { base: f1 });
+  ok(p.status === 200 && r.status === 200 && !r.j.merged && r.j.overwrote === f1 + 1 && r.j.mergeRefused === "ENOSPC", "merge refused by the storage limit: the applied save answers 200, last save wins", { plan: p.status, r: r.j });
+  ok((await cat(s, "/full.txt")) === theirsF && (await cat(s, "/full.txt", { version: f1 + 1 })) === mineF, "the file holds the last save and the other is in history");
+}
+
+// Rename over a file with history: both version chains end up at one path. A version number means the
+// file now at the path (its reads and a merge's base), and the replaced file's versions stay readable by vid.
+{
+  const a1 = lines(10), a2 = a1.replace("line 1\n", "line 1 edited\n"), a3 = a2.replace("line 10\n", "line 10 edited\n");
+  for (const t of [a1, a2, a3]) await put(A, "/mv/a.txt", t);
+  for (const t of ["b one\n", "b two\n"]) await put(A, "/mv/b.txt", t);
+  r = await d(A, "mv", { path: "/mv/a.txt", to: "/mv/b.txt" }, { method: "POST" });
+  ok(r.status === 200 && r.j.version === 3, "rename over a file keeps the moved file's version", r.j);
+  ok((await cat(A, "/mv/b.txt", { version: 1 })) === a1 && (await cat(A, "/mv/b.txt", { version: 2 })) === a2, "version N of the path reads the moved file's history");
+  const hv = (await d(A, "versions", { path: "/mv/b.txt" })).j.versions;
+  const olds = await Promise.all(hv.map((v) => cat(A, "/mv/b.txt", { vid: v.vid })));
+  ok(olds.includes("b one\n") && olds.includes("b two\n") && olds.includes(a1), "the replaced file's versions are still in the history (by vid)", olds);
+  r = await put(A, "/mv/b.txt", a2.replace("line 5\n", "line 5 edited\n"), { base: 2 });
+  ok(r.status === 200 && r.j.merged && (await cat(A, "/mv/b.txt")) === a3.replace("line 5\n", "line 5 edited\n"), "a save based on the moved file's old version merges against that version", r.j);
+}
+
+// x-meta is ASCII (non-ASCII as \u escapes), so a client that decodes header bytes as Latin-1, such as
+// Node's fetch, still gets the file's name right.
+{
+  const p = "/naïve 日本 😀.txt";
+  await put(A, p, "hi\n");
+  const h = (await d(A, "read", { path: p })).h.get("x-meta");
+  ok(/^[\x20-\x7e]*$/.test(h) && JSON.parse(h).path === p, "x-meta carries a non-ASCII name intact", h);
+}
+
 // Whole-file rewrite that changes one line, on a big (chunked) text file.
 const big = lines(12000, (i) => `row ${i} ${"x".repeat(i % 40)}`);
 const g1 = (await put(A, "/big.csv", big)).j.version;

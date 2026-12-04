@@ -86,7 +86,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 `GET /d/<drive>/read?path=/docs/a.txt`
 
-The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It has no chunk list, which can be too big for a header; `stat` returns the `chunks`. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It has no chunk list, which can be too big for a header; `stat` returns the `chunks`. It is plain ASCII: characters outside it, as in a file name, are JSON `\u` escapes, so any JSON parser reads them correctly. Use that version for a safe write afterward. A separate `stat` could race with another writer.
 
 Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
 
@@ -105,7 +105,8 @@ Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `b
   mounted folder sends. If the file changed since, the drive merges the two saves when the file is text
   and the changes are on different lines (the answer has `"merged": true` and the file holds both).
   Otherwise the last save wins (the answer has `"overwrote": <version>`), and the other save stays in
-  history. It is never refused. See "Two saves of the same file" below.
+  history. It is never refused. When the merged result doesn't fit (for example the storage limit), the
+  save itself is still applied: the answer is last save wins, with `"mergeRefused": "<errno>"`. See "Two saves of the same file" below.
 - One request can carry up to about 100 MB, Cloudflare's request body limit. For anything over a few MB, use chunked upload (below), which can be retried part by part.
 
 ### Safe write: only if unchanged
@@ -156,7 +157,7 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | Request | What it does |
 | --- | --- |
 | `GET versions?path=[&limit=&before=]` | The file's current version and its history, newest first: `{"current": {...} or null, "versions": [{"vid", "version", "saved", "ended", "size", "hash", "by", "byName", "how", "deleted"}], "next"}`. `how` is `"merge"`, `"restore"`, `"delete"` (an entry marking a delete, `"deleted": true`) or null. Pass `next` as `before` for older entries. |
-| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). |
+| `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). After a file was renamed over another one, both files' versions are in the path's history and a number can appear twice: `version=` means the file now at the path, and `vid=` reads any entry. |
 | `POST revert?path=&vid=[&ifVersion=]` | Makes an old version current again, as a new version. Works on a deleted file too. |
 | `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
 | `POST emptydeleted?path=` | Permanently removes the history of files that are deleted now, at `path` (a file, a folder with everything in it, or `/` for the whole drive), so their bytes stop counting toward storage at once instead of after 30 days. `path` is required. Answers `{"removed", "freed", "more"}`; when `more` is true, call again for the rest. Files that exist keep their history. It can't be undone, and `undelete` no longer finds those files. |
@@ -662,7 +663,7 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `POST /api/auth/request {"email","captcha"?}` | Emails a one-time sign-in link (15 minutes): `{"ok":true,"expiresIn":900}`. `captcha` is a Turnstile token; it is required (and checked) only for an address that has no account yet, when the deployment has Turnstile on: without a passing one the answer is `400 ECAPTCHA`. Refusals: `429 ERATE` (per-address, per-network and hourly sign-up limits, docs/operations.md "Sign-up limits"), `503 EUNAVAIL` when email can't be sent right now or the human check can't run, `503 EBUSY` when the service is momentarily overloaded; each carries `retry_after` (seconds) and `Retry-After`. |
 | `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
 | `GET /api/keys[?limit=&offset=]` | Session only. The drive's keys, oldest first, at most 1,000 a page: `{"keys":[...],"next"}`; pass `next` as `offset` for the next page. A revoked or expired key stays listed for a day, then its row is deleted. Only active keys count toward the limit of 1,000. |
-| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a one-time ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file once, within 5 minutes, while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file, not twice), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
+| `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file, as often as needed, within 5 minutes (so a resumed Range download works), while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |
 | `DELETE /api/account {"confirm"}` | Session only. Deletes the account and all its data (see below). `confirm` must be the account's email address (case and surrounding spaces don't matter). |

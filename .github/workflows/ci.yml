@@ -35,6 +35,25 @@ jobs:
       - name: Offline tests (Worker, desktop update check, CLI, release signing)
         run: npm run test:js
 
+  integration:
+    name: Worker integration (wrangler dev)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+
+      - run: npm ci
+
+      # The suites in worker/test run against a local `wrangler dev` (local Durable Objects, R2 and D1).
+      - name: Integration suites
+        run: bash scripts/ci-integration.sh
+
   web:
     name: Web app build
     runs-on: ubuntu-latest

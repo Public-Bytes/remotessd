@@ -327,9 +327,8 @@ export class AccountDrive extends BaseDrive {
     this.settle(); // anything used since the last request (an alarm, another request's await) is charged first
     const k = this.check(auth, false, name === "read" && !!(auth && auth.dl));
     if (k.status) return k;
-    if (k.kind === "dlticket") { // one use, for the current version of its one file
+    if (k.kind === "dlticket") { // for the current version of its one file, until it expires (a resumed Range download reads again)
       if (norm(a.path) !== k.scope || a.vid != null || a.version != null) return err(403, "EACCES", "this download ticket is for another file");
-      this.deleteKey(k);
       const by = this.check({ h: (this.keysById.get(k.name) || {}).hash }); // the session that asked for it
       if (by.status) return by;
     }
@@ -631,7 +630,7 @@ export class AccountDrive extends BaseDrive {
         const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
         return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
       }
-      case "link_create": { // one-time ticket for one file, valid 5 minutes: a download link the web app opens in a browser
+      case "link_create": { // ticket for one file, valid 5 minutes: a download link the web app opens in a browser
         const now = Date.now(), path = norm(a.path);
         // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
         for (const x of [...this.keys.values()]) if ((x.kind === "dlticket" || x.kind === "link") && x.expires < now) this.deleteKey(x);

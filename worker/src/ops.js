@@ -1,5 +1,6 @@
 // The Worker's entry point: the app (src/app.js) with operator features around it (docs/operations.md):
 // - GET /__health                 no auth, no data: 200 {"ok":true} when the Worker and D1 answer, else 503
+// - GET /__synthetic              the real-path check (src/synthetic.js): stat, a read from R2 and the change feed, as a test drive
 // - /api/admin/metrics            hourly counters, storage totals and busiest drives (x-admin-key)
 // - /api/admin/alerts/check       evaluates the alert rules now, optionally sending the alert email
 // - /api/admin/accounts/...       lookup, suspend, unsuspend, revoke-keys, session, delete (erasure)
@@ -10,6 +11,8 @@ import app, { harden } from "./app.js";
 import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
+import { synthetic } from "./synthetic.js";
+import { chunkJobs } from "./chunkcheck.js";
 import { stripe } from "./billing.js";
 import { sendEmail, trustClientIp } from "./email.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -91,6 +94,24 @@ export class RemotessdDrive extends AccountDrive {
         this.setAcct("suspended", a.on ? "1" : "0");
         if (a.on) this.revokeAll();
         return { status: 200, suspended: !!a.on };
+      case "admin_chunk_check": { // a random sample of chunk rows: is the object in R2, with the recorded size?
+        const rows = this.q("SELECT key,size FROM chunks WHERE dead=0 ORDER BY RANDOM() LIMIT ?", a.sample);
+        const missing = [];
+        for (const r of rows) { const h = await this.env.CHUNKS.head(r.key); if (!h || h.size !== r.size) missing.push(r.key); }
+        return { status: 200, sampled: rows.length, missing };
+      }
+      case "admin_chunk_copy": { // copies the chunks stored or asked for since the last copy into CHUNKS_COPY
+        const from = this.meterOf("copyat") || 0;
+        const rows = this.q("SELECT key,at FROM chunks WHERE dead=0 AND at>=? ORDER BY at LIMIT ?", from, a.max);
+        let copied = 0;
+        for (const r of rows) {
+          if (await this.env.CHUNKS_COPY.head(r.key)) continue;
+          const o = await this.env.CHUNKS.get(r.key);
+          if (o) { await this.env.CHUNKS_COPY.put(r.key, o.body); copied++; }
+        }
+        if (rows.length) this.setMeter("copyat", rows[rows.length - 1].at);
+        return { status: 200, copied, more: rows.length === a.max && rows[rows.length - 1].at > from };
+      }
       case "admin_revoke_all": return { status: 200, revoked: this.revokeAll() };
       case "admin_wipe": {
         if (!this.acct.drive) return err(404, "ENOENT", "no account on this drive");
@@ -119,15 +140,16 @@ export class RemotessdDrive extends AccountDrive {
   // Erasure, a slice per alarm run: every R2 object under the drive's prefix (chunks, packs, clone
   // checkpoints), the drive's clone jobs, then all of the Durable Object's storage.
   async wipeStep() {
-    const drive = this.acct.drive, b = this.env.CHUNKS, db = this.env.DB;
+    const drive = this.acct.drive, db = this.env.DB;
     let n = 0, more = false;
-    if (b) {
-      for (let i = 0; i < 20; i++) {
+    for (const b of [this.env.CHUNKS, this.env.CHUNKS_COPY]) { // the second copy too, when there is one
+      let left = !!b;
+      for (let i = 0; i < 20 && left; i++) {
         const l = await b.list({ prefix: drive + "/", limit: 1000 });
         if (l.objects.length) { await b.delete(l.objects.map((o) => o.key)); n += l.objects.length; }
-        if (!l.truncated) { more = false; break; }
-        more = true;
+        left = l.truncated;
       }
+      if (left) more = true;
     }
     if (db && n) await db.prepare("UPDATE deletions SET objects=objects+? WHERE drive=?").bind(n, drive).run().catch(() => {});
     if (more) { await this.ctx.storage.setAlarm(Date.now() + 1000); return; }
@@ -438,6 +460,7 @@ const worker = {
   async fetch(req, env, ctx) {
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
+    if (u.pathname === "/__synthetic") return synthetic(env, u.origin, (r) => app.fetch(r, env, ctx));
     const t0 = Date.now();
     count("requests");
     let res;
@@ -460,6 +483,7 @@ const worker = {
     try { await maybeFlush(env, ctx, true); } catch {}
     try { await checkAlerts(env, { send: true }); } catch (e) { log("error", "alert_check_failed", { error: String(e && e.stack || e) }); }
     try { await purgeExpired(env); } catch (e) { log("error", "purge_failed", { error: String(e && e.stack || e) }); }
+    try { await chunkJobs(env); } catch (e) { log("error", "chunk_jobs_failed", { error: String(e && e.stack || e) }); }
     try { await maybeFlush(env, ctx, true); } catch {}
   },
 };
