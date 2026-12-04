@@ -659,7 +659,7 @@ export class AccountDrive extends BaseDrive {
   }
   // Deletes the rows of keys that were revoked or expired more than KEY_KEEP ago.
   pruneKeys() {
-    const cut = Date.now() - KEY_KEEP;
+    const cut = Date.now() - (Number(this.env.KEY_KEEP_MS) || KEY_KEEP);
     for (const r of this.sql.exec("DELETE FROM keys WHERE revoked<? OR expires<? RETURNING id,hash", cut, cut).toArray()) { this.keys.delete(r.hash); this.keysById.delete(r.id); }
   }
   deleteKey(k) {

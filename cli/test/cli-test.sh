@@ -100,5 +100,7 @@ expect "watch prints a change made elsewhere" 'grep -q "commit $D/watched.txt v1
 check "rm -r test folder" 0 $CLI rm -r $D
 check "watch with a wrong key exits 6" 6 env REMOTESSD_KEY=wrong timeout 20 $CLI watch
 
+check "download of a file over 200 MB in 1 MB chunks" 0 env REMOTESSD_URL=$U REMOTESSD_KEY=$K node "$(dirname "$0")/big-download.mjs"
+
 rm -rf "$T"
 [ $fails -eq 0 ] && echo "ALL PASSED" || { echo "$fails FAILED"; exit 1; }

@@ -396,6 +396,7 @@ export class RemotessdDrive extends DurableObject {
       case "deleted": return this.deleted(a.path, a.limit);
       case "revert": return this.revert(a.path, a.vid, a);
       case "undelete": return this.undelete(a.path, a);
+      case "emptydeleted": return this.emptyDeleted(a.path);
       case "cleanup": if (a.forget) this.packed = null; return this.offload(true).then(async (o) => ({ ...(await this.cleanup()), offloaded: o.moved, packs: o.packs, filesPacked: o.files, offloadMore: o.more }));
       case "search":
         if (needsIndex(this)) this.armIndex();
@@ -768,6 +769,30 @@ export class RemotessdDrive extends DurableObject {
       if (c) files.push({ path: t.path, deletedAt: t.saved, by: t.by, size: c.size, vid: c.vid, version: c.version });
     }
     return { status: 200, path: dir, files };
+  }
+  // Deletes one history row, with its bytes still waiting in vdata. Returns true when it held file content.
+  dropVersion(r) {
+    this.q("DELETE FROM versions WHERE vid=?", r.vid);
+    if (this.vpend > 0) { const d = this.q("DELETE FROM vdata WHERE vid=? RETURNING length(data) AS n", r.vid)[0]; if (d) this.vpend -= d.n; }
+    return r.chunks !== "[]" || (r.inline && r.size > 0);
+  }
+  // Permanently removes the history of files that don't exist now, at path (a file, or a folder and everything
+  // in it; "/" is the whole drive), so their bytes stop counting toward storage now instead of after the
+  // retention. The chunks nothing lists any more are deleted by the next cleanup. Not undoable.
+  async emptyDeleted(path) {
+    const dir = path === "/" ? "" : path;
+    let removed = 0, freed = 0, chunked = false, rows = [];
+    for (let i = 0; i < 40; i++) {
+      if (i) await breather();
+      rows = this.q(`SELECT v.vid,v.bytes,v.chunks,v.inline,v.size FROM versions v WHERE (v.path=? OR (v.path>? AND v.path<?))
+        AND NOT EXISTS(SELECT 1 FROM files f WHERE f.path=v.path) LIMIT ?`, path, dir + "/", dir + "0", EXPIRE_SLICE);
+      for (const r of rows) { if (this.dropVersion(r)) chunked = true; freed += r.bytes; }
+      removed += rows.length;
+      if (rows.length < EXPIRE_SLICE) break;
+    }
+    this.billed(-freed);
+    if (removed) { this.pendingOldest(); if (chunked) this.setMeter("gc", 1); this.armCleanup(); }
+    return { status: 200, removed, freed, more: rows.length === EXPIRE_SLICE }; // more: call again for the rest
   }
   // Makes an old version current again, as a new version. Works on a deleted file too.
   async revert(path, vid, { ifVersion, cid, by } = {}) {
@@ -1159,8 +1184,8 @@ export class RemotessdDrive extends DurableObject {
       let n = 0;
       for (const r of rows) {
         if (r.ended >= now - this.retention) break;
-        this.q("DELETE FROM versions WHERE vid=?", r.vid); freed += r.bytes; n++; if (r.chunks !== "[]" || (r.inline && r.size > 0)) chunked = true;
-        if (this.vpend > 0) { const d = this.q("DELETE FROM vdata WHERE vid=? RETURNING length(data) AS n", r.vid)[0]; if (d) this.vpend -= d.n; }
+        if (this.dropVersion(r)) chunked = true;
+        freed += r.bytes; n++;
       }
       expired += n;
       if (n < EXPIRE_SLICE) break;
@@ -1467,6 +1492,10 @@ export default {
         return out(await stub.op("versions", { path, limit: num(u.searchParams.get("limit")), before: num(u.searchParams.get("before")) }));
       case "deleted":
         return out(await stub.op("deleted", { path, limit: num(u.searchParams.get("limit")) }));
+      case "emptydeleted": // permanent, so the path must be named: "/" empties the whole drive
+        if (req.method !== "POST") return out({ status: 405, errno: "EINVAL", error: "use POST" });
+        if (!u.searchParams.get("path")) return out({ status: 400, errno: "EINVAL", error: "path is required; use / for the whole drive" });
+        return out(await stub.op(op, a));
       case "revert": case "undelete":
         if (req.method !== "POST") return out({ status: 405, errno: "EINVAL", error: "use POST" });
         return out(await stub.op(op, { ...a, vid: num(u.searchParams.get("vid")) }));
