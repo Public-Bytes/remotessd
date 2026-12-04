@@ -11,6 +11,20 @@ All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0
   for many different drives from one network still block the network for a minute.
 - A key with a made-up drive id is refused with 401 and leaves nothing stored on the service.
 
+## Mount 0.2.4 and desktop 0.1.4
+
+The mount (`remotessd-mount`, from `install.sh`) is at 0.2.4 and the desktop app, which bundles it, at
+0.1.4; the CLI stays at 0.2.5 and the Python SDK at 0.2.3.
+
+- When the drive is over its monthly limit, rate limited, full or refuses the key for the moment, the
+  mount keeps the files it could not upload and tries again later, instead of setting them aside as
+  refused. The files stay visible in the folder, and a restarted mount tries again at once.
+- The desktop tray says why the mount is paused (monthly limit, drive full, key refused or rate limited)
+  and when it tries next.
+- `remotessd-mount -retry-refused -mount <folder>` sends the files kept in the cache's
+  `.remotessd-conflicts` folder again.
+- The mount lists folders in pages of 10,000 entries, so very large folders load reliably.
+
 ## Mount 0.2.3 and desktop 0.1.3
 
 The mount (`remotessd-mount`, from `install.sh`) is at 0.2.3 and the desktop app, which bundles it, at
