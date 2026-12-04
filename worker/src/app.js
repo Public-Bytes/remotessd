@@ -8,6 +8,7 @@
 import driveWorker from "./drive.js";
 import { badKey, badKeyBlock } from "./badkey.js";
 import { AccountDrive, sha, safeEq, testKeyOk, READ_OPS } from "./account-drive.js";
+import { codeEmail } from "./code-email.js";
 import { sendEmail, brandEmail, emailGuard, refusal, sendFailure, isBusyError, busyAnswer } from "./email.js";
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
@@ -70,8 +71,7 @@ async function emailLink(env, req, u, email, { next = null, then = null, captcha
     const result = { ok: true, challenge: token, expiresIn: LINK_TTL / 1000 };
     if (await testKeyOk(env, req)) return J({ ...result, testCode: code });
     try {
-      await sendEmail(env, { to: email, subject: "Your remoteSSD sign-in code",
-        text: `Enter ${code} to sign in to remoteSSD. This code works once and expires in 15 minutes. If you didn't request it, ignore this email.` });
+      await sendEmail(env, { to: email, ...codeEmail(code) });
     } catch (e) {
       await db.prepare("DELETE FROM links WHERE hash=?").bind(hash).run();
       const failure = sendFailure(e);

@@ -2,17 +2,21 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	nfs "github.com/willscott/go-nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
@@ -81,7 +85,7 @@ type fakeConn struct {
 func (c fakeConn) RemoteAddr() net.Addr { return c.addr }
 
 func TestNFSAuthorize(t *testing.T) {
-	s := newNFSSession(501)
+	s := newNFSSession(501, "/Users/alice/remoteSSD")
 	conn := func(port int) net.Conn { return fakeConn{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}} }
 	call := func(prog, proc uint32, cred rpc.Auth) *rpc.Header {
 		return &rpc.Header{Rpcvers: 2, Prog: prog, Vers: 3, Proc: proc, Cred: cred}
@@ -113,7 +117,7 @@ func TestNFSHandles(t *testing.T) {
 	// A fake tree: path -> file id.
 	tree := map[string]uint64{"/": nfsRootID, "/a": 10, "/a/b": 11, "/a/b/" + strings.Repeat("long", 60): 12}
 	newHandler := func(ids *nfsIDs) *nfsHandler {
-		return &nfsHandler{ids: ids, sess: newNFSSession(501), lookup: func(p string) (uint64, error) {
+		return &nfsHandler{ids: ids, sess: newNFSSession(501, "/Users/alice/remoteSSD"), lookup: func(p string) (uint64, error) {
 			id, ok := tree[p]
 			if !ok {
 				return 0, syscall.ENOENT
@@ -233,7 +237,7 @@ func TestNFSIDsFile(t *testing.T) {
 
 func TestNFSSessionFile(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "nfs-session")
-	s := newNFSSession(501)
+	s := newNFSSession(501, "/Users/alice/remoteSSD")
 	if err := s.save(f); err != nil {
 		t.Fatal(err)
 	}
@@ -360,5 +364,257 @@ func TestOwnerListener(t *testing.T) {
 			return
 		}
 		d.Close()
+	}
+}
+
+func buildPCBList(recs []struct {
+	lport, fport int
+	uid          uint32
+}) []byte {
+	// 24-byte xinpgen header, followed by aligned xinpcb_n + xsocket_n pairs, followed by 24-byte trailer.
+	var buf bytes.Buffer
+	hdr := make([]byte, 24)
+	binary.LittleEndian.PutUint32(hdr[0:], 24)
+	buf.Write(hdr)
+	for _, r := range recs {
+		inpcb := make([]byte, 24)
+		binary.LittleEndian.PutUint32(inpcb[0:], uint32(len(inpcb)))
+		binary.LittleEndian.PutUint32(inpcb[4:], xsoInpcb)
+		binary.BigEndian.PutUint16(inpcb[inpFport:], uint16(r.fport))
+		binary.BigEndian.PutUint16(inpcb[inpLport:], uint16(r.lport))
+		buf.Write(inpcb)
+
+		sock := make([]byte, 72)
+		binary.LittleEndian.PutUint32(sock[0:], uint32(len(sock)))
+		binary.LittleEndian.PutUint32(sock[4:], xsoSocket)
+		binary.LittleEndian.PutUint32(sock[xsoUIDOff:], r.uid)
+		buf.Write(sock)
+	}
+	buf.Write(hdr)
+	return buf.Bytes()
+}
+
+func TestScanPCBListAndVerdict(t *testing.T) {
+	const (
+		clientPort = 49556
+		serverPort = 64531
+		ownerUID   = uint32(501)
+	)
+	type rec = struct {
+		lport, fport int
+		uid          uint32
+	}
+
+	// 1. Client listed as owner -> accepted, not unlisted.
+	b := buildPCBList([]rec{
+		{serverPort, clientPort, ownerUID},
+		{clientPort, serverPort, ownerUID},
+	})
+	s := scanPCBList(b, clientPort, serverPort)
+	if s.state != peerListed || s.uid != ownerUID {
+		t.Fatalf("owner listed: got %+v", s)
+	}
+	if ok, unlisted := peerVerdict(s, ownerUID); !ok || unlisted {
+		t.Fatalf("owner verdict: ok=%v unlisted=%v", ok, unlisted)
+	}
+
+	// 2. Client listed as root (kernel NFS client on unfiltered Mac) -> accepted, not unlisted.
+	b = buildPCBList([]rec{
+		{serverPort, clientPort, ownerUID},
+		{clientPort, serverPort, 0},
+	})
+	s = scanPCBList(b, clientPort, serverPort)
+	if s.state != peerListed || s.uid != 0 {
+		t.Fatalf("root listed: got %+v", s)
+	}
+	if ok, unlisted := peerVerdict(s, ownerUID); !ok || unlisted {
+		t.Fatalf("root verdict: ok=%v unlisted=%v", ok, unlisted)
+	}
+
+	// 3. Client listed as another local user -> refused.
+	b = buildPCBList([]rec{
+		{serverPort, clientPort, ownerUID},
+		{clientPort, serverPort, 502},
+	})
+	s = scanPCBList(b, clientPort, serverPort)
+	if s.state != peerListed || s.uid != 502 {
+		t.Fatalf("other user listed: got %+v", s)
+	}
+	if ok, unlisted := peerVerdict(s, ownerUID); ok || unlisted {
+		t.Fatalf("other user verdict: ok=%v unlisted=%v", ok, unlisted)
+	}
+
+	// 4. Filtered table: only server's own sockets visible (like Joseph's Mac) -> peerUnlisted.
+	b = buildPCBList([]rec{
+		{serverPort, 0, ownerUID},
+		{serverPort, clientPort, ownerUID},
+	})
+	s = scanPCBList(b, clientPort, serverPort)
+	if s.state != peerUnlisted || s.serverSide != 1 || s.badFrame {
+		t.Fatalf("filtered table: got %+v", s)
+	}
+	if ok, unlisted := peerVerdict(s, ownerUID); !ok || !unlisted {
+		t.Fatalf("filtered verdict: ok=%v unlisted=%v", ok, unlisted)
+	}
+
+	// 5. Neither side present -> peerUnknown, refused.
+	b = buildPCBList([]rec{{serverPort, 0, ownerUID}})
+	s = scanPCBList(b, clientPort, serverPort)
+	if s.state != peerUnknown {
+		t.Fatalf("missing both: got %+v", s)
+	}
+	if ok, _ := peerVerdict(s, ownerUID); ok {
+		t.Fatalf("missing both should be refused")
+	}
+
+	// 6. Malformed/truncated buffer after server-side record -> peerUnknown, refused.
+	b = buildPCBList([]rec{{serverPort, clientPort, ownerUID}})
+	b = append(b[:len(b)-10], 0xff, 0xff, 0, 0, 1, 0, 0, 0) // bogus length > remaining bytes
+	s = scanPCBList(b, clientPort, serverPort)
+	if s.state != peerUnknown || !s.badFrame {
+		t.Fatalf("truncated: got %+v", s)
+	}
+	if ok, _ := peerVerdict(s, ownerUID); ok {
+		t.Fatalf("truncated should be refused")
+	}
+
+	// 7. Short header -> peerUnknown, refused.
+	s = scanPCBList([]byte{1, 2}, clientPort, serverPort)
+	if s.state != peerUnknown || !s.badFrame {
+		t.Fatalf("short header: got %+v", s)
+	}
+	if ok, _ := peerVerdict(s, ownerUID); ok {
+		t.Fatalf("short header should be refused")
+	}
+}
+
+func TestMountGateAndUnlistedMount(t *testing.T) {
+	sess := newNFSSession(501, "/Users/alice/remoteSSD")
+	gate := &mountGate{hold: 40 * time.Millisecond}
+	ids := newNFSIDs()
+	ids.note(nfsRootID, nfsRootID, "")
+	h := &nfsHandler{ids: ids, sess: sess, gate: gate, lookup: func(string) (uint64, error) { return nfsRootID, nil }}
+
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+
+	u1 := &peerConn{Conn: s1, unlisted: true}
+	u2 := &peerConn{Conn: s2, unlisted: true}
+	req := nfs.MountRequest{Dirpath: []byte(sess.export)}
+
+	// Closed gate refuses unlisted MOUNT.
+	if st, _, _ := h.Mount(context.Background(), u1, req); st != nfs.MountStatusErrAcces {
+		t.Fatalf("closed gate: status = %v, want ErrAcces", st)
+	}
+
+	// Open gate admits first unlisted connection and repeats on the same connection.
+	gate.begin()
+	if st, _, _ := h.Mount(context.Background(), u1, req); st != nfs.MountStatusOk {
+		t.Fatalf("first unlisted mount: status = %v, want Ok", st)
+	}
+	if st, _, _ := h.Mount(context.Background(), u1, req); st != nfs.MountStatusOk {
+		t.Fatalf("repeat on same unlisted conn: status = %v, want Ok", st)
+	}
+	// Valid handle works before any race.
+	fh := h.handle(nfsRootID)
+	if _, _, err := h.FromHandle(fh); err != nil {
+		t.Fatalf("handle before burn: %v", err)
+	}
+	gate.end()
+
+	// Closed again: another unlisted connection is refused without burning the session.
+	if st, _, _ := h.Mount(context.Background(), u2, req); st != nfs.MountStatusErrAcces {
+		t.Fatalf("post-close unlisted mount: status = %v, want ErrAcces", st)
+	}
+	if gate.isBurned() {
+		t.Fatalf("post-close refusal should not burn session")
+	}
+
+	// Race: two different unlisted connections ask to mount during the same attempt -> burned!
+	gate.begin()
+	res1 := make(chan nfs.MountStatus, 1)
+	go func() {
+		st, _, _ := h.Mount(context.Background(), u1, req)
+		res1 <- st
+	}()
+	time.Sleep(10 * time.Millisecond)
+	st2, _, _ := h.Mount(context.Background(), u2, req)
+	st1 := <-res1
+	gate.end()
+	if st1 != nfs.MountStatusErrAcces || st2 != nfs.MountStatusErrAcces {
+		t.Fatalf("raced mounts must both fail: st1=%v st2=%v", st1, st2)
+	}
+	if !gate.isBurned() {
+		t.Fatalf("gate must be burned after race")
+	}
+	// Previously valid handle is now rejected.
+	if _, _, err := h.FromHandle(fh); err == nil {
+		t.Fatalf("FromHandle must reject handles once session is burned")
+	}
+}
+
+func TestNFSExportName(t *testing.T) {
+	cases := []struct {
+		mnt  string
+		want string
+	}{
+		{"/Users/jayaksich/remoteSSD", "remoteSSD"},
+		{"/Users/jayaksich/remoteSSD/", "remoteSSD"},
+		{"/tmp/My Drive", "My Drive"},
+		{"", "remoteSSD"},
+		{"/", "remoteSSD"},
+		{".", "remoteSSD"},
+		{"..", "remoteSSD"},
+		{"/tmp/bad\nname", "remoteSSD"},
+	}
+	for _, tc := range cases {
+		if got := nfsExportName(tc.mnt); got != tc.want {
+			t.Errorf("nfsExportName(%q) = %q, want %q", tc.mnt, got, tc.want)
+		}
+	}
+
+	s := newNFSSession(501, "/Users/jayaksich/remoteSSD")
+	if path.Base(s.export) != "remoteSSD" {
+		t.Fatalf("export basename = %q, want remoteSSD (full=%q)", path.Base(s.export), s.export)
+	}
+	parts := strings.Split(strings.TrimPrefix(s.export, "/"), "/")
+	if len(parts) != 2 || len(parts[0]) != 24 || parts[1] != "remoteSSD" {
+		t.Fatalf("export = %q, want /<24-hex>/remoteSSD", s.export)
+	}
+	if _, err := hex.DecodeString(parts[0]); err != nil {
+		t.Fatalf("export prefix %q is not hex: %v", parts[0], err)
+	}
+
+	// Save and reload round-trips multi-segment export paths, including spaces.
+	for _, mnt := range []string{"/Users/jayaksich/remoteSSD", "/tmp/My Drive"} {
+		sess := newNFSSession(501, mnt)
+		f := filepath.Join(t.TempDir(), "nfs-session")
+		if err := sess.save(f); err != nil {
+			t.Fatalf("save(%q): %v", mnt, err)
+		}
+		got, ok := loadNFSSession(f, 501)
+		if !ok || !bytes.Equal(got.secret, sess.secret) || got.export != sess.export {
+			t.Fatalf("loadNFSSession(%q) = (%+v, %v), want export %q", mnt, got, ok, sess.export)
+		}
+	}
+
+	// Mount must still require the full random-prefix + display-name export path.
+	ids := newNFSIDs()
+	ids.note(nfsRootID, nfsRootID, "")
+	h := &nfsHandler{ids: ids, sess: s, lookup: func(string) (uint64, error) { return nfsRootID, nil }}
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	for _, bad := range []string{"/", "/remoteSSD", "/" + parts[0], s.export + "/extra"} {
+		if st, _, _ := h.Mount(context.Background(), s1, nfs.MountRequest{Dirpath: []byte(bad)}); st != nfs.MountStatusErrAcces {
+			t.Fatalf("Mount(%q) = %v, want ErrAcces", bad, st)
+		}
+	}
+	if st, _, _ := h.Mount(context.Background(), s1, nfs.MountRequest{Dirpath: []byte(s.export)}); st != nfs.MountStatusOk {
+		t.Fatalf("Mount(%q) = %v, want Ok", s.export, st)
 	}
 }
