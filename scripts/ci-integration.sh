@@ -2,17 +2,24 @@
 # Runs the Worker's integration suites against a local `wrangler dev` (no Cloudflare account, no network): the same
 # source as production, with local Durable Objects, R2 and D1. CI runs this; run it the same way on a machine with
 # Node 22: `bash scripts/ci-integration.sh` (set WRANGLER to a wrangler command to use an installed one, e.g.
-# WRANGLER=/path/to/node_modules/.bin/wrangler, and PORT if 8787 is taken). It leaves nothing behind but the
-# generated worker/wrangler.ci.jsonc and worker/.dev.vars (both gitignored or removed on exit).
+# WRANGLER=/path/to/node_modules/.bin/wrangler, and PORT if 8787 is taken). On exit it removes the generated
+# worker/wrangler.ci.jsonc and its test-only worker/.dev.vars, and puts back a worker/.dev.vars that was there before.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT/worker"
 W=${WRANGLER:-npx --yes wrangler@4.171.0}
 PORT=${PORT:-8787}
 export BASE=http://localhost:$PORT TEST_KEY=testkey123 ADMIN_KEY=adminkey123 DEV_KEY=devkey123 DRIVE_KEY=devkey123 QUICK=1
-STATE=$(mktemp -d) LOG=$(mktemp)
+STATE=$(mktemp -d) LOG=$(mktemp) VARS=$(mktemp)
 PID=
-cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null || true; rm -f wrangler.ci.jsonc .dev.vars; rm -rf "$STATE"; }
+HAD_VARS=0
+[ -e .dev.vars ] && cp -p .dev.vars "$VARS" && HAD_VARS=1
+cleanup() {
+  [ -n "$PID" ] && kill "$PID" 2>/dev/null || true
+  rm -f "$ROOT/worker/wrangler.ci.jsonc" "$ROOT/worker/.dev.vars"
+  [ "$HAD_VARS" = 1 ] && cp -p "$VARS" "$ROOT/worker/.dev.vars"
+  rm -rf "$STATE" "$LOG" "$VARS"
+}
 trap cleanup EXIT
 
 # The dev config with a placeholder D1 id (local D1 needs none), a second bucket for the copy of file contents,
@@ -29,7 +36,7 @@ $W d1 migrations apply remotessd-test-db --local -c wrangler.ci.jsonc --persist-
 # storage doesn't have), "expiry" (waits 5 minutes), and the suites that need Stripe, GitHub or a large drive
 # (test-billing, test-checkout, test-clone, test-capacity).
 BASEVARS=(NEW_EMAIL_PER_IP_HOURLY:500 CHUNK_CHECK_SAMPLE:5 ALERT_EMAIL:ops@example.com)
-SHORT=(OFFLOAD_DELAY_MS:3000 PACK_WAIT_MS:5000 HOT_BYTES:200000 VERSION_RETENTION_MS:15000)
+SHORT=(OFFLOAD_DELAY_MS:3000 PACK_WAIT_MS:5000 HOT_BYTES:200000 VERSION_RETENTION_MS:15000 CHUNK_GRACE_MS:10000 CHUNK_SWEEP_MS:30000)
 start() { # [--var name:value]...
   [ -n "$PID" ] && { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
   $W dev -c wrangler.ci.jsonc --local --port "$PORT" --inspector-port $((PORT + 500)) --persist-to "$STATE" --var "${BASEVARS[@]}" "$@" > "$LOG" 2>&1 &
