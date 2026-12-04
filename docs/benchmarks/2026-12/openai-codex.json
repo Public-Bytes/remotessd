@@ -1,0 +1,4161 @@
+{
+  "schema_id": "flashdrive-remotessd-sdk-benchmark",
+  "schema_version": 1,
+  "title": "FlashDrive vs RemoteSSD | Third-party Python SDK benchmark",
+  "provenance": {
+    "statement": "This is an independent, vendor-neutral comparison run by OpenAI Codex as a third party to FlashDrive and RemoteSSD for a user who requested a head-to-head test.",
+    "commissioned_by": "The requesting user in a Codex chat",
+    "designed_executed_and_analyzed_by": "OpenAI Codex",
+    "test_host": "The requesting user's Apple Silicon Mac",
+    "credential_source": "The requesting user supplied access to each service for the recorded run.",
+    "vendor_role": "Each vendor operated its service and supplied the publicly distributed SDK used to access it.",
+    "measurement_source": "Client-side wall-clock measurements recorded directly by the benchmark harness.",
+    "neutrality_controls": [
+      "Both services ran from the same client on the same day through their official Python SDKs.",
+      "Both services received identical synthetic payloads and equal numbers of trials.",
+      "Provider order alternated within each workload, and each client was warmed up before measurement.",
+      "All timed samples from the completed run are included.",
+      "The harness checked full downloads with SHA-256, compared range reads byte for byte, and confirmed test-folder cleanup."
+    ],
+    "evidence_scope": "The archive contains the recorded client-side observations and the exact live harness. The hashes and offline checks verify archive integrity and the calculation of the results. A live rerun with your own accounts provides independent confirmation.",
+    "reference_urls": {
+      "flashdrive_sdk": "https://pypi.org/project/flashdrive/1.1.3/",
+      "remotessd_sdk": "https://pypi.org/project/remotessd/0.2.3/"
+    }
+  },
+  "interpretation": {
+    "scope": "End-to-end public Python SDK file operations from one host and two user-provided accounts.",
+    "conditions": "Observed timings include network and SDK overhead. Uploads include waiting for each SDK's completion response. Results can vary with host, network, account, and service conditions.",
+    "small_file_batch_clock": "Batch wall time includes task scheduling and download verification.",
+    "unit_definitions": {
+      "KiB_bytes": 1024,
+      "MiB_bytes": 1048576
+    },
+    "p50": "Median of the raw elapsed_ms values for each workload and service.",
+    "p95": "Inclusive linearly interpolated percentile. Reported for groups with at least 20 samples.",
+    "throughput": "Payload MiB or files divided by the median elapsed time in seconds.",
+    "relative_latency": "FlashDrive median divided by RemoteSSD median. Above 1 favors RemoteSSD.",
+    "parallel_samples": "Each batch is one trial. Per-file observations within a batch are supplementary.",
+    "sample_pair_key": [
+      "operation",
+      "trial",
+      "batch"
+    ]
+  },
+  "reproduction": {
+    "instructions": "Save the package under the filename below and run the steps from its parent directory, using the cwd on each step. Extract into a fresh directory. Run the offline step first for verification or proceed to the live steps with your own service credentials.",
+    "package_filename": "flashdrive-vs-remotessd-benchmark.json",
+    "offline_prerequisites": [
+      "Python 3.10 or later"
+    ],
+    "live_prerequisites": [
+      "A POSIX shell and uv",
+      "Network access to the services and Python package registry",
+      "A RemoteSSD key with read, list, create, and delete access to its drive",
+      "A FlashDrive workspace key with read, list, create, and delete access to its default drive"
+    ],
+    "credential_handling": "Enter your keys at the benchmark's hidden terminal prompts.",
+    "live_effects": "Creates and then removes a dedicated randomly named folder on each drive using synthetic files.",
+    "paths_relative_to": "Directory containing the saved package",
+    "extract": {
+      "cwd": ".",
+      "argv": [
+        "python3",
+        "-c",
+        "import json, pathlib, sys; archive = pathlib.Path(sys.argv[1]); files = json.loads(archive.read_text(encoding='utf-8'))['embedded_files']; out = pathlib.Path(sys.argv[2]); out.mkdir(); (out / 'work').mkdir(); [ (out / name).write_bytes(files[name]['text'].encode('utf-8')) for name in ('audit.py', 'benchmark.py', 'requirements.txt') ]",
+        "flashdrive-vs-remotessd-benchmark.json",
+        "reproduce-flashdrive-remotessd"
+      ],
+      "shell": "python3 -c 'import json, pathlib, sys; archive = pathlib.Path(sys.argv[1]); files = json.loads(archive.read_text(encoding='\"'\"'utf-8'\"'\"'))['\"'\"'embedded_files'\"'\"']; out = pathlib.Path(sys.argv[2]); out.mkdir(); (out / '\"'\"'work'\"'\"').mkdir(); [ (out / name).write_bytes(files[name]['\"'\"'text'\"'\"'].encode('\"'\"'utf-8'\"'\"')) for name in ('\"'\"'audit.py'\"'\"', '\"'\"'benchmark.py'\"'\"', '\"'\"'requirements.txt'\"'\"') ]' flashdrive-vs-remotessd-benchmark.json reproduce-flashdrive-remotessd",
+      "purpose": "Extract the verifier, exact live harness, and pinned dependencies."
+    },
+    "offline_verification": {
+      "cwd": ".",
+      "argv": [
+        "python3",
+        "reproduce-flashdrive-remotessd/audit.py",
+        "verify",
+        "flashdrive-vs-remotessd-benchmark.json"
+      ],
+      "shell": "python3 reproduce-flashdrive-remotessd/audit.py verify flashdrive-vs-remotessd-benchmark.json",
+      "purpose": "Check hashes, matched trial counts, cleanup status, and every reported aggregate. Prints the verified summary as JSON."
+    },
+    "live_steps": [
+      {
+        "cwd": "reproduce-flashdrive-remotessd",
+        "argv": [
+          "uv",
+          "venv",
+          "--python",
+          "3.13.14",
+          ".venv"
+        ],
+        "shell": "uv venv --python 3.13.14 .venv",
+        "purpose": "Create an isolated environment with the original Python version."
+      },
+      {
+        "cwd": "reproduce-flashdrive-remotessd",
+        "argv": [
+          "uv",
+          "pip",
+          "sync",
+          "--python",
+          ".venv/bin/python",
+          "requirements.txt"
+        ],
+        "shell": "uv pip sync --python .venv/bin/python requirements.txt",
+        "purpose": "Install the exact dependency versions used for the recorded run."
+      },
+      {
+        "cwd": "reproduce-flashdrive-remotessd",
+        "argv": [
+          ".venv/bin/python",
+          "-u",
+          "benchmark.py",
+          "fresh-run.json"
+        ],
+        "shell": ".venv/bin/python -u benchmark.py fresh-run.json",
+        "purpose": "Run the benchmark on your accounts. Writes a new raw JSON record."
+      },
+      {
+        "cwd": "reproduce-flashdrive-remotessd",
+        "argv": [
+          ".venv/bin/python",
+          "audit.py",
+          "summarize",
+          "fresh-run.json"
+        ],
+        "shell": ".venv/bin/python audit.py summarize fresh-run.json",
+        "purpose": "Validate the fresh run and print directly comparable statistics as JSON."
+      }
+    ]
+  },
+  "integrity": {
+    "algorithm": "SHA-256",
+    "recorded_run_canonical_sha256": "2e7c9197402826dc522834fc389d52244e121a8bc09afbd3d1660fbfa500339b",
+    "recorded_run_canonical_encoding": "UTF-8 bytes of Python json.dumps(recorded_run, sort_keys=True, separators=(\",\", \":\"), ensure_ascii=True, allow_nan=False), without a trailing newline.",
+    "original_raw_export_sha256": "82aafe2423e652fd77c9f1def6ebc5a6d1513c919db3920eacd7641edb40c20e",
+    "original_raw_export_name": "flashdrive-vs-remotessd-samples.json"
+  },
+  "recorded_summary": {
+    "raw_samples": 462,
+    "matched_pairs": 231,
+    "operations": {
+      "upload_4kib": {
+        "label": "Upload a 4 KiB file",
+        "services": {
+          "FlashDrive": {
+            "samples": 24,
+            "median_elapsed_ms": 7329.0431,
+            "p95_elapsed_ms": 8357.87577
+          },
+          "RemoteSSD": {
+            "samples": 24,
+            "median_elapsed_ms": 208.2438,
+            "p95_elapsed_ms": 538.90238
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 35.19453208,
+        "lower_median_service": "RemoteSSD"
+      },
+      "download_4kib": {
+        "label": "Download a 4 KiB file",
+        "services": {
+          "FlashDrive": {
+            "samples": 24,
+            "median_elapsed_ms": 1033.437,
+            "p95_elapsed_ms": 1424.23089
+          },
+          "RemoteSSD": {
+            "samples": 24,
+            "median_elapsed_ms": 120.9592,
+            "p95_elapsed_ms": 235.76796
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 8.5436825,
+        "lower_median_service": "RemoteSSD"
+      },
+      "list_24_files": {
+        "label": "List a folder with 24 files",
+        "services": {
+          "FlashDrive": {
+            "samples": 24,
+            "median_elapsed_ms": 791.03085,
+            "p95_elapsed_ms": 911.70623
+          },
+          "RemoteSSD": {
+            "samples": 24,
+            "median_elapsed_ms": 61.13815,
+            "p95_elapsed_ms": 115.44747
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 12.93841652,
+        "lower_median_service": "RemoteSSD"
+      },
+      "range_4kib_from_16mib": {
+        "label": "Read a 4 KiB range from a 16 MiB file",
+        "services": {
+          "FlashDrive": {
+            "samples": 24,
+            "median_elapsed_ms": 1016.606,
+            "p95_elapsed_ms": 1224.89862
+          },
+          "RemoteSSD": {
+            "samples": 24,
+            "median_elapsed_ms": 261.01915,
+            "p95_elapsed_ms": 518.70102
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 3.89475638,
+        "lower_median_service": "RemoteSSD"
+      },
+      "upload_16mib": {
+        "label": "Upload a 16 MiB file",
+        "services": {
+          "FlashDrive": {
+            "samples": 5,
+            "median_elapsed_ms": 47699.749,
+            "p95_elapsed_ms": null,
+            "mib_per_second_at_median": 0.33543153
+          },
+          "RemoteSSD": {
+            "samples": 5,
+            "median_elapsed_ms": 7961.2388,
+            "p95_elapsed_ms": null,
+            "mib_per_second_at_median": 2.00973748
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 5.99149833,
+        "lower_median_service": "RemoteSSD"
+      },
+      "download_16mib": {
+        "label": "Download a 16 MiB file",
+        "services": {
+          "FlashDrive": {
+            "samples": 5,
+            "median_elapsed_ms": 2731.4104,
+            "p95_elapsed_ms": null,
+            "mib_per_second_at_median": 5.85777956
+          },
+          "RemoteSSD": {
+            "samples": 5,
+            "median_elapsed_ms": 1895.4668,
+            "p95_elapsed_ms": null,
+            "mib_per_second_at_median": 8.44119243
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 1.44102255,
+        "lower_median_service": "RemoteSSD"
+      },
+      "parallel_download_batch": {
+        "label": "Download 24 files with 8 workers",
+        "services": {
+          "FlashDrive": {
+            "samples": 5,
+            "median_elapsed_ms": 3872.4464,
+            "p95_elapsed_ms": null,
+            "files_per_second_at_median": 6.19763259
+          },
+          "RemoteSSD": {
+            "samples": 5,
+            "median_elapsed_ms": 704.7018,
+            "p95_elapsed_ms": null,
+            "files_per_second_at_median": 34.05695856
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 5.49515611,
+        "lower_median_service": "RemoteSSD"
+      },
+      "parallel_download_file": {
+        "label": "Per-file download latency within 8-worker batches",
+        "services": {
+          "FlashDrive": {
+            "samples": 120,
+            "median_elapsed_ms": 1057.48805,
+            "p95_elapsed_ms": 1627.07751
+          },
+          "RemoteSSD": {
+            "samples": 120,
+            "median_elapsed_ms": 186.06975,
+            "p95_elapsed_ms": 574.34353
+          }
+        },
+        "flashdrive_median_divided_by_remotessd_median": 5.68328839,
+        "lower_median_service": "RemoteSSD"
+      }
+    }
+  },
+  "recorded_run": {
+    "started_at": "2026-12-03T21:50:57.735527-08:00",
+    "machine": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "python": "3.13.14",
+    "sdk_versions": {
+      "flashdrive": "1.1.3",
+      "remotessd": "0.2.3"
+    },
+    "flashdrive_api": "https://api.flashdrive.space",
+    "remotessd_api": "https://app.remotessd.com",
+    "methodology": {
+      "payloads": "Unique synthetic binary files, identical across providers",
+      "ordering": "Paired trials, provider order counterbalanced by alternating within each workload",
+      "connections": "One persistent SDK client per service, warmed before measurement",
+      "transfers": "Public SDK file-to-file upload and download, acknowledged writes",
+      "verification": "SHA-256 after each full download, exact byte comparison for range reads",
+      "parallel": "Eight worker threads, five batches of 24 existing 4 KiB files per service"
+    },
+    "samples": [
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 8623.4226
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 1176.635
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 133.941
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 7340.9694
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 8064.663
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 432.3593
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 133.0054
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 8409.6192
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 7379.8891
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 305.7565
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 94.2841
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 7737.3422
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 7281.7342
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 557.7041
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 79.9705
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 7000.922
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 6928.0263
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 428.043
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 87.213
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 6978.5355
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 7825.635
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 365.6102
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 157.8949
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 7930.7264
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 7580.3226
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 258.5927
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 105.6986
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 7444.3515
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 7350.0162
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 296.76
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 91.3694
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 6775.0754
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 7269.235
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 285.0212
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 95.3174
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 6843.8414
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 7317.1168
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 322.7977
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 131.3847
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 6868.1986
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 8003.7952
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 418.147
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 105.5218
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 6992.9405
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 6995.4476
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 304.3501
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_4kib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 86.8872
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_4kib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 6376.1774
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 275.4485
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 1831.7144
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 957.0013
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 143.6102
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 221.1936
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 999.3865
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 1124.6004
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 121.6173
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 120.3011
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 881.0097
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 1158.3701
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 238.3399
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 147.519
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 1021.3468
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 1141.438
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 114.9849
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 193.5435
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 1125.8149
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 969.3411
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 180.3204
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 146.963
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 1094.9956
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 1196.9376
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 104.3122
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 116.0777
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 1356.028
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 1436.2667
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 184.6759
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 102.3101
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 978.759
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1087.4078
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 97.5772
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 109.9436
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 884.4457
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 947.2473
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 105.161
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 111.8058
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 863.8684
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 1061.1982
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 112.721
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 102.1247
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 943.4909
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1038.722
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 100.3294
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 206.5805
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 943.3068
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_4kib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1028.152
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_4kib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 184.3167
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 1,
+        "size_bytes": null,
+        "elapsed_ms": 693.2788,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 1,
+        "size_bytes": null,
+        "elapsed_ms": 106.1953,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 2,
+        "size_bytes": null,
+        "elapsed_ms": 52.7006,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 2,
+        "size_bytes": null,
+        "elapsed_ms": 814.2658,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 3,
+        "size_bytes": null,
+        "elapsed_ms": 653.5237,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 3,
+        "size_bytes": null,
+        "elapsed_ms": 61.1539,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 4,
+        "size_bytes": null,
+        "elapsed_ms": 49.7474,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 4,
+        "size_bytes": null,
+        "elapsed_ms": 771.753,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 5,
+        "size_bytes": null,
+        "elapsed_ms": 784.4015,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 5,
+        "size_bytes": null,
+        "elapsed_ms": 84.4007,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 6,
+        "size_bytes": null,
+        "elapsed_ms": 119.426,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 6,
+        "size_bytes": null,
+        "elapsed_ms": 862.0318,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 7,
+        "size_bytes": null,
+        "elapsed_ms": 790.7254,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 7,
+        "size_bytes": null,
+        "elapsed_ms": 52.0821,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 8,
+        "size_bytes": null,
+        "elapsed_ms": 65.0636,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 8,
+        "size_bytes": null,
+        "elapsed_ms": 791.3363,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 9,
+        "size_bytes": null,
+        "elapsed_ms": 667.2022,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 9,
+        "size_bytes": null,
+        "elapsed_ms": 50.9408,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 10,
+        "size_bytes": null,
+        "elapsed_ms": 46.6581,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 10,
+        "size_bytes": null,
+        "elapsed_ms": 808.6173,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 11,
+        "size_bytes": null,
+        "elapsed_ms": 756.9006,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 11,
+        "size_bytes": null,
+        "elapsed_ms": 55.6159,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 12,
+        "size_bytes": null,
+        "elapsed_ms": 53.0658,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 12,
+        "size_bytes": null,
+        "elapsed_ms": 836.2807,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 13,
+        "size_bytes": null,
+        "elapsed_ms": 920.4723,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 13,
+        "size_bytes": null,
+        "elapsed_ms": 56.6717,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 14,
+        "size_bytes": null,
+        "elapsed_ms": 50.6835,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 14,
+        "size_bytes": null,
+        "elapsed_ms": 939.031,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 15,
+        "size_bytes": null,
+        "elapsed_ms": 714.7835,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 15,
+        "size_bytes": null,
+        "elapsed_ms": 68.5703,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 16,
+        "size_bytes": null,
+        "elapsed_ms": 55.6128,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 16,
+        "size_bytes": null,
+        "elapsed_ms": 772.5578,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 17,
+        "size_bytes": null,
+        "elapsed_ms": 840.5114,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 17,
+        "size_bytes": null,
+        "elapsed_ms": 62.1863,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 18,
+        "size_bytes": null,
+        "elapsed_ms": 108.2829,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 18,
+        "size_bytes": null,
+        "elapsed_ms": 855.4661,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 19,
+        "size_bytes": null,
+        "elapsed_ms": 715.8157,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 19,
+        "size_bytes": null,
+        "elapsed_ms": 69.1226,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 20,
+        "size_bytes": null,
+        "elapsed_ms": 51.8643,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 20,
+        "size_bytes": null,
+        "elapsed_ms": 798.9431,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 21,
+        "size_bytes": null,
+        "elapsed_ms": 821.6885,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 21,
+        "size_bytes": null,
+        "elapsed_ms": 63.0055,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 22,
+        "size_bytes": null,
+        "elapsed_ms": 66.1144,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 22,
+        "size_bytes": null,
+        "elapsed_ms": 754.4778,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 23,
+        "size_bytes": null,
+        "elapsed_ms": 644.579,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 23,
+        "size_bytes": null,
+        "elapsed_ms": 116.7118,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "list_24_files",
+        "trial": 24,
+        "size_bytes": null,
+        "elapsed_ms": 61.1224,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "list_24_files",
+        "trial": 24,
+        "size_bytes": null,
+        "elapsed_ms": 855.6647,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_16mib",
+        "trial": 1,
+        "size_bytes": 16777216,
+        "elapsed_ms": 46831.2961
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_16mib",
+        "trial": 1,
+        "size_bytes": 16777216,
+        "elapsed_ms": 8325.0268
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_16mib",
+        "trial": 2,
+        "size_bytes": 16777216,
+        "elapsed_ms": 7409.3804
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_16mib",
+        "trial": 2,
+        "size_bytes": 16777216,
+        "elapsed_ms": 47699.749
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_16mib",
+        "trial": 3,
+        "size_bytes": 16777216,
+        "elapsed_ms": 20454.5705
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_16mib",
+        "trial": 3,
+        "size_bytes": 16777216,
+        "elapsed_ms": 7961.2388
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_16mib",
+        "trial": 4,
+        "size_bytes": 16777216,
+        "elapsed_ms": 7211.5713
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_16mib",
+        "trial": 4,
+        "size_bytes": 16777216,
+        "elapsed_ms": 49570.4608
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "upload_16mib",
+        "trial": 5,
+        "size_bytes": 16777216,
+        "elapsed_ms": 51944.936
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "upload_16mib",
+        "trial": 5,
+        "size_bytes": 16777216,
+        "elapsed_ms": 8324.1907
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_16mib",
+        "trial": 1,
+        "size_bytes": 16777216,
+        "elapsed_ms": 1895.4668
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_16mib",
+        "trial": 1,
+        "size_bytes": 16777216,
+        "elapsed_ms": 3871.1433
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_16mib",
+        "trial": 2,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2823.5485
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_16mib",
+        "trial": 2,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2215.6135
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_16mib",
+        "trial": 3,
+        "size_bytes": 16777216,
+        "elapsed_ms": 1840.5097
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_16mib",
+        "trial": 3,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2731.4104
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_16mib",
+        "trial": 4,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2349.5064
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_16mib",
+        "trial": 4,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2237.511
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "download_16mib",
+        "trial": 5,
+        "size_bytes": 16777216,
+        "elapsed_ms": 1622.1394
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "download_16mib",
+        "trial": 5,
+        "size_bytes": 16777216,
+        "elapsed_ms": 2421.7224
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 212.9597,
+        "offset": 11664
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 844.7868,
+        "offset": 11664
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 951.3612,
+        "offset": 247552
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 186.978,
+        "offset": 247552
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 427.421,
+        "offset": 483440
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 844.9678,
+        "offset": 483440
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 1058.2046,
+        "offset": 719328
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 525.4337,
+        "offset": 719328
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 251.6918,
+        "offset": 955216
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 949.4867,
+        "offset": 955216
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 1029.6155,
+        "offset": 1191104
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 282.8904,
+        "offset": 1191104
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 205.3087,
+        "offset": 1426992
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 882.5616,
+        "offset": 1426992
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 1037.5196,
+        "offset": 1662880
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 214.352,
+        "offset": 1662880
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 269.0192,
+        "offset": 1898768
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 834.2172,
+        "offset": 1898768
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 966.0886,
+        "offset": 2134656
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 244.7626,
+        "offset": 2134656
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 266.8107,
+        "offset": 2370544
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 943.756,
+        "offset": 2370544
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 1160.7481,
+        "offset": 2606432
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 221.3962,
+        "offset": 2606432
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 291.0733,
+        "offset": 2842320
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 872.9336,
+        "offset": 2842320
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 1217.183,
+        "offset": 3078208
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 236.2297,
+        "offset": 3078208
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 292.3123,
+        "offset": 3314096
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 896.5785,
+        "offset": 3314096
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1052.4469,
+        "offset": 3549984
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 481.0189,
+        "offset": 3549984
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 202.4616,
+        "offset": 3785872
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1032.9975,
+        "offset": 3785872
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 1047.9854,
+        "offset": 4021760
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 376.8925,
+        "offset": 4021760
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 213.8859,
+        "offset": 4257648
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1041.7841,
+        "offset": 4257648
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 1226.2602,
+        "offset": 4493536
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 283.5362,
+        "offset": 4493536
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 525.3508,
+        "offset": 4729424
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 1066.1967,
+        "offset": 4729424
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1298.5864,
+        "offset": 4965312
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 255.2276,
+        "offset": 4965312
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 353.2618,
+        "offset": 5201200
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 808.1013,
+        "offset": 5201200
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "range_4kib_from_16mib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1003.5965,
+        "offset": 5437088
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "range_4kib_from_16mib",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 190.4641,
+        "offset": 5437088
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_batch",
+        "trial": 1,
+        "size_bytes": 98304,
+        "elapsed_ms": 4271.5289,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 934.5811,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 1637.5263,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 1638.6213,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 1360.2237,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 1426.7646,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 1646.1665,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 1029.4217,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 1351.821,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 1434.3583,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 1568.3768,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 1258.5703,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 1184.6576,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 1629.9087,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 1418.0402,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 1475.4675,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1404.3893,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1100.6978,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 1110.1441,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1227.5348,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 992.9808,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 1153.2022,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1156.6723,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 1149.7856,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1154.1189,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_batch",
+        "trial": 1,
+        "size_bytes": 98304,
+        "elapsed_ms": 585.8818,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 190.1018,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 251.3941,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 367.2536,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 258.4383,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 276.7352,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 291.7262,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 267.495,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 265.4747,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 158.3607,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 101.0065,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 147.9115,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 139.9491,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 141.0072,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 141.3125,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 105.2939,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 112.5456,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 153.0036,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 138.5487,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 96.976,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 136.9881,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 137.1396,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 134.4628,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 153.9512,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 122.6111,
+        "batch": 1,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_batch",
+        "trial": 2,
+        "size_bytes": 98304,
+        "elapsed_ms": 783.8534,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 184.843,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 241.6342,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 194.6772,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 187.9784,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 183.4445,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 208.5535,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 197.1946,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 209.727,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 102.7887,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 280.4537,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 121.3077,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 133.0179,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 107.0707,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 114.521,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 343.623,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 108.9971,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 109.1956,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 125.2939,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 142.2808,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 153.7528,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 99.4719,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 431.2347,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 251.0158,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 126.6376,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_batch",
+        "trial": 2,
+        "size_bytes": 98304,
+        "elapsed_ms": 3648.6219,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 917.7882,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 997.3947,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 1011.4981,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 959.8841,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 994.5148,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 981.152,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 994.206,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 915.6668,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 844.4889,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 1348.4275,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 866.8566,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 982.053,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 969.3737,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 968.2912,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 966.031,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1254.776,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1115.7818,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 1094.0896,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1572.5627,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 1681.301,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 912.1704,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1571.1031,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 1305.8777,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1367.484,
+        "batch": 2,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_batch",
+        "trial": 3,
+        "size_bytes": 98304,
+        "elapsed_ms": 3576.6202,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 937.2558,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 938.3518,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 1229.8783,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 1000.7059,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 935.5787,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 994.7819,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 934.9996,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 935.9225,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 899.1133,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 894.3193,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 950.7137,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 945.2012,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 943.6298,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 887.6758,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 824.2064,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1276.5097,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1272.0322,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 1334.6795,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1251.9508,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 1166.8562,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 1197.1015,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1322.533,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 1249.9493,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1068.0925,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_batch",
+        "trial": 3,
+        "size_bytes": 98304,
+        "elapsed_ms": 689.9346,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 237.9748,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 242.2926,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 241.8736,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 200.3254,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 296.4473,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 243.781,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 236.3877,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 242.3277,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 139.3886,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 151.7758,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 116.6945,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 268.1872,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 152.5757,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 145.0965,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 132.526,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 216.641,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 172.1328,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 255.494,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 200.7318,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 187.7568,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 195.7644,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 182.4331,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 177.1052,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 139.2168,
+        "batch": 3,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_batch",
+        "trial": 4,
+        "size_bytes": 98304,
+        "elapsed_ms": 1009.4582,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 185.5605,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 159.1208,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 136.2629,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 134.0953,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 131.6651,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 146.0624,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 131.3339,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 161.8523,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 600.2328,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 728.7901,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 594.4596,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 594.625,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 584.416,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 573.8134,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 567.189,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 677.4566,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 216.6233,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 195.7786,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 195.0168,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 189.8658,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 193.2258,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 177.9355,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 144.3343,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 112.7422,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_batch",
+        "trial": 4,
+        "size_bytes": 98304,
+        "elapsed_ms": 4046.1218,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 919.1581,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 1270.4585,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 1755.1025,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 1270.3747,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 997.7538,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 1269.6705,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 1273.5536,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 992.4867,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 870.2971,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 954.3132,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 853.9139,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 1039.245,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 1211.479,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 1033.2527,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 1031.3526,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 1075.78,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1044.6648,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 979.1715,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1046.8836,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 843.7073,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 962.1176,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 841.8973,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 1137.8522,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1212.7883,
+        "batch": 4,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_batch",
+        "trial": 5,
+        "size_bytes": 98304,
+        "elapsed_ms": 3872.4464,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 863.7783,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 1574.0461,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 883.6344,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 890.2293,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 883.1493,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 1071.6981,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 862.119,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 1300.8402,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 843.5378,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 1027.5812,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 832.9465,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 1017.1039,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 984.452,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 811.9456,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 942.207,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 955.176,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 1231.2242,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 1161.3303,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 1276.3585,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 1267.5756,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 1258.9747,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 1254.0169,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 1626.9285,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "FlashDrive",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 1196.1565,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_batch",
+        "trial": 5,
+        "size_bytes": 98304,
+        "elapsed_ms": 704.7018,
+        "workers": 8,
+        "files": 24
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 1,
+        "size_bytes": 4096,
+        "elapsed_ms": 329.6,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 2,
+        "size_bytes": 4096,
+        "elapsed_ms": 222.4311,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 3,
+        "size_bytes": 4096,
+        "elapsed_ms": 224.5213,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 4,
+        "size_bytes": 4096,
+        "elapsed_ms": 197.772,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 5,
+        "size_bytes": 4096,
+        "elapsed_ms": 188.2577,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 6,
+        "size_bytes": 4096,
+        "elapsed_ms": 221.6348,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 7,
+        "size_bytes": 4096,
+        "elapsed_ms": 328.8236,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 8,
+        "size_bytes": 4096,
+        "elapsed_ms": 330.6305,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 9,
+        "size_bytes": 4096,
+        "elapsed_ms": 201.2252,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 10,
+        "size_bytes": 4096,
+        "elapsed_ms": 194.8088,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 11,
+        "size_bytes": 4096,
+        "elapsed_ms": 162.0326,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 12,
+        "size_bytes": 4096,
+        "elapsed_ms": 195.4855,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 13,
+        "size_bytes": 4096,
+        "elapsed_ms": 186.579,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 14,
+        "size_bytes": 4096,
+        "elapsed_ms": 145.8117,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 15,
+        "size_bytes": 4096,
+        "elapsed_ms": 175.0029,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 16,
+        "size_bytes": 4096,
+        "elapsed_ms": 131.4183,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 17,
+        "size_bytes": 4096,
+        "elapsed_ms": 144.5119,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 18,
+        "size_bytes": 4096,
+        "elapsed_ms": 161.1446,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 19,
+        "size_bytes": 4096,
+        "elapsed_ms": 270.5764,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 20,
+        "size_bytes": 4096,
+        "elapsed_ms": 124.2376,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 21,
+        "size_bytes": 4096,
+        "elapsed_ms": 115.1047,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 22,
+        "size_bytes": 4096,
+        "elapsed_ms": 216.0158,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 23,
+        "size_bytes": 4096,
+        "elapsed_ms": 155.9393,
+        "batch": 5,
+        "workers": 8
+      },
+      {
+        "service": "RemoteSSD",
+        "operation": "parallel_download_file",
+        "trial": 24,
+        "size_bytes": 4096,
+        "elapsed_ms": 197.1348,
+        "batch": 5,
+        "workers": 8
+      }
+    ],
+    "cleanup": {
+      "FlashDrive": "test folder removed and absence verified",
+      "RemoteSSD": "test folder removed and absence verified"
+    },
+    "finished_at": "2026-12-03T22:00:47.116612-08:00"
+  },
+  "embedded_files": {
+    "audit.py": {
+      "encoding": "UTF-8",
+      "sha256": "c779ba05b9dc2aaf1457d1780369d806a87d29a820543348665cca3c19c8aad3",
+      "text": "\"\"\"Verify the archived run or compute equivalent statistics for a fresh run.\"\"\"\n\nimport argparse\nfrom collections import defaultdict\nfrom hashlib import sha256\nimport json\nfrom math import isfinite\nfrom pathlib import Path\nfrom statistics import median, quantiles\n\nSCHEMA_ID = \"flashdrive-remotessd-sdk-benchmark\"\nSCHEMA_VERSION = 1\nSERVICES = (\"FlashDrive\", \"RemoteSSD\")\nMIB = 1024**2\nWORKLOADS = {\n    \"upload_4kib\": (\"Upload a 4 KiB file\", 24, 4096),\n    \"download_4kib\": (\"Download a 4 KiB file\", 24, 4096),\n    \"list_24_files\": (\"List a folder with 24 files\", 24, None),\n    \"range_4kib_from_16mib\": (\"Read a 4 KiB range from a 16 MiB file\", 24, 4096),\n    \"upload_16mib\": (\"Upload a 16 MiB file\", 5, 16 * MIB),\n    \"download_16mib\": (\"Download a 16 MiB file\", 5, 16 * MIB),\n    \"parallel_download_batch\": (\"Download 24 files with 8 workers\", 5, 24 * 4096),\n    \"parallel_download_file\": (\"Per-file download latency within 8-worker batches\", 120, 4096),\n}\nEMBEDDED_FILES = {\"audit.py\", \"benchmark.py\", \"requirements.txt\"}\n\n\ndef require(condition, message):\n    if not condition:\n        raise ValueError(message)\n\n\ndef run_digest(run):\n    \"\"\"Hash the run encoded as compact, sorted-key, ASCII-escaped JSON.\"\"\"\n    canonical = json.dumps(run, sort_keys=True, separators=(\",\", \":\"), ensure_ascii=True,\n                           allow_nan=False)\n    return sha256(canonical.encode(\"utf-8\")).hexdigest()\n\n\ndef summarize(run):\n    require(\"error\" not in run, f\"Run reported an error: {run.get('error')}\")\n    require(run[\"cleanup\"] == dict.fromkeys(SERVICES, \"test folder removed and absence verified\"),\n            \"Cleanup was not verified for both services\")\n    pairs = defaultdict(set)\n    times = defaultdict(list)\n\n    for sample in run[\"samples\"]:\n        service, operation = sample[\"service\"], sample[\"operation\"]\n        require(service in SERVICES and operation in WORKLOADS,\n                f\"Unexpected sample identifiers: {service}, {operation}\")\n        _, count, size = WORKLOADS[operation]\n        duration = sample[\"elapsed_ms\"]\n        require(isfinite(duration) and duration > 0, f\"Invalid latency in {operation}\")\n        require(sample[\"size_bytes\"] == size, f\"Unexpected payload size in {operation}\")\n\n        trial, batch = sample[\"trial\"], sample.get(\"batch\")\n        if operation == \"parallel_download_file\":\n            require(batch in range(1, 6) and trial in range(1, 25),\n                    \"Invalid parallel per-file trial\")\n        else:\n            require(batch is None and trial in range(1, count + 1),\n                    f\"Invalid trial in {operation}\")\n        if operation == \"list_24_files\":\n            require(sample.get(\"files\") == 24, \"Unexpected folder size\")\n        if operation.startswith(\"parallel_\"):\n            require(sample.get(\"workers\") == 8, \"Unexpected worker count\")\n        if operation == \"parallel_download_batch\":\n            require(sample.get(\"files\") == 24, \"Unexpected download batch size\")\n        if operation == \"range_4kib_from_16mib\":\n            require(sample.get(\"offset\") == ((trial - 1) * 14743 + 729) * 16,\n                    \"Unexpected range offset\")\n\n        pair = pairs[operation, trial, batch]\n        require(service not in pair, f\"Duplicate sample: {service}, {operation}, {trial}\")\n        pair.add(service)\n        times[operation, service].append(duration)\n\n    require(all(members == set(SERVICES) for members in pairs.values()),\n            \"One or more matched trials lack a service\")\n    operations = {}\n    for operation, (label, count, size) in WORKLOADS.items():\n        service_stats = {}\n        for service in SERVICES:\n            durations = times[operation, service]\n            require(len(durations) == count, f\"Unexpected trial count for {service} {operation}\")\n            p50 = median(durations)\n            p95 = quantiles(durations, n=100, method=\"inclusive\")[94] if count >= 20 else None\n            stats = {\n                \"samples\": count,\n                \"median_elapsed_ms\": round(p50, 5),\n                \"p95_elapsed_ms\": round(p95, 5) if p95 is not None else None,\n            }\n            if operation in (\"upload_16mib\", \"download_16mib\"):\n                stats[\"mib_per_second_at_median\"] = round((size / MIB) / (p50 / 1000), 8)\n            if operation == \"parallel_download_batch\":\n                stats[\"files_per_second_at_median\"] = round(24 / (p50 / 1000), 8)\n            service_stats[service] = stats\n        flash, remote = (median(times[operation, service]) for service in SERVICES)\n        medians = dict(zip(SERVICES, (flash, remote)))\n        operations[operation] = {\n            \"label\": label,\n            \"services\": service_stats,\n            \"flashdrive_median_divided_by_remotessd_median\": round(flash / remote, 8),\n            \"lower_median_service\": min(medians, key=medians.get) if flash != remote else \"tie\",\n        }\n    return {\n        \"raw_samples\": len(run[\"samples\"]),\n        \"matched_pairs\": len(pairs),\n        \"operations\": operations,\n    }\n\n\ndef verify(package):\n    require(package[\"schema_id\"] == SCHEMA_ID and package[\"schema_version\"] == SCHEMA_VERSION,\n            \"Unsupported package format\")\n    require(set(package[\"embedded_files\"]) == EMBEDDED_FILES, \"Unexpected embedded files\")\n    for name, record in package[\"embedded_files\"].items():\n        digest = sha256(record[\"text\"].encode(\"utf-8\")).hexdigest()\n        require(digest == record[\"sha256\"], f\"SHA-256 mismatch for {name}\")\n    run = package[\"recorded_run\"]\n    require(run_digest(run) == package[\"integrity\"][\"recorded_run_canonical_sha256\"],\n            \"Recorded run SHA-256 mismatch\")\n    summary = summarize(run)\n    require(summary == package[\"recorded_summary\"], \"Summary differs from computed statistics\")\n    return summary\n\n\ndef main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\"action\", choices=(\"verify\", \"summarize\"))\n    parser.add_argument(\"json_file\", type=Path)\n    args = parser.parse_args()\n    try:\n        payload = json.loads(args.json_file.read_text(encoding=\"utf-8\"))\n        result = verify(payload) if args.action == \"verify\" else summarize(payload)\n    except (KeyError, OSError, TypeError, ValueError) as exc:\n        parser.exit(1, f\"Validation failed: {exc}\\n\")\n    print(json.dumps(result, indent=2, allow_nan=False))\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    "benchmark.py": {
+      "encoding": "UTF-8",
+      "sha256": "20b2f564d6dd549fe064bf143bb758024c6019b47fe512de3627803c1402fecb",
+      "text": "from concurrent.futures import ThreadPoolExecutor\nfrom datetime import datetime\nfrom getpass import getpass\nfrom hashlib import file_digest\nfrom importlib.metadata import version\nfrom pathlib import Path\nfrom secrets import token_hex\nfrom tempfile import TemporaryDirectory\nfrom time import perf_counter\nimport json\nimport os\nimport platform\nimport random\nimport sys\n\nfrom flashdrive import Flashdrive\nfrom remotessd import Drive, NotFound\n\n\nclass Remote:\n    name = \"RemoteSSD\"\n\n    def __init__(self, key, folder_name):\n        self.client = Drive(key=key, url=\"https://app.remotessd.com\", timeout=30)\n        self.folder = \"/\" + folder_name\n        self.created = False\n\n    def setup(self):\n        self.client.mkdir(self.folder)\n        self.created = True\n\n    def upload(self, source):\n        path = self.folder + \"/\" + source.name\n        entry = self.client.upload(source, path)\n        if entry.size != source.stat().st_size:\n            raise ValueError(\"Upload reported an unexpected size\")\n        return path\n\n    def download(self, ref, dest):\n        self.client.download(ref, dest)\n\n    def read_range(self, ref, offset, length):\n        return self.client.read(ref, offset=offset, length=length)\n\n    def list_names(self):\n        return {item.name for item in self.client.list(self.folder)}\n\n    def cleanup(self):\n        self.client.delete(self.folder, recursive=True)\n        try:\n            self.client.stat(self.folder)\n        except NotFound:\n            return\n        raise RuntimeError(\"Test folder still visible\")\n\n\nclass Flash:\n    name = \"FlashDrive\"\n\n    def __init__(self, key, folder_name):\n        self.client = Flashdrive(api_key=key, base_url=\"https://api.flashdrive.space\",\n                                 version_warnings=False)\n        self.folder_name = folder_name\n        self.created = False\n\n    def setup(self):\n        self.drive = self.client.drives.get_default(timeout=30).default_drive_id\n        self.folder = self.client.folders.create(self.folder_name, drive_id=self.drive).id\n        self.created = True\n\n    def upload(self, source):\n        result = self.client.upload(source, drive_id=self.drive, folder_id=self.folder,\n                                    wait=True, timeout=60, processing_timeout=60,\n                                    concurrency=1)\n        receipt, = result.files\n        if not receipt.document_id:\n            raise ValueError(f\"Upload missing file ID, status {receipt.status}\")\n        return receipt.document_id\n\n    def download(self, ref, dest):\n        self.client.files.download(ref, dest, drive_id=self.drive, timeout=30)\n\n    def read_range(self, ref, offset, length):\n        return self.client.files.read_bytes(ref, offset, length, drive_id=self.drive, timeout=30)\n\n    def list_names(self):\n        cursor = None\n        names = set()\n        while True:\n            page = self.client.files.list(drive_id=self.drive, folder_id=self.folder,\n                                          limit=100, cursor=cursor, timeout=30)\n            names.update(item.filename for item in page.files)\n            cursor = page.next_cursor\n            if not cursor:\n                return names\n\n    def cleanup(self):\n        self.client.folders.delete(self.folder, recursive=True, drive_id=self.drive,\n                                   wait=True, timeout=120)\n        try:\n            self.client.folders.get(self.folder, drive_id=self.drive, timeout=30)\n        except Exception as exc:\n            if getattr(exc, \"status\", None) == 404:\n                return\n            raise\n        raise RuntimeError(\"Test folder still visible\")\n\n\ndef digest(path):\n    with path.open(\"rb\") as f:\n        return file_digest(f, \"sha256\").digest()\n\n\ndef elapsed(call, *args):\n    started = perf_counter()\n    result = call(*args)\n    return (perf_counter() - started) * 1000, result\n\n\ndef require(condition, message):\n    if not condition:\n        raise RuntimeError(message)\n\n\ndef main():\n    remote_key = getpass(\"RemoteSSD key: \")\n    flash_key = getpass(\"FlashDrive key: \")\n    folder = \"codex-benchmark-\" + token_hex(8)\n    providers = [Flash(flash_key, folder), Remote(remote_key, folder)]\n    rng = random.Random(3926)\n    data = dict(\n        started_at=datetime.now().astimezone().isoformat(),\n        machine=platform.platform(),\n        python=platform.python_version(),\n        sdk_versions={pkg: version(pkg) for pkg in (\"flashdrive\", \"remotessd\")},\n        flashdrive_api=\"https://api.flashdrive.space\",\n        remotessd_api=\"https://app.remotessd.com\",\n        methodology=dict(\n            payloads=\"Unique synthetic binary files, identical across providers\",\n            ordering=\"Paired trials, provider order counterbalanced by alternating within each workload\",\n            connections=\"One persistent SDK client per service, warmed before measurement\",\n            transfers=\"Public SDK file-to-file upload and download, acknowledged writes\",\n            verification=\"SHA-256 after each full download, exact byte comparison for range reads\",\n            parallel=\"Eight worker threads, five batches of 24 existing 4 KiB files per service\",\n        ),\n        samples=[],\n        cleanup={},\n    )\n\n    def record(name, operation, sample, size, ms, **kwargs):\n        data[\"samples\"].append(dict(service=name, operation=operation, trial=sample,\n                                    size_bytes=size, elapsed_ms=round(ms, 4), **kwargs))\n\n    def order(index):\n        return providers if index % 2 == 0 else providers[::-1]\n\n    def assets(directory, prefix, count, size):\n        files = []\n        for i in range(count):\n            path = directory / f\"{prefix}-{i:03d}.bin\"\n            path.write_bytes(rng.randbytes(size))\n            files.append((path, digest(path)))\n        return files\n\n    def verified_download(provider, ref, dest, checksum):\n        duration, _ = elapsed(provider.download, ref, dest)\n        require(digest(dest) == checksum, \"Download SHA-256 mismatch\")\n        dest.unlink()\n        return duration\n\n    def describe(exc):\n        err = str(exc).replace(remote_key, \"[redacted]\").replace(flash_key, \"[redacted]\")\n        suffix = f\"{type(exc).__name__} {getattr(exc, 'status', '')} {getattr(exc, 'code', '')}\"\n        for failure in getattr(exc, \"failures\", {}).values():\n            message = str(failure).replace(remote_key, \"[redacted]\").replace(flash_key, \"[redacted]\")\n            err += f\" / {type(failure).__name__} {getattr(failure, 'status', '')} {message}\"\n        return f\"{suffix} {err}\"[:750]\n\n    try:\n        with TemporaryDirectory(dir=\"work\") as temp:\n            directory = Path(temp)\n            pilot, checksum = assets(directory, \"pilot\", 1, 4096)[0]\n            for p in providers:\n                p.setup()\n                ref = p.upload(pilot)\n                verified_download(p, ref, directory / f\"{p.name}-pilot.out\", checksum)\n                require(p.list_names() == {pilot.name}, f\"{p.name} pilot file is missing\")\n                print(f\"{p.name} warm-up verified\", flush=True)\n            for p in providers:\n                if isinstance(p, Flash):\n                    refs = p.client.files.list(drive_id=p.drive, folder_id=p.folder).files\n                    entry, = [entry for entry in refs if entry.filename == pilot.name]\n                    p.client.documents.delete(entry.document_id, drive_id=p.drive,\n                                              expected_revision=entry.revision)\n                else:\n                    p.client.delete(p.folder + \"/\" + pilot.name)\n\n            small = assets(directory, \"small\", 24, 4096)\n            large = assets(directory, \"large\", 5, 16 * 1024**2)\n            refs = {p.name: {} for p in providers}\n            for size_label, file_set in ((\"4kib\", small), (\"16mib\", large)):\n                for i, (file, _) in enumerate(file_set):\n                    for p in order(i):\n                        duration, ref = elapsed(p.upload, file)\n                        refs[p.name][file] = ref\n                        record(p.name, f\"upload_{size_label}\", i + 1, file.stat().st_size,\n                               duration)\n                    if (i + 1) % (8 if size_label == \"4kib\" else 1) == 0:\n                        print(f\"Finished paired {size_label} uploads {i + 1}/{len(file_set)}\", flush=True)\n                for i, (file, checksum) in enumerate(file_set):\n                    for p in order(i + 1):\n                        dest = directory / f\"{p.name}-{file.name}.out\"\n                        duration = verified_download(p, refs[p.name][file], dest, checksum)\n                        record(p.name, f\"download_{size_label}\", i + 1, file.stat().st_size,\n                               duration)\n                print(f\"Finished paired {size_label} downloads\", flush=True)\n                if size_label == \"4kib\":\n                    expected_names = {f.name for f, _ in small}\n                    for i in range(24):\n                        for p in order(i):\n                            duration, names = elapsed(p.list_names)\n                            require(names == expected_names, f\"{p.name} folder listing mismatch\")\n                            record(p.name, \"list_24_files\", i + 1, None, duration, files=24)\n                    print(\"Finished 24 matched folder listings per service\", flush=True)\n\n            for i in range(24):\n                path, _ = large[i % len(large)]\n                offset = (i * 14743 + 729) * 16\n                with path.open(\"rb\") as f:\n                    f.seek(offset)\n                    expected = f.read(4096)\n                for p in order(i + 1):\n                    duration, result = elapsed(p.read_range, refs[p.name][path], offset, 4096)\n                    require(result == expected and len(result) == 4096, \"Range read mismatch\")\n                    record(p.name, \"range_4kib_from_16mib\", i + 1, 4096, duration, offset=offset)\n            print(\"Finished 24 matched range reads per service\", flush=True)\n\n            with ThreadPoolExecutor(max_workers=8) as pool:\n                for i in range(5):\n                    for p in order(i):\n                        def read_one(item):\n                            file, checksum = item\n                            dest = directory / f\"burst-{p.name}-{file.name}.out\"\n                            return verified_download(p, refs[p.name][file], dest, checksum)\n\n                        duration, per_file = elapsed(lambda: list(pool.map(read_one, small)))\n                        record(p.name, \"parallel_download_batch\", i + 1, 4096 * len(small),\n                               duration, workers=8, files=len(small))\n                        for j, duration in enumerate(per_file):\n                            record(p.name, \"parallel_download_file\", j + 1, 4096,\n                                   duration, batch=i + 1, workers=8)\n                    print(f\"Finished paired eight-worker download batch {i + 1}/5\", flush=True)\n    except Exception as exc:\n        data[\"error\"] = describe(exc)\n        print(\"Benchmark stopped:\", data[\"error\"], flush=True)\n    finally:\n        for p in providers:\n            if p.created:\n                try:\n                    p.cleanup()\n                    data[\"cleanup\"][p.name] = \"test folder removed and absence verified\"\n                    print(f\"{p.name} test folder removed\", flush=True)\n                except Exception as exc:\n                    data[\"cleanup\"][p.name] = dict(folder=folder, error=describe(exc))\n                    print(f\"{p.name} cleanup needs attention for {folder}: {describe(exc)}\", flush=True)\n            p.client.close()\n        data[\"finished_at\"] = datetime.now().astimezone().isoformat()\n        Path(sys.argv[1]).write_text(json.dumps(data, indent=2) + \"\\n\")\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    "requirements.txt": {
+      "encoding": "UTF-8",
+      "sha256": "13be3462f00aacb603719a1f767ebc69aa9d769ac0528857a0d5a54dea33f306",
+      "text": "anyio==4.16.0\ncertifi==2026.11.20\nflashdrive==1.1.3\nh11==0.16.0\nhttpcore==1.0.9\nhttpx==0.29.0\nidna==3.21\npackaging==26.4\npathspec==1.1.1\nremotessd==0.2.3\ntyping-extensions==4.16.0\n"
+    }
+  }
+}

@@ -259,6 +259,7 @@ Every Worker variable, secret and binding, and the environment variables the cli
 - [The mounted folder](docs/mount.md): when a change is safe, when others see it, lock files, options and macOS.
 - [Releases and the desktop app](docs/desktop.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
 - [Benchmarks](docs/benchmarks.md): the Linux mount on everyday developer work, and how to repeat the runs.
+- [remoteSSD and FlashDrive compared](docs/benchmarks/2026-12/README.md): four head-to-head API benchmarks, each designed and run by a different AI agent.
 - [Billing](docs/billing.md): plans, what counts as an operation, and the Stripe setup.
 - [Configuration](docs/configuration.md): Worker variables, secrets and bindings, and client environment variables.
 - [Operations](docs/operations.md): alerts, metrics, backups, restores and abuse handling for whoever runs a deployment.
