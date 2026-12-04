@@ -419,7 +419,7 @@ export async function checkAlerts(env, { send = true } = {}) {
 
 // Retention: deletion records are kept DELETION_RETENTION_DAYS (365), then removed. Expired sign-in links
 // and agent sign-ups are also removed here a day after they expire, so they don't wait for the next request.
-export const DELETION_RETENTION_DAYS = 365;
+const DELETION_RETENTION_DAYS = 365;
 export async function purgeExpired(env, now = Date.now()) {
   const db = env.DB;
   const r = await db.batch([
@@ -449,6 +449,7 @@ const worker = {
       log("error", "uncaught", { where: u.pathname.slice(0, 60), error: String(e && e.stack || e) });
       res = J({ errno: "EIO", error: "internal error" }, 500);
     }
+    if (u.pathname.startsWith("/api/admin/") || u.pathname === "/__stats" || u.pathname === "/_purge") log("warn", "admin_call", { path: u.pathname, method: req.method, status: res.status });
     // Every drive answer is inert content, including refusals made before the drive (see harden in app.js).
     if (u.pathname.startsWith("/d/") && res.status !== 101 && !res.headers.has("content-security-policy")) res = harden(res);
     try { await observe(req, u, res, Date.now() - t0); } catch {}

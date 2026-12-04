@@ -85,7 +85,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 
 `GET /d/<drive>/read?path=/docs/a.txt`
 
-The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. Use that version for a safe write afterward. A separate `stat` could race with another writer.
+The response body is the file's bytes. The response header `x-meta` holds the entry as JSON, with the `version` of exactly these bytes. It has no chunk list, which can be too big for a header; `stat` returns the `chunks`. Use that version for a safe write afterward. A separate `stat` could race with another writer.
 
 Ranges use the standard header `Range: bytes=A-B` (B included), `bytes=A-` or `bytes=-N` (the last N bytes). You can also use `?off=A&len=N`. A range answer is `206` with `Content-Range: bytes A-B/<size>`. If the range starts past the end, the answer is `416`. Big files are streamed chunk by chunk, so any size works. To download a big file fast, ask for several 4 MB ranges at a time, as the CLI does with 4 in flight, and check that `x-meta.version` is the same on every part.
 
@@ -158,6 +158,7 @@ is renamed. Kept versions count toward storage; requests below are metered like 
 | `GET read?path=&vid=` or `read?path=&version=` | The bytes of an old version, like `read` (ranges work). |
 | `POST revert?path=&vid=[&ifVersion=]` | Makes an old version current again, as a new version. Works on a deleted file too. |
 | `POST undelete?path=` | Brings back a deleted file with its last content (`409 EEXIST` if a file is there, `404` if there is nothing to bring back). Missing folders are created. |
+| `POST emptydeleted?path=` | Permanently removes the history of files that are deleted now, at `path` (a file, a folder with everything in it, or `/` for the whole drive), so their bytes stop counting toward storage at once instead of after 30 days. `path` is required. Answers `{"removed", "freed", "more"}`; when `more` is true, call again for the rest. Files that exist keep their history. It can't be undone, and `undelete` no longer finds those files. |
 | `GET deleted?path=<folder>[&limit=]` | Files deleted under the folder in the last 30 days that don't exist now: `{"files": [{"path", "deletedAt", "by", "byName", "size", "vid", "version"}]}`. |
 
 A file that is deleted and brought back, or created again, continues its version numbers. Agent keys
@@ -579,6 +580,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `restore_version` | Makes an old version (by `vid`) current again as a new version; also brings back a deleted file. Optional `expected_version`. |
 | `undelete_file` | Brings back a deleted file with its last content. Fails if a file is there now. |
 | `list_deleted` | Lists files deleted in the last 30 days under a folder. Read-only. |
+| `empty_deleted` | Permanently removes the history of deleted files at a path (or `/` for all), freeing their storage now. Can't be undone. |
 | `clone_repository` | Clones a Git repository into a folder of the drive, on the server (see "clone" above). Waits up to about 50 seconds, then reports the job. |
 | `clone_status` | Reports a clone job, or lists recent ones. Read-only. |
 
@@ -598,6 +600,7 @@ remotessd cat --version 3 /shared/todo.md        # an old version; or --vid V wi
 remotessd revert /shared/todo.md 42              # vid 42's content becomes a new version; --if-unchanged V makes it safe
 remotessd deleted /shared                        # files deleted in the last 30 days under /shared
 remotessd undelete /shared/old.md                # exit 4 if a file is there now, 3 if there is nothing to bring back
+remotessd empty-deleted /shared                  # delete that folder's recently deleted files for good, freeing storage now (/ = whole drive)
 remotessd restore --at 2026-12-01T09:30:00Z      # whole drive back to that time (session key only); prints the --undo command
 remotessd clone https://github.com/owner/repo /src/repo   # server-side clone; waits with progress (--no-wait, --ref, --depth, --token-stdin)
 ```
@@ -655,6 +658,7 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `GET /api/config` | `{"apiUrl","mcpUrl","billing","turnstileSiteKey"}` for the Connect and sign-in screens; `billing` is false when Stripe isn't set up, and checkout and the portal then answer `503 EUNAVAIL`. `turnstileSiteKey` is null when the Turnstile check is off. |
 | `POST /api/auth/request {"email","captcha"?}` | Emails a one-time sign-in link (15 minutes): `{"ok":true,"expiresIn":900}`. `captcha` is a Turnstile token; it is required (and checked) only for an address that has no account yet, when the deployment has Turnstile on: without a passing one the answer is `400 ECAPTCHA`. Refusals: `429 ERATE` (per-address, per-network and hourly sign-up limits, docs/operations.md "Sign-up limits"), `503 EUNAVAIL` when email can't be sent right now or the human check can't run, `503 EBUSY` when the service is momentarily overloaded; each carries `retry_after` (seconds) and `Retry-After`. |
 | `POST /api/watch-ticket` | Any session or agent key. A one-time ticket for opening the change feed, valid 60 seconds: `{"ticket","expires"}`. See [watch](#watch-the-change-feed). |
+| `GET /api/keys[?limit=&offset=]` | Session only. The drive's keys, oldest first, at most 1,000 a page: `{"keys":[...],"next"}`; pass `next` as `offset` for the next page. A revoked or expired key stays listed for a day, then its row is deleted. Only active keys count toward the limit of 1,000. |
 | `POST /api/links {"path"}` | Session only. A download link for one file: `{"url","expires"}`. The URL carries a one-time ticket (`/d/-/read?path=...&dl=1&ticket=...`), not a key: it reads the current version of that one file once, within 5 minutes, while the session that asked for it is still signed in, and answers with `Content-Disposition: attachment`. The ticket works nowhere else (not as a key, not for another file, not twice), is stored only as a hash, and doesn't appear in `GET /api/keys`. Download links from before tickets carried `&key=`; `read?key=` is still accepted for a transition period but is deprecated. |
 | `GET /signin?token=` | The page the emailed sign-in link opens (`LINK_BASE`). It signs in with `POST /api/auth/verify` and lands in the app. |
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |

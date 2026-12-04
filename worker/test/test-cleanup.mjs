@@ -26,6 +26,7 @@ const fake = {
     if (sql.startsWith("SELECT key FROM chunks")) return [];
     throw new Error("unexpected statement: " + sql);
   },
+  dropVersion: RemotessdDrive.prototype.dropVersion,
   billed(d) { this.billedTotal += d; },
   meterOf() { return 0; },
   setMeter() {},

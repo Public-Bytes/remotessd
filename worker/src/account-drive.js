@@ -92,8 +92,10 @@ export function segments(chunks, start, end) {
   for (let i = 0, cs = 0; i < chunks.length && cs < end; cs += chunks[i][1], i++) if (Math.min(end, cs + chunks[i][1]) > Math.max(start, cs)) n++;
   return n;
 }
+const isActive = (k) => !k.revoked && !(k.expires && Date.now() >= k.expires);
+const KEY_KEEP = 24 * 3600 * 1000; // a revoked or expired key stays listed this long, then its row is deleted
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
-  revoked: k.revoked || null, created: k.created, active: !k.revoked && !(k.expires && Date.now() >= k.expires) });
+  revoked: k.revoked || null, created: k.created, active: isActive(k) });
 
 export class AccountDrive extends BaseDrive {
   constructor(ctx, env) {
@@ -222,7 +224,7 @@ export class AccountDrive extends BaseDrive {
     this.mark("alarm");
     this.used.alarms++;
     this.inAlarm = true;
-    try { await super.alarm(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
+    try { await super.alarm(); this.pruneKeys(); } finally { this.settle(); this.flushUsage(); this.inAlarm = false; }
   }
   recountBytes() {
     const n = this.sql.exec("SELECT COALESCE(SUM(size),0) AS n FROM files WHERE kind='f'").toArray()[0].n
@@ -614,8 +616,11 @@ export class AccountDrive extends BaseDrive {
           ops: Math.ceil(this.monthOps), opsLimit: lim.ops, readOpsLimit: this.readLimit(lim), storageBytes: this.bytes, storageLimit: lim.storage, resets: nextMonth(),
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
-      case "keys_list":
-        return { status: 200, keys: [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created).map(publicKey) };
+      case "keys_list": { // oldest first, a page of at most 1000 starting at offset; next is the offset of the following page
+        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created);
+        const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
+        return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
+      }
       case "link_create": { // one-time ticket for one file, valid 5 minutes: a download link the web app opens in a browser
         const now = Date.now(), path = norm(a.path);
         // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
@@ -629,7 +634,8 @@ export class AccountDrive extends BaseDrive {
         const folder = norm(a.folder || "/");
         const ttl = a.ttl == null || a.ttl === "" ? null : Number(a.ttl);
         if (ttl != null && !(ttl >= MIN_TTL && ttl <= MAX_TTL)) return err(400, "EINVAL", `ttl must be from ${MIN_TTL} to ${MAX_TTL} seconds (5 minutes to 12 hours)`);
-        if (this.keys.size >= 1000) return err(400, "EINVAL", "too many keys; revoke some first");
+        this.pruneKeys();
+        if ([...this.keys.values()].filter(isActive).length >= 1000) return err(400, "EINVAL", "too many keys; revoke some first");
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
@@ -650,6 +656,11 @@ export class AccountDrive extends BaseDrive {
     this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created) VALUES(?,?,?,?,?,?,?,?,?)`,
       r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created);
     this.keys.set(r.hash, r); this.keysById.set(r.id, r);
+  }
+  // Deletes the rows of keys that were revoked or expired more than KEY_KEEP ago.
+  pruneKeys() {
+    const cut = Date.now() - (Number(this.env.KEY_KEEP_MS) || KEY_KEEP);
+    for (const r of this.sql.exec("DELETE FROM keys WHERE revoked<? OR expires<? RETURNING id,hash", cut, cut).toArray()) { this.keys.delete(r.hash); this.keysById.delete(r.id); }
   }
   deleteKey(k) {
     this.sql.exec("DELETE FROM keys WHERE id=?", k.id); this.keys.delete(k.hash); this.keysById.delete(k.id);

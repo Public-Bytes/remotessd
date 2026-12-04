@@ -103,6 +103,8 @@ export const drive = {
   versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
   undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
+  // Permanently removes the history of deleted files at path ("/" is the whole drive); repeats until the drive says it is done.
+  emptyDeleted: async (path: string) => { let r; do r = await json<{ removed: number; more?: boolean }>(d("emptydeleted", { path }), { method: "POST" }); while (r.more); },
   deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
   restore: (o: { t: number } | { bookmark: string }) =>
     json<{ bookmark: string; undo: string; how: "recorded" | "approximate" | "bookmark"; at: number | null; exact: boolean }>(d("restore", o), { method: "POST" }),

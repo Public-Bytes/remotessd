@@ -74,6 +74,11 @@ check "versions of a deleted file" 0 $CLI versions $D/hist.txt; expect "tombston
 check "undelete" 0 $CLI undelete $D/hist.txt; expect "undelete brings the content back" '[ "$($CLI cat $D/hist.txt)" = one ]'
 check "deleted after undelete" 0 $CLI deleted $D; expect "file no longer listed" '! grep -q "hist.txt" $T/out'
 check "undelete with nothing to bring back exits 3" 3 $CLI undelete $D/never.txt
+check "rm the file again" 0 $CLI rm $D/hist.txt
+check "empty-deleted without a path exits 2" 2 $CLI empty-deleted
+check "empty-deleted" 0 $CLI empty-deleted $D; expect "empty-deleted reports what it removed" 'grep -q "^removed [1-9][0-9]* saved versions" $T/out'
+check "deleted after empty-deleted" 0 $CLI deleted $D; expect "nothing is listed" '! grep -q "hist.txt" $T/out'
+check "undelete after empty-deleted exits 3" 3 $CLI undelete $D/hist.txt
 check "mv file" 0 $CLI mv $D/new.txt $D/x/renamed.txt
 check "mv missing exits 3" 3 $CLI mv $D/new.txt $D/x/again.txt
 check "mv folder" 0 $CLI mv $D/x $D/z; expect "moved folder content" '$CLI cat $D/z/renamed.txt >/dev/null 2>&1'
@@ -99,6 +104,8 @@ echo w | $CLI put $D/watched.txt > /dev/null; sleep 3
 expect "watch prints a change made elsewhere" 'grep -q "commit $D/watched.txt v1" $T/watch.out'
 check "rm -r test folder" 0 $CLI rm -r $D
 check "watch with a wrong key exits 6" 6 env REMOTESSD_KEY=wrong timeout 20 $CLI watch
+
+check "download of a file over 200 MB in 1 MB chunks" 0 env REMOTESSD_URL=$U REMOTESSD_KEY=$K node "$(dirname "$0")/big-download.mjs"
 
 rm -rf "$T"
 [ $fails -eq 0 ] && echo "ALL PASSED" || { echo "$fails FAILED"; exit 1; }
