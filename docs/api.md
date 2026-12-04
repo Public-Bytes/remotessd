@@ -263,10 +263,13 @@ took about 100 writes, not one per save); a packed `read` is one R2 read; a cold
 
 ### Chunked upload for big files
 
-1. `PUT /d/<drive>/chunk` with up to 4 MB of the file as the body. It returns `{"key": "<drive>/c/<sha256>", "size": N}`. Every chunk except the last must be exactly 4,194,304 bytes. Chunks can go up in parallel, and identical chunks are stored once.
-2. `POST /d/<drive>/commit?path=/big.iso[&ifVersion=V]` with the body `{"size": <total bytes>, "chunks": ["<key1>", "<key2>", ...]}`, in file order. It returns the new entry, and the file appears all at once.
+Cut the file by content so that identical content gives identical chunks in every client (the mount, the CLI, the Python SDK and the web app all do). The algorithm is FastCDC with normalized chunking and a 32-bit gear hash (minimum 256 KB, average 1 MB, maximum 4 MB); the reference code is [`worker/src/cdc.js`](../worker/src/cdc.js), and `scripts/test-cdc-cross-client.mjs` checks that every client cuts the same chunks. Each chunk's key is `<drive>/c/<sha256 of its bytes>`, where `<drive>` is the drive's own name (`GET /api/me` returns it).
 
-The commit doesn't yet check that the listed chunks exist. Only commit keys that a chunk upload returned.
+1. `POST /d/<drive>/commit?path=/big.iso[&ifVersion=V]` with the body `{"size": <total bytes>, "chunks": [["<key1>", <size1>], ["<key2>", <size2>], ...]}`, in file order. If the drive has every chunk, it returns the new entry and the file appears all at once. Otherwise it answers `409` with `{"errno": "EMISSING", "missing": ["<key>", ...]}`.
+2. `PUT /d/<drive>/chunk` with the bytes of each missing chunk (up to 4 MB) as the body. It returns `{"key": ..., "size": N, "stored": true|false}`, and the key must equal the one you listed. Chunks can go up in parallel.
+3. Send the same commit again.
+
+A file edited in the middle has mostly the same chunks as before, so step 2 sends only the chunks around the edit. A file that is already stored sends none.
 
 ### mkdir: create a folder
 
@@ -589,7 +592,7 @@ The tool descriptions tell the model the safe-write retry loop. A conflict answe
 ```
 node cli/remotessd.mjs login --url https://<drive service> --drive main   # paste the key when asked (or pipe it in); saved to ~/.config/remotessd/config.json (0600)
 remotessd ls -l /docs
-remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files go in 4 MB parts, 4 at a time
+remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files are cut into chunks by content and only the chunks the drive lacks go up, 4 at a time
 remotessd cp :/media/video.mp4 ./copy.mp4
 remotessd cat -v /shared/todo.md > todo.md 2> ver   # "version N" on stderr
 remotessd put /shared/todo.md todo.md --if-unchanged "$(cut -d' ' -f2 ver)"   # exit 4: changed since; read again

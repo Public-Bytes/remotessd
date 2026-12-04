@@ -270,7 +270,7 @@ async function run(combo) {
     }
   }
 
-  // ---- upload: small text, an image, and a 9 MB file that goes up in 4 MB parts
+  // ---- upload: small text, an image, and a 9 MB file that goes up as content-defined chunks
   await page.getByTestId("file-input").setInputFiles([
     { name: "hello.txt", mimeType: "text/plain", buffer: Buffer.from(HELLO) },
     { name: "picture.png", mimeType: "image/png", buffer: PNG },

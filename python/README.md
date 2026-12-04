@@ -80,7 +80,7 @@ Use `d.search("invoice")` for a list of keyword hits. [Search limits](https://re
 
 ```python
 d.write("/notes.md", "hello\n")           # create or replace; str, bytes or a binary file object
-d.upload("big.iso", "/isos/big.iso")      # big files go up in 4 MB parts and appear all at once
+d.upload("big.iso", "/isos/big.iso")      # big files are cut into chunks by content, only the chunks the drive lacks go up, and the file appears all at once
 d.mkdir("/a/b/c", parents=True)
 d.move("/a/b", "/a/renamed")              # atomic move or rename
 d.delete("/a", recursive=True)
