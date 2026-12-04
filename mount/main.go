@@ -363,6 +363,34 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 	return nil, nil, lastErr
 }
 
+// listPage is the most entries one list request asks for (the drive's own maximum), so a long folder
+// comes in several answers of bounded size. A drive that doesn't page ignores limit and sends no next.
+const listPage = 10000
+
+// listDir fetches a folder's entries, with the bytes of its small files, following the drive's pages.
+func (a *API) listDir(dir string) ([]*Meta, error) {
+	q := url.Values{"path": {dir}, "data": {"1"}, "limit": {strconv.Itoa(listPage)}}
+	var all []*Meta
+	for {
+		b, _, err := a.call("GET", "list", q, nil)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Entries []*Meta `json:"entries"`
+			Next    string  `json:"next"`
+		}
+		if err := json.Unmarshal(b, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Entries...)
+		if res.Next == "" {
+			return all, nil
+		}
+		q.Set("cursor", res.Next)
+	}
+}
+
 func (a *API) meta(method, op string, q url.Values, body []byte) (*Meta, error) {
 	b, _, err := a.call(method, op, q, body)
 	if err != nil {
@@ -847,17 +875,11 @@ func (f *FS) listing(dir string) (map[string]*Meta, syscall.Errno) {
 func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) {
 	live := f.live.Load()
 	since := f.j.mark()
-	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}, "data": {"1"}}, nil)
+	list, err := f.api.listDir(dir)
 	f.cnt.misc("listFetch", 1)
-	var res struct {
-		Entries []*Meta `json:"entries"`
-	}
-	if err == nil {
-		err = json.Unmarshal(b, &res)
-	}
 	ents := map[string]*Meta{}
 	if err == nil {
-		for _, m := range res.Entries {
+		for _, m := range list {
 			if m.Kind == "f" && m.Data != nil {
 				f.cache.put(contentName(m, 0), m.Data)
 				m.Data = nil

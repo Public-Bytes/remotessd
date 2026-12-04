@@ -74,7 +74,7 @@ A missing or wrong key gets `401 {"errno":"EAUTH"}`. (The MCP server answers a m
 ```
 
 - Entries are the folder's direct children, in path order.
-- With `limit` (1 to 10,000) a long folder comes in pages. `next` is the cursor for the following page, or `null` at the end. Pass it back as `cursor` with the same `path` and `limit`. Without `limit` the whole folder comes back in one answer and there is no `next`. The CLI, the SDK, the web app and the MCP `list_files` tool all use pages.
+- With `limit` (1 to 10,000) a long folder comes in pages. `next` is the cursor for the following page, or `null` at the end. Pass it back as `cursor` with the same `path` and `limit`. Without `limit` the whole folder comes back in one answer and there is no `next`. The CLI, the SDK, the web app, the mount and the MCP `list_files` tool all use pages.
 - With `data=1`, files of 32 KB or less, up to 2 MB per listing, also carry their bytes as base64 in `data`. This lets a client fill its cache with one request (the mount does this). Without it, only symlinks carry `data` (their target).
 - Listing a file returns `400 ENOTDIR`.
 
