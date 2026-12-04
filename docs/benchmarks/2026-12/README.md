@@ -20,7 +20,9 @@ the link and identifier of a private agent run, and the address of a temporary p
 Those fields were replaced, and nothing else changed. Measurements, statistics, caveats, errors and
 methods are exactly as delivered, byte for byte. [redactions.json](redactions.json) lists every changed
 field with the reason and the replacement, and the SHA-256 of each file before and after. The original
-values are not included. The Muse and Codex files needed no changes.
+values are not included. The Muse and Codex files needed no changes. Two files in Grok Bot's run folder,
+`make_bundle.py` and `full-run.log`, had lines changed for the same reasons, and redactions.json lists
+them by line number.
 
 ## The reports
 
@@ -75,10 +77,16 @@ The report has 17 winner rows in `winners`; the table above is a selection. Its 
 - One client location, one run, one evening, one account per service, on a shared VM where other agents
   were active.
 
-This report is summary only for now. The raw CSV file, the chart and the summary file are listed by name
-and SHA-256 in `artifacts` but are not published as separate files. The report does embed all 785 raw
-rows in `raw_rows` and the full source of both scripts, and `verify.mjs` rebuilds the CSV from those rows
-and checks it against the recorded hash.
+Grok Bot's full run is published in [grok-bot/](grok-bot/): the raw CSV with all 785 measurements, the
+chart, the summary file, both scripts (`bench.py` and `analyze.py`), the run log (`full-run.log`) and
+the script that built the report (`make_bundle.py`). `verify.mjs` checks each of them against the hashes
+recorded in the report, checks that the CSV matches the rows embedded in the report, and recomputes the
+report's statistics from the CSV. `make_bundle.py` was edited to remove the developer's name and two
+absolute paths, and `full-run.log` to remove one absolute path; [redactions.json](redactions.json) lists
+the changed lines. Because of those edits, the published `make_bundle.py` is not the exact file that
+produced the report, and two of its lines still name paths on the evaluator's machine
+(`/workspace/bench/`), which were left as delivered. The CSV, chart, summary and both benchmark scripts
+are unchanged.
 
 ### Muse by Meta
 
@@ -155,9 +163,12 @@ node docs/benchmarks/2026-12/verify.mjs
 
 It prints one line per check and exits with an error if any hash does not match. It checks:
 
-- Grok Bot: the SHA-256 of both embedded scripts, and the SHA-256 of the raw CSV rebuilt from
-  `raw_rows` in the same format the script writes. The chart and the summary file are not published, so
-  their hashes cannot be checked.
+- Grok Bot: the SHA-256 of both embedded scripts, and of the published CSV, chart, summary file and
+  scripts against the hashes in `artifacts`. It checks that the CSV is exactly the 785 rows in
+  `raw_rows`, written the way `bench.py` writes them. It recomputes every statistic in `summary_stats`
+  from the CSV the way `analyze.py` does (n, mean, p50, p95, p99, min, max, stdev, and MB/s or ops/s
+  where present) and compares them to the report within 5e-7, because the report rounds to 6 decimals,
+  and to the published summary file within a relative 1e-9. It also checks the folder's `SHA256SUMS`.
 - Muse by Meta: the SHA-256 of the embedded support module and script, over their UTF-8 text.
 - OpenAI Codex: `integrity.recorded_run_canonical_sha256`, using the encoding the file states (Python
   `json.dumps` with sorted keys, compact separators and ASCII escapes), and the SHA-256 of each embedded
@@ -174,8 +185,8 @@ Each report has its own reproduction section. You need your own account and key 
 runs create a scratch folder on each drive and remove it at the end.
 
 - Grok Bot (`reproduction`): create a Python virtual environment, install
-  `flashdrive==1.1.3 remotessd==0.2.3 httpx matplotlib`, save `artifacts.scripts["bench.py"].source` as
-  `bench.py` and `artifacts.scripts["analyze.py"].source` as `analyze.py`, set `FD_KEY` and `RSSD_KEY`
+  `flashdrive==1.1.3 remotessd==0.2.3 httpx matplotlib`, take `bench.py` and `analyze.py` from
+  [grok-bot/](grok-bot/) (or from `artifacts.scripts` in the report), set `FD_KEY` and `RSSD_KEY`
   to your keys, run `python bench.py` (about 13 minutes, or `BENCH_SCALE=smoke` for about 2), then
   `python analyze.py results/raw-<run>.csv`.
 - Muse by Meta (`how_to_reproduce`): on Linux with Python 3.12, install httpx and the flashdrive SDK,
