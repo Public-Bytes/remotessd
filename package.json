@@ -8,7 +8,7 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs && node worker/test/test-code-email.mjs",
+    "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs && node worker/test/test-code-email.mjs && node worker/test/test-scale.mjs",
     "test:desktop": "node desktop/test/update-check.mjs",
     "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help'",
     "test:release": "bash release/test-release.sh",

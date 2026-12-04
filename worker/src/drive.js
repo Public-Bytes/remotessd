@@ -1366,14 +1366,8 @@ export class RemotessdDrive extends DurableObject {
     this.touch(parentOf(from), now);
     if (p !== parentOf(from)) this.touch(p, now);
     let moved = 1;
-    if (src.kind === "d") {
-      const rows = this.q("SELECT path FROM files WHERE path>? AND path<?", from + "/", from + "0");
-      for (const { path } of rows) {
-        const np = to + path.slice(from.length);
-        this.q("UPDATE files SET path=?,parent=? WHERE path=?", np, parentOf(np), path);
-      }
-      moved += rows.length;
-    }
+    // Everything below a folder changes its path and its parent's path in one statement.
+    if (src.kind === "d") moved += this.q("UPDATE files SET path=?||substr(path,?),parent=?||substr(parent,?) WHERE path>? AND path<? RETURNING 1", to, from.length + 1, to, from.length + 1, from + "/", from + "0").length;
     this.emit({ type: "rename", path: from, to, dir: src.kind === "d", c: cid });
     return { status: 200, ok: true, moved, ...this.row(to) };
   }
