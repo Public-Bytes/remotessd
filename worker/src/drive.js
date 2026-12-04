@@ -390,6 +390,7 @@ export class RemotessdDrive extends DurableObject {
       case "chunkstored": this.chunkStored(a.key, a.size, true); return { status: 200 };
       case "stats": this.flushMeter(); return { status: 200, requests: this.requests, cap: this.cap(), ...this.st, sockets: this.ctx.getWebSockets().length, ...this.sqliteUse(),
         versionsInSqlite: this.q("SELECT COUNT(*) AS n FROM vdata").map((r) => r.n)[0], versionBytesInSqlite: this.vpend, packMin: this.packMin, packWait: this.packWait,
+        retention: this.retention, chunkGrace: this.grace,
         versionPackRows: this.q("SELECT COUNT(*) AS n FROM vrefs").map((r) => r.n)[0],
         restorePoints: this.q("SELECT COUNT(*) AS n, MAX(t) AS last FROM pitr")[0], restorePending: { first: this.pitr.first, last: this.pitr.last, busy: this.pitr.busy, error: this.pitr.err || null },
         searchIndexBytesProcessed: this.meterOf("searchIndexBytes"), searchIndexFilesProcessed: this.meterOf("searchIndexFiles"),

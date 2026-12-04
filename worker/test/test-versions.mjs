@@ -370,6 +370,9 @@ if (DEV_KEY && RETENTION_MS && RETENTION_MS <= 600_000) {
   ok((await d(A, "chunk", { k: midChunks[0] })).status === 200, "an old version's chunk is in R2 before cleanup");
   await put(A, "/gc/small.txt", "bye\n"); await d(A, "rm", { path: "/gc/small.txt" }, { method: "POST" });
   const before = (await usage(S)).storageBytes;
+  // The waits below are sized from RETENTION_MS, so it has to be the deployment's VERSION_RETENTION_MS.
+  const ret = (await dk("stats")).j.retention;
+  ok(ret === RETENTION_MS, `the deployment keeps history for RETENTION_MS (${RETENTION_MS} ms)`, { deployment: ret });
   console.log(`waiting ${Math.round(RETENTION_MS / 1000) + 20}s for the retention to pass`);
   await new Promise((res) => setTimeout(res, RETENTION_MS + 20_000));
   r = await dk("cleanup");
