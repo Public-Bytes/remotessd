@@ -10,7 +10,7 @@ export function codeEmail(code) {
     subject: `${code} is your remoteSSD sign-in code`,
     text: `Your remoteSSD sign-in code is ${code}\n\nEnter it on the sign-in page to finish signing in to your drive. It expires in 15 minutes.\n\n${note}\n\nremoteSSD, remotessd.com\n`,
     html: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>Your remoteSSD sign-in code</title>
-<style>@media (prefers-color-scheme:dark){.dk-bg{background:#0e1018!important}.dk-card{background:#161925!important;border-color:#272b3b!important}.dk-ink{color:#f1f2f6!important}.dk-mute{color:#a3a8bb!important}.dk-box{background:#1d2130!important;border-color:#272b3b!important;color:#f1f2f6!important}.dk-rule{border-color:#272b3b!important}}
+<style>@media (prefers-color-scheme:dark){.dk-bg{background:#0b0b0c!important}.dk-card{background:#141415!important;border-color:#2a2a2d!important}.dk-ink{color:#ededed!important}.dk-mute{color:#a1a1a6!important}.dk-box{background:#1c1c1e!important;border-color:#2a2a2d!important;color:#ededed!important}.dk-rule{border-color:#2a2a2d!important}}
 @media (max-width:480px){.pad{padding:24px 20px!important}.dk-box{font-size:30px!important;letter-spacing:8px!important}}</style></head>
 <body class="dk-bg" style="margin:0;padding:0;background:#f6f6f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#15171f">
 <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">Your code is ${code}. It expires in 15 minutes.</div>
