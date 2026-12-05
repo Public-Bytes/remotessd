@@ -24,10 +24,11 @@ export function Members() {
     finally { setWorking(false); }
   };
 
-  const confirmId = new URLSearchParams(location.search).get("confirm");
+  // Kept in state: confirming takes the id out of the address, and the card stays to show the result.
+  const [confirmId, setConfirmId] = useState(new URLSearchParams(location.search).get("confirm"));
   return (
     <div className="page">
-      {confirmId && <ConfirmRequest id={confirmId} onDone={() => { history.replaceState(null, "", "/members"); m.reload(); }} />}
+      {confirmId && <ConfirmRequest id={confirmId} onDone={() => { history.replaceState(null, "", "/members"); m.reload(); }} onClose={() => setConfirmId(null)} />}
       <div className="page-head"><h1>Members</h1>{d && d.plan === "team" && <span className="pill" data-testid="seats">{used} of {d.seats} seats used</span>}</div>
       <p className="muted">People you add sign in with their own email address and work in this drive. They get their own agent keys, and they can't see billing or restore the whole drive. You count as one seat.</p>
       {m.error && <div className="notice err">{String(m.error.message || m.error)}</div>}
@@ -69,7 +70,7 @@ export function Members() {
 
 // Opened from the link an agent gave its person (POST /api/members/request): the list the agent asked to add,
 // added only when the owner confirms here.
-function ConfirmRequest({ id, onDone }: { id: string; onDone: () => void }) {
+function ConfirmRequest({ id, onDone, onClose }: { id: string; onDone: () => void; onClose: () => void }) {
   const q = useAsync(() => api.memberRequest(id), [id]);
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<MemberRequest | null>(null);
@@ -78,7 +79,7 @@ function ConfirmRequest({ id, onDone }: { id: string; onDone: () => void }) {
     setWorking(true); setErr(null);
     try {
       const r = await api.decideMemberRequest(id, confirm);
-      if (!confirm) { toast("Dismissed. Nobody was added."); onDone(); return; }
+      if (!confirm) { toast("Dismissed. Nobody was added."); onDone(); onClose(); return; }
       setResult(r); onDone();
     } catch (x) { setErr(x instanceof ApiError ? x.message : "Couldn't reach remoteSSD. Check your connection and try again."); }
     finally { setWorking(false); }
@@ -89,7 +90,7 @@ function ConfirmRequest({ id, onDone }: { id: string; onDone: () => void }) {
       {!!result.added?.length && <p className="muted small">Each one gets an email invitation and can sign in now.</p>}
       {!!result.skipped?.length && <div className="notice">Not added:<ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
         {result.skipped.map((x) => <li key={x.email}>{x.email}: {x.reason}</li>)}</ul></div>}
-      <div><button onClick={() => setResult(null)}>Close</button></div>
+      <div><button onClick={onClose}>Close</button></div>
     </section>
   );
   if (q.error) return <div className="notice err">{q.error instanceof ApiError ? q.error.message : "Couldn't load the request."}</div>;
