@@ -22,13 +22,16 @@ HKDF-SHA256 (salt `remotessd-e2ee-v1`) derives these keys from the drive key:
 | Each path component | HMAC-SHA256(name-iv key, name) cut to 16 bytes is a synthetic IV, followed by AES-256-CTR, stored as base64url(IV and ciphertext). The drive can still list, move and limit keys to folders, without reading names. |
 | Content hashes and chunk keys | The 32-byte SHA-256 is encrypted as two chained AES-256 blocks, so the drive can store and match chunks without learning the plaintext hash. |
 | Link targets | Sealed like file contents, stored as base64url text. |
+| Chunk boundaries | Big files are cut where a rolling hash matches, as on plain drives, but the hash's table of 256 numbers comes from the drive key (HKDF info `cdc-gear`). The server can't predict where a known file would be cut, so chunk sizes don't reveal which known file was stored. |
 
-The server can still see these things:
+The server can still see these things, as it can for every end-to-end encrypted storage service that syncs files one by one:
 
 - The number of files and folders, and how deep the folder tree is.
-- File sizes, rounded to the chunk sizes.
+- File sizes (each piece is 28 bytes larger than its plaintext) and how a big file is split into chunks.
 - When files change, and which files share identical chunks.
 - Which keys made each request.
+
+Hiding these would mean padding every file and sending dummy traffic, which costs storage and transfer on every save, so remoteSSD doesn't do it.
 
 ## Using it
 
@@ -39,23 +42,39 @@ remotessd e2ee init            # an empty drive becomes encrypted; prints the re
 remotessd e2ee link            # on a new device or agent: asks for access, prints a code
 remotessd e2ee approve CODE    # on a device that has the key: approves the device showing CODE
 remotessd e2ee recover         # with the recovery kit on stdin, when every device is lost
-remotessd e2ee status
+remotessd e2ee status          # the key number, who holds the key, a re-key in progress
+remotessd e2ee remove CODE     # removes a device or agent, turns off its access key, re-keys
+remotessd e2ee rekey           # makes a new drive key and encrypts every file again (resumable)
 ```
+
+The web app has the same steps on its Encryption page, and Files shows an unlock panel on an encrypted drive. In a browser, the device key is stored in IndexedDB, encrypted with AES-256-GCM under a key from a passkey (the WebAuthn PRF extension) when the device has a built-in authenticator, or else under a browser key that can't be exported. A passkey must be used again in each new tab, and a browser key opens the drive as soon as the page loads. In the desktop app, the app keeps the device key with its key store (the system keychain where there is one) and hands it to the page through its bridge, which checks the page's origin. The mount gets the key file on stdin.
 
 To link a new device, the new device posts its public key to the drive. A device that already has the drive key checks that the public key's fingerprint starts with the code the new device shows (80 bits), seals an envelope for it, and stores the envelope. The drive can't swap in its own key, because the person approving compares the code on both screens.
 
-The mount (`remotessd-mount`) reads the key file named by `DRIVE_E2EE_KEY_FILE`, and `remotessd mount` sets it. The mount refuses to start on an encrypted drive without a key file, and on a plain drive with one. Every request goes through one translation step (mount/e2ee_api.go), so the cache, the journal and NFS work on plaintext as before.
+The mount (`remotessd-mount`) reads the key file named by `DRIVE_E2EE_KEY_FILE` (`-` reads it from stdin), and `remotessd mount` sets it. A CLI on a device with a key file for the drive encrypts; without one it sends plain requests, so plain drives cost no extra request, and an encrypted drive answers with a message to run `remotessd e2ee link`. The mount refuses to start on an encrypted drive without a key file, and on a plain drive with one. Every request goes through one translation step (mount/e2ee_api.go), so the cache, the journal and NFS work on plaintext as before.
 
 ## Server rules for an encrypted drive
 
 The server applies these rules to an encrypted drive:
 
-- Every write must come from a client that encrypts, which sends the `x-e2ee: 1` header. Other writes are refused, so a plain client can't put plaintext into the drive.
+- Every request must come from a client that encrypts, which sends the drive key's number in the `x-e2ee` header (1 for the first key). A request without it is refused with `EE2EE`, so a plain client can't put plaintext into the drive or read ciphertext as if it were a file. A request with an old key number is refused with `EE2EEKEY`, and the client opens its new envelope and sends the request again.
 - The client names its chunks and the hashes of its small files. A plain drive refuses both.
-- Server search, Git clone on the server and server splitting of big files are refused, because they need plaintext.
+- Server search, Git clone on the server and server splitting of big files are refused, because they need plaintext. Clients do these themselves: `remotessd search` and the web app's search read names and file contents on the device (`--deep` searches big files too), and `remotessd clone` runs git on the device and uploads the files encrypted, keeping file modes and links.
 - Saves that conflict use the last save and keep the older version in history, because the server can't merge text it can't read.
 - Only a whole-drive key that can write can turn encryption on, approve devices or remove envelopes. Any key can read its own envelope or ask for access.
 - Encryption can only be turned on for an empty drive.
+- An envelope stores its recipient's public key and the access key that added it. Removing an envelope turns that access key off, unless it is the caller's own.
+
+## Removing a device and re-keying
+
+A removed device may still have copied the drive key, so removing it starts a re-key, which makes a new drive key and encrypts every file again with it:
+
+1. Begin. The client seals the new key for each remaining recipient, after checking that each stored public key matches its fingerprint, and the server keeps those envelopes apart. Saves are refused with 423 (the mount holds them and sends them later) until the re-key finishes.
+2. Copy. The client walks the drive with the old key and writes a re-encrypted copy under `/.rssd-rekey` with the new key number. Files are cut again with the new chunking table, one chunk at a time. If the copy stops, running the re-key again skips what is already copied, and another whole-drive key can take it over.
+3. Swap. The server replaces the drive's contents with the copy and empties recently deleted, so no old ciphertext stays readable.
+4. Finish. The new envelopes replace the old ones, the key number goes up, and clients get a `rekey` event and open their new envelope.
+
+A drive can't be restored to a time before its last re-key, because that history is encrypted with a key that removed devices may hold.
 
 ## Tests
 
@@ -64,9 +83,17 @@ The server applies these rules to an encrypted drive:
 | mount/e2ee_test.go | Go and JavaScript produce the same keys, names, contents and hashes, and open each other's envelopes. |
 | worker/test/test-e2ee.mjs | Server rules and the envelope API, offline. |
 | mount/e2ee_live_test.go | The mount's request code against a deployed server, including the server holding only ciphertext. |
-| cli/test/e2ee-live.mjs | CLI with three devices: init, link and approve, recover, and a raw read of the drive. |
+| cli/test/e2ee-live.mjs | CLI with three devices: init, link and approve, recover, a raw read of the drive, search and clone on the device, and removing a device (its key stops working, the others read every file with the new key). |
+| cli/test/e2ee-vectors.mjs, mount/e2ee_test.go | X-Wing key generation, encapsulation and decapsulation against the official test vectors of draft-connolly-cfrg-xwing-kem (testdata/xwing-vectors.json), in JavaScript and Go. Go's standard library has no fixed-randomness encapsulation, so Go checks key generation and decapsulation. |
+| web/test/e2ee-e2e.mjs | Two browsers and the CLI: turning encryption on, uploads, preview and download, approving a browser whose key is under a passkey, search, and removing that browser with a re-key in the page. |
+| desktop/test/e2ee.mjs | The desktop app on macOS: the device key kept by the app, the mount restarting with it, and the window, the mount and the CLI reading each other's files. |
 
 ## Libraries
 
 - Go uses only the standard library: crypto/mlkem, crypto/ecdh, crypto/sha3 and crypto/hkdf.
-- JavaScript uses @noble/post-quantum 0.7.1 (`ml_kem768_x25519` is X-Wing), @noble/ciphers and @noble/hashes. @noble/ciphers and @noble/hashes have had independent audits. @noble/post-quantum has not had an independent audit yet.
+- JavaScript uses @noble/post-quantum 0.7.1 (`ml_kem768_x25519` is X-Wing), @noble/ciphers and @noble/hashes. @noble/ciphers and @noble/hashes have had independent audits. @noble/post-quantum has not had an independent audit yet. It passes the official X-Wing vectors here, a published study checked version 0.7.0 against NIST's ACVP vectors (arXiv 2608.13784), and it agrees with Go's standard library ML-KEM in mount/e2ee_test.go. Only an outside security firm can audit it.
+
+## Not yet available on an encrypted drive
+
+- The remote MCP server and the Python SDK can't read an encrypted drive, because the drive key never reaches the server. Agents use the CLI or the mount with their own key file.
+- Short-lived download links from the server. The web app opens the file in the page instead.
