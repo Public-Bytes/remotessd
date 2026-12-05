@@ -79,6 +79,11 @@ ok(raw.entries?.length === 2 && !JSON.stringify(raw).includes("secret") && !JSON
 await row(A, "secret notes.txt").locator(".name").click();
 ok(await poll(async () => (await A.getByTestId("preview-text").textContent()).includes("quick brown fox")), "the preview opens the encrypted file");
 await shot(A, "e2ee-02-preview");
+{
+  const [dl] = await Promise.all([A.waitForEvent("download"), A.locator(".modal").getByRole("button", { name: "Download" }).click()]);
+  const got = await (await import("node:fs/promises")).readFile(await dl.path(), "utf8");
+  ok(dl.suggestedFilename() === "secret notes.txt" && got === HELLO, "Download saves the decrypted file under its name");
+}
 await A.keyboard.press("Escape");
 
 // ---- the CLI opens the drive with the recovery kit and reads what the browser wrote

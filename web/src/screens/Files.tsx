@@ -151,7 +151,17 @@ export function Files({ path }: { path: string }) {
   }, [query, path, cursor]);
 
   const download = async (p: string) => {
-    try { startDownload((await api.link(p)).url); } catch (e) { toast(errText(e)); }
+    try {
+      if (cr) { // encrypted: the server can only hand out ciphertext, so the file is opened here and saved from memory
+        const u = URL.createObjectURL(await (await drive.read(p)).blob());
+        const a = document.createElement("a");
+        a.href = u; a.download = baseName(p);
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(u), 60000);
+        return;
+      }
+      startDownload((await api.link(p)).url);
+    } catch (e) { toast(errText(e)); }
   };
   const open = (e: Entry | SearchHit) => (e.kind === "d" ? navigate(urlFor(e.path)) : setDialog({ t: "preview", e }));
   const sorted = useMemo(() => (entries || []).slice().sort((a, b) => (a.kind === "d" ? 0 : 1) - (b.kind === "d" ? 0 : 1) || baseName(a.path).localeCompare(baseName(b.path))), [entries]);
