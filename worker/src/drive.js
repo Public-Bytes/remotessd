@@ -782,6 +782,12 @@ export class RemotessdDrive extends DurableObject {
       path, Number(before) || Number.MAX_SAFE_INTEGER, n);
     const versions = rows.map(({ kind, inline, ...r }) => ({ ...r, inline: !!inline, deleted: kind === "x" }));
     const current = cur ? { version: cur.version, size: cur.size, hash: cur.hash, mtime: cur.mtime, saved: cur.saved || cur.mtime, by: cur.by, how: cur.how } : null;
+    // An end-to-end encrypted drive's clients open an old version chunk by chunk themselves, so they get its chunk list.
+    if (this.isE2EE()) {
+      const ch = new Map(this.q(`SELECT vid,chunks FROM versions WHERE path=? AND vid<? ORDER BY vid DESC LIMIT ?`, path, Number(before) || Number.MAX_SAFE_INTEGER, n).map((r) => [r.vid, r.chunks]));
+      for (const v of versions) v.chunks = JSON.parse(ch.get(v.vid) || "[]");
+      if (current) current.chunks = JSON.parse(this.q("SELECT chunks FROM files WHERE path=?", path)[0].chunks || "[]");
+    }
     if (!current && !versions.length) return err(404, "ENOENT");
     return { status: 200, path, current, versions, next: rows.length === n ? rows[rows.length - 1].vid : null };
   }

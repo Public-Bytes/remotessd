@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Unlock, useCrypt } from "./Encryption";
 import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
 import { navigate, busy, Link } from "../App";
 import { startDownload } from "../shell";
@@ -54,19 +55,22 @@ export function Files({ path }: { path: string }) {
   const [searching, setSearching] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pathRef = useRef(path); pathRef.current = path;
+  const [locked, setLocked] = useState(false);
+  const cr = useCrypt();
 
   const load = useCallback(async (p = pathRef.current) => {
     try {
       const r = await drive.list(p);
       if (p !== pathRef.current) return;
-      setEntries(r.entries.map(({ data, ...e }) => e)); setErr(null);
+      setEntries(r.entries.map(({ data, ...e }) => e)); setErr(null); setLocked(false);
     } catch (e) {
       if (p !== pathRef.current) return;
+      if (e instanceof ApiError && e.errno === "EE2EE") { setLocked(true); setEntries([]); return; }
       if (e instanceof ApiError && (e.errno === "ENOENT" || e.errno === "ENOTDIR") && p !== "/") { toast(`${p} isn't there any more`); navigate(urlFor(parentOf(p)), true); return; }
       setErr(errText(e)); setEntries((x) => x ?? []);
     }
   }, []);
-  useEffect(() => { setEntries(null); setHits(null); setQuery(""); setCursor(""); load(path); }, [path]);
+  useEffect(() => { setEntries(null); setHits(null); setQuery(""); setCursor(""); load(path); }, [path, cr?.epoch, !!cr]);
 
   // Live updates: the change feed reports every save, move and delete on the drive, from any person or agent.
   const pending = useRef<number | undefined>();
@@ -83,7 +87,9 @@ export function Files({ path }: { path: string }) {
   }, setLive), []);
 
   // ---- uploads
+  const lockedRef = useRef(false); lockedRef.current = locked || entries === null;
   const uploadFiles = async (items: { file: File; rel: string }[]) => {
+    if (lockedRef.current) { toast(locked ? "Unlock the drive first" : "Still opening the folder; try again in a moment"); return; }
     const base = pathRef.current;
     for (const { file, rel } of items) {
       const id = Math.random();
@@ -183,8 +189,7 @@ export function Files({ path }: { path: string }) {
       </div>
 
       {err && <div className="notice err" role="alert">{err} <button className="ghost" onClick={() => load()}>Retry</button></div>}
-
-      {hits ? (
+      {locked ? <Unlock onOpen={() => load()} /> : hits ? (
         <div className="card flush">
           <div className="keyrow"><b className="grow">{searching ? "Searching…" : `${hits.results.length}${hits.truncated ? "+" : ""} results for “${hits.q}”`}</b>{hits.searched != null && !searching && <span className="tiny">Searched {hits.searched.toLocaleString()} files{hits.cursor ? " on this page" : ""}</span>}<button className="ghost" onClick={() => setQuery("")}>Clear</button></div>
           {hits.results.length === 0 && !searching && <div className="empty">No matches on this page.</div>}

@@ -3,6 +3,7 @@
 // the Electron shell and the Capacitor shells.
 
 import { split } from "./cdc";
+import * as enc from "./e2ee";
 
 const SESSION = "remotessd_session";
 const EMAIL = "remotessd_email";
@@ -31,11 +32,28 @@ export class ApiError extends Error {
 let onSignedOut: () => void = () => {};
 export const setSignedOutHandler = (f: () => void) => { onSignedOut = f; };
 
+// On an end-to-end encrypted drive that this device has unlocked, a drive request's paths are encrypted
+// and x-e2ee names the drive key; the answer is decrypted in json(). After a re-key the new envelope is
+// opened and the request sent again.
+function encUrl(url: string): string {
+  const cr = enc.current();
+  if (!cr || !url.startsWith("/d/-/")) return url;
+  const u = new URL(url, location.origin);
+  const q = enc.E2.encodeQuery(cr.c, Object.fromEntries(u.searchParams));
+  return u.pathname + "?" + new URLSearchParams(Object.entries(q).filter(([, v]) => v != null) as [string, string][]);
+}
 async function req(url: string, init: RequestInit = {}, auth = true): Promise<Response> {
+  const cr = enc.current();
   const headers = new Headers(init.headers);
   if (auth && session.token) headers.set("authorization", "Bearer " + session.token);
   headers.set("x-client", CLIENT_ID);
-  const r = await fetch(url, { ...init, headers, credentials: "omit" });
+  if (cr && url.startsWith("/d/-/")) headers.set("x-e2ee", String(cr.epoch));
+  let r = await fetch(encUrl(url), { ...init, headers, credentials: "omit" });
+  if (cr && r.status === 409 && (await r.clone().json().catch(() => ({}))).errno === "EE2EEKEY") {
+    await enc.reopen();
+    const c2 = enc.current();
+    if (c2) { headers.set("x-e2ee", String(c2.epoch)); r = await fetch(encUrl(url), { ...init, headers, credentials: "omit" }); }
+  }
   if (!r.ok) {
     let body: any = null;
     try { body = await r.json(); } catch { body = { error: `${r.status} ${r.statusText}` }; }
@@ -44,7 +62,21 @@ async function req(url: string, init: RequestInit = {}, auth = true): Promise<Re
   }
   return r;
 }
-const json = async <T,>(url: string, init: RequestInit = {}, auth = true): Promise<T> => (await req(url, init, auth)).json();
+const json = async <T,>(url: string, init: RequestInit = {}, auth = true): Promise<T> => {
+  const j = await (await req(url, init, auth)).json();
+  const cr = enc.current();
+  return cr && url.startsWith("/d/-/") ? enc.E2.decodeAnswer(cr.c, j) : j;
+};
+// What e2ee.ts and the shared drive client use: drive requests without translation, and account calls.
+const rawDrive = (op: string, qo: Record<string, any>, init: RequestInit = {}) => {
+  const headers = new Headers(init.headers);
+  if (session.token) headers.set("authorization", "Bearer " + session.token);
+  headers.set("x-client", CLIENT_ID);
+  const qs = new URLSearchParams(Object.entries(qo).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)]));
+  return fetch(`/d/-/${op}?${qs}`, { ...init, headers, credentials: "omit" });
+};
+enc.setIo({ fetch: rawDrive, api: (method, path, body) => json(path, body === undefined ? { method } : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+const plain = (n: number) => enc.E2.plainSize(n);
 const post = <T,>(url: string, body?: unknown, auth = true) =>
   json<T>(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) }, auth);
 
@@ -119,18 +151,48 @@ export const drive = {
   mv: (path: string, to: string) => json<Entry>(d("mv", { path, to }), { method: "POST" }),
   rm: (path: string) => json(d("rm", { path }), { method: "POST" }),
   rmdir: (path: string) => json(d("rmdir", { path }), { method: "POST" }),
-  search: (qs: string, path = "/", regex = false, cursor = "") => json<{ results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
-  read: (path: string, vid?: number) => req(d("read", { path, vid })),
-  versions: (path: string, before?: number) => json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 })),
+  search: (qs: string, path = "/", regex = false, cursor = "") => enc.current() ? enc.search(qs, path, regex) as Promise<any> : json<{ results: SearchHit[]; truncated: boolean; searched?: number; cursor?: string; partialReasons?: string[] }>(d("search", { q: qs, path, limit: 100, regex: regex ? "1" : "0", cursor })),
+  // On an encrypted drive the file (or an old version, by its chunk list) is opened here and handed on as a Response.
+  async read(path: string, vid?: number): Promise<Response> {
+    const cl = enc.client();
+    if (!cl) return req(d("read", { path, vid }));
+    if (vid == null) return new Response(await cl.read(path) as BlobPart);
+    const h = await drive.versions(path);
+    const v: any = h.versions.find((x) => x.vid === vid);
+    if (!v) throw new ApiError(404, { errno: "ENOENT", error: "no such version" });
+    if (v.chunks && v.chunks.length) {
+      const parts: Uint8Array[] = [];
+      for (const [k] of v.chunks) parts.push(await cl.readChunk(k));
+      return new Response(new Blob(parts as BlobPart[]));
+    }
+    const raw = new Uint8Array(await (await req(d("read", { path, vid }))).arrayBuffer());
+    return new Response(enc.current()!.c.openContent(raw) as BlobPart);
+  },
+  async versions(path: string, before?: number) {
+    const r = await json<{ current: Version | null; versions: Version[]; next: number | null }>(d("versions", { path, before, limit: 50 }));
+    const cr = enc.current();
+    if (cr) for (const v of [r.current, ...r.versions] as any[]) {
+      if (!v) continue;
+      if (v.hash) v.hash = cr.c.decHash(v.hash);
+      if (Array.isArray(v.chunks) && v.chunks.length) { v.chunks = v.chunks.map(([k, n]: [string, number]) => [cr.c.decChunkKey(k), plain(n)]); v.size = v.chunks.reduce((t: number, x: [string, number]) => t + x[1], 0); }
+      else v.size = plain(v.size);
+    }
+    return r;
+  },
   revert: (path: string, vid: number, ifVersion?: number) => json<Entry>(d("revert", { path, vid, ifVersion }), { method: "POST" }),
   undelete: (path: string) => json<Entry>(d("undelete", { path }), { method: "POST" }),
   // Permanently removes the history of deleted files at path ("/" is the whole drive); repeats until the drive says it is done.
   emptyDeleted: async (path: string) => { let r; do r = await json<{ removed: number; more?: boolean }>(d("emptydeleted", { path }), { method: "POST" }); while (r.more); },
-  deleted: (path: string) => json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 })),
+  deleted: async (path: string) => {
+    const r = await json<{ files: Deleted[] }>(d("deleted", { path, limit: 100 }));
+    if (enc.current()) for (const f of r.files) f.size = plain(f.size); // within a few bytes per 1 MB chunk
+    return r;
+  },
   restore: (o: { t: number } | { bookmark: string }) =>
     json<{ bookmark: string; undo: string; how: "recorded" | "approximate" | "bookmark"; at: number | null; exact: boolean }>(d("restore", o), { method: "POST" }),
-  clone: (b: { url: string; path: string; ref?: string; token?: string }) =>
-    json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
+  clone: (b: { url: string; path: string; ref?: string; token?: string }) => enc.current()
+    ? Promise.reject(new ApiError(400, { errno: "EE2EE", error: "The server can't clone into an end-to-end encrypted drive. Clone on your computer with `remotessd clone`, or with git in the mounted folder." }))
+    : json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
   cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),
   // The server deletes a folder tree a few thousand files per request; onStep gets the count so far.
   async removeTree(path: string, onStep?: (removed: number) => void): Promise<void> {
@@ -144,6 +206,23 @@ export const drive = {
   // (4 at a time), and a second commit makes the file appear all at once. onProgress gets bytes sent so far
   // (a chunk the drive already has counts as sent at once).
   async upload(path: string, file: Blob, onProgress?: (sent: number) => void, signal?: AbortSignal): Promise<Entry> {
+    const cl = enc.client();
+    if (cl) { // sealed here, cut with the drive's own chunking table; only chunks the drive lacks are read again
+      const cr = enc.current()!;
+      let r: any;
+      if (file.size <= 64 * 1024) r = await cl.write(path, new Uint8Array(await file.arrayBuffer()));
+      else {
+        const pieces = await split(file, cr.c.gear);
+        let sent = 0;
+        r = await cl.commitList({ path }, pieces, async (p: { off: number; len: number }) => {
+          const b = new Uint8Array(await file.slice(p.off, p.off + p.len).arrayBuffer());
+          sent += p.len; onProgress?.(sent);
+          return b;
+        });
+      }
+      onProgress?.(file.size);
+      return r;
+    }
     if (file.size <= CHUNK) {
       const r = await json<Entry>(d("write", { path }), { method: "POST", body: file, signal });
       onProgress?.(file.size);
@@ -182,6 +261,15 @@ export const drive = {
 
 
 // ---- change feed
+// On an encrypted drive: paths decrypted; a re-key's copy and names this key can't decrypt are skipped,
+// and a finished re-key opens the new envelope.
+function decEvent(e: FeedEvent): FeedEvent | null {
+  const cr = enc.current();
+  if (!cr) return e;
+  if (e.type === "rekey") { enc.reopen(); return null; }
+  if (e.path === enc.E2.REKEY_DIR || e.path.startsWith(enc.E2.REKEY_DIR + "/")) return null;
+  try { return { ...e, path: cr.c.decPath(e.path), to: e.to ? cr.c.decPath(e.to) : e.to }; } catch { return null; }
+}
 export type FeedEvent = { type: string; path: string; to?: string; dir?: boolean; c?: string; t: number };
 export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) => void): () => void {
   let ws: WebSocket | null = null, stopped = false, timer: number | undefined, ping: number | undefined, delay = 1000;
@@ -201,7 +289,7 @@ export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) 
     ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?batch=1&${q}`);
     ws.onopen = () => { delay = 1000; onState(true); ping = window.setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30000); };
     // batch=1: a message is one change or an array of changes.
-    ws.onmessage = (m) => { if (m.data === "pong") return; try { const v = JSON.parse(m.data); for (const e of Array.isArray(v) ? v : [v]) onEvent(e); } catch { /* ignore */ } };
+    ws.onmessage = (m) => { if (m.data === "pong") return; try { const v = JSON.parse(m.data); for (const e of Array.isArray(v) ? v : [v]) { const x = decEvent(e); if (x) onEvent(x); } } catch { /* ignore */ } };
     ws.onclose = () => {
       onState(false); clearInterval(ping);
       if (!stopped) { timer = window.setTimeout(open, delay); delay = Math.min(delay * 2, 30000); }

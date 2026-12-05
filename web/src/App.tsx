@@ -10,6 +10,7 @@ import { UsagePage } from "./screens/Usage";
 import { BillingPage } from "./screens/Billing";
 import { Account } from "./screens/Account";
 import { Members } from "./screens/Members";
+import { Encryption } from "./screens/Encryption";
 import { takePlanIntent } from "./plans";
 
 declare const __BUILD_ID__: string;
@@ -56,6 +57,7 @@ const NAV = [
   { to: "/files", label: "Files", icon: "files", group: "Drive" },
   { to: "/keys", label: "Agent keys", icon: "key" },
   { to: "/connect", label: "Connect", icon: "plug" },
+  { to: "/encryption", label: "Encryption", icon: "key" },
   { to: "/usage", label: "Usage", icon: "chart", group: "Account" },
   { to: "/members", label: "Members", icon: "users" },
   { to: "/billing", label: "Billing", icon: "card" },
@@ -124,6 +126,7 @@ export function App() {
     case "/usage": page = <UsagePage />; break;
     case "/billing": page = <BillingPage />; break;
     case "/members": page = <Members />; break;
+    case "/encryption": page = <Encryption />; break;
     case "/account": page = <Account drives={drives} onSwitched={() => { setUsage(null); navigate("/files", true); }} onSignedOut={() => { setSignedIn(false); navigate("/signin", true); }}
       onDeleted={() => { setSignedIn(false); navigate("/signin?deleted=1", true); }} />; break;
     default: page = <div className="page"><h1>Not found</h1><p className="muted">There's no page here. <Link to="/files">Go to your files</Link>.</p></div>;
