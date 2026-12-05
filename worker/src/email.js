@@ -160,7 +160,7 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
     const r = await db.prepare("INSERT INTO signup_counts(kind,hour,n) VALUES(?,?,1) ON CONFLICT(kind,hour) DO UPDATE SET n=n+1 RETURNING n").bind(table, h).first();
     if (r.n > max) {
       const wait = (h + 1) * 3600_000 - now;
-      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}`, wait / 1000);
+      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}, or sign in with GitHub or Google`, wait / 1000);
     }
   }
   return { isNew: true, ipHash };

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode, Fragment } from "react";
-import { api, session, setSignedOutHandler } from "./api";
+import { api, session, setSignedOutHandler, type Usage } from "./api";
 import { Icon, Logo, Toaster, NavIcon } from "./ui";
 import { SignIn } from "./screens/SignIn";
 import { Join } from "./screens/Join";
@@ -64,6 +64,17 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   setPathGlobal = setPath;
   useAutoReload();
+  // Plan and usage for the sidebar badge and the limit banner: read on sign-in, on each page change and
+  // every 5 minutes (one account call each).
+  const [usage, setUsage] = useState<Usage | null>(null);
+  useEffect(() => {
+    if (!signedIn) return;
+    let live = true;
+    const read = () => api.usage().then((u) => live && setUsage(u)).catch(() => {});
+    read();
+    const t = setInterval(read, 300_000);
+    return () => { live = false; clearInterval(t); };
+  }, [signedIn, path]);
   useEffect(() => {
     const pop = () => setPath(location.pathname);
     window.addEventListener("popstate", pop);
@@ -111,10 +122,28 @@ export function App() {
             </Fragment>
           ))}
         </nav>
-        <div className="foot tiny"><span style={{ overflowWrap: "anywhere" }}>{session.email}</span></div>
+        <div className="foot tiny">
+          {usage && <Link to="/billing" className="plan-badge" onClick={() => setDrawer(false)}>{usage.planName} plan</Link>}
+          <span style={{ overflowWrap: "anywhere" }}>{session.email}</span>
+        </div>
       </aside>
-      <main className="main">{page}</main>
+      <main className="main">{usage && top !== "/usage" && top !== "/billing" && <LimitBanner u={usage} />}{page}</main>
       <Toaster />
     </div>
   );
+}
+
+// Shown on every page except Usage and Billing (which have their own notices) once this month's operations
+// or the storage reach 80% of the plan, so the limit doesn't arrive without warning. Over the operation limit,
+// saves are refused until the month resets while reads keep working; over the storage limit, uploads are refused.
+function LimitBanner({ u }: { u: Usage }) {
+  const ops = u.opsLimit ? u.ops / u.opsLimit : 0, disk = u.storageLimit ? u.storageBytes / u.storageLimit : 0;
+  const resets = new Date(u.resets + "T00:00:00Z").toLocaleDateString([], { month: "long", day: "numeric", timeZone: "UTC" });
+  let text = "";
+  if (ops >= 1) text = `You've used this month's operations, so saving is paused until ${resets}. Reading your files still works.`;
+  else if (disk >= 1) text = "Your drive is full, so new files and changes can't be saved.";
+  else if (ops >= 0.8) text = `You've used ${Math.floor(ops * 100)}% of this month's operations. It resets on ${resets}.`;
+  else if (disk >= 0.8) text = `Your drive is ${Math.floor(disk * 100)}% full.`;
+  if (!text) return null;
+  return <div className={"notice limit-banner" + (ops >= 1 || disk >= 1 ? " err" : "")}>{text} <Link to="/billing">See plans</Link></div>;
 }

@@ -63,7 +63,7 @@ export function BillingPage() {
           <div className="row wrap">
             <div className="grow">
               <div className="muted small">Current plan</div>
-              <div className="stat">{b.data.planName || PLANS.find((p) => p.id === b.data!.plan)?.name || b.data.plan}{b.data.seats > 1 ? ` · ${b.data.seats} seats` : ""}</div>
+              <div className="plan-name">{b.data.planName || PLANS.find((p) => p.id === b.data!.plan)?.name || b.data.plan}{b.data.seats > 1 ? ` · ${b.data.seats} seats` : ""}</div>
               <div className="small muted">
                 {b.data.status === "none" ? "No subscription" : `Subscription ${b.data.status.replace(/_/g, " ")}`}
                 {b.data.renews ? ` · renews ${day(b.data.renews)}` : ""}{b.data.endsAt ? ` · ends ${day(b.data.endsAt)}` : ""}
