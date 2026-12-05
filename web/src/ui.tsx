@@ -37,7 +37,7 @@ const P: Record<string, string> = {
 };
 export function Icon({ n, className = "" }: { n: string; className?: string }) {
   return (
-    <svg className={"i " + className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg className={"i " + className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d={P[n] || P.file} />
     </svg>
   );

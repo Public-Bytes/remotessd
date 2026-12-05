@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode, Fragment } from "react";
 import { api, session, setSignedOutHandler } from "./api";
 import { Icon, Logo, Toaster } from "./ui";
 import { SignIn } from "./screens/SignIn";
@@ -50,10 +50,10 @@ function useAutoReload() {
 }
 
 const NAV = [
-  { to: "/files", label: "Files", icon: "files" },
+  { to: "/files", label: "Files", icon: "files", group: "Drive" },
   { to: "/keys", label: "Agent keys", icon: "key" },
   { to: "/connect", label: "Connect", icon: "plug" },
-  { to: "/usage", label: "Usage", icon: "chart" },
+  { to: "/usage", label: "Usage", icon: "chart", group: "Account" },
   { to: "/billing", label: "Billing", icon: "card" },
   { to: "/account", label: "Account", icon: "user" },
 ];
@@ -102,10 +102,13 @@ export function App() {
       </header>
       <div className={"drawer-bg" + (drawer ? " open" : "")} onClick={() => setDrawer(false)} />
       <aside className={"side" + (drawer ? " open" : "")} aria-label="Main">
-        <div className="logo"><Logo height={22} /></div>
+        <div className="logo"><Logo height={20} /></div>
         <nav className="nav">
           {NAV.map((n) => (
-            <Link key={n.to} to={n.to} className={top === n.to ? "on" : ""} onClick={() => setDrawer(false)}><Icon n={n.icon} />{n.label}</Link>
+            <Fragment key={n.to}>
+              {n.group && <div className="nav-label">{n.group}</div>}
+              <Link to={n.to} className={top === n.to ? "on" : ""} onClick={() => setDrawer(false)}><Icon n={n.icon} />{n.label}</Link>
+            </Fragment>
           ))}
         </nav>
         <div className="foot tiny"><span style={{ overflowWrap: "anywhere" }}>{session.email}</span></div>
