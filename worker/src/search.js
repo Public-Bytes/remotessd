@@ -58,7 +58,7 @@ async function bytesFor(drive, row, crypt) {
   for (const [k, len, at] of row.chunks) {
     const o = await drive.env.CHUNKS.get(k, at != null ? { range: { offset: at, length: len } } : undefined);
     if (!o) return null;
-    const p = crypt.openContent(new Uint8Array(await o.arrayBuffer()));
+    const p = await crypt.openFast(new Uint8Array(await o.arrayBuffer()));
     parts.push(p); n += p.length;
   }
   const out = new Uint8Array(n);

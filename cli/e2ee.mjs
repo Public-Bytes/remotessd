@@ -17,6 +17,10 @@ const te = new TextEncoder(), td = new TextDecoder("utf-8", { fatal: true });
 export const OVERHEAD = 28;
 export const ENV_ALG = "X-Wing(ML-KEM-768,X25519)+AES-256-GCM";
 const CONTENT_AAD = te.encode("remotessd-e2ee-v1 content");
+// The platform's native crypto (Workers, browsers, Node.js 20+). sealFast, openFast and shaHex give the same
+// bytes as the JavaScript versions and use far less CPU on big contents; without it they fall back to those.
+const subtle = globalThis.crypto && globalThis.crypto.subtle;
+export async function shaHex(b) { return hex.enc(subtle ? new Uint8Array(await subtle.digest("SHA-256", b)) : sha256(b)); }
 
 export const b64 = {
   enc: (b) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); },
@@ -66,8 +70,27 @@ export function driveCrypt(dk) {
   const gb = hkdf(sha256, dk, te.encode("remotessd-e2ee-v1"), te.encode("cdc-gear"), 1024);
   const gear = new Uint32Array(256).map((_, i) => ((gb[4 * i] << 24) | (gb[4 * i + 1] << 16) | (gb[4 * i + 2] << 8) | gb[4 * i + 3]) >>> 0);
   const blk = { encrypt: (b) => ecb(kh, { disablePadding: true }).encrypt(b), decrypt: (b) => ecb(kh, { disablePadding: true }).decrypt(b) };
+  let native = null; // the content keys as CryptoKeys, imported on first use
+  const nkeys = () => (native ||= Promise.all([
+    subtle.importKey("raw", kc, "AES-GCM", false, ["encrypt", "decrypt"]),
+    subtle.importKey("raw", kci, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  ]));
   const c = {
     gear,
+    // sealContent and openContent with native crypto: the same nonce (HMAC of the plaintext) and output.
+    async sealFast(pt) {
+      if (!subtle || !pt.length) return c.sealContent(pt);
+      const [k, h] = await nkeys();
+      const n = new Uint8Array(await subtle.sign("HMAC", h, pt)).slice(0, 12);
+      return cat(n, new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: n, additionalData: CONTENT_AAD }, k, pt)));
+    },
+    async openFast(ct) {
+      if (!subtle || !ct.length) return c.openContent(ct);
+      if (ct.length < OVERHEAD) throw new Error("content failed authentication");
+      const [k] = await nkeys();
+      try { return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: ct.slice(0, 12), additionalData: CONTENT_AAD }, k, ct.subarray(12))); }
+      catch { throw new Error("content failed authentication"); }
+    },
     sealContent(pt) {
       if (!pt.length) return new Uint8Array(0);
       const n = hmac(sha256, kci, pt).slice(0, 12);

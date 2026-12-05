@@ -64,7 +64,7 @@ function batchBody(c, body) {
       if (!f) continue;
       if (f.len != null) {
         const pt = data.subarray(0, f.len); data = data.subarray(f.len);
-        const ct = c.sealContent(pt);
+        const ct = await c.sealFast(pt);
         f.len = ct.length; f.hash = c.encHash(await hexOf(pt));
         parts.push(ct);
       } else encChunks(c, f);
@@ -145,7 +145,7 @@ export async function proxyRequest({ op, req, u, body, crypt: c, epoch, drive, a
           if (req.headers.get("x-gz") === "1") pt = await gunzip(pt);
           const key = `${drive}/c/${await hexOf(pt)}`;
           if (q.k && q.k !== key) return J({ error: "bad key" }, 400);
-          const r = await call("chunk", { k: c.encChunkKey(key) }, { method: "PUT", body: c.sealContent(pt) });
+          const r = await call("chunk", { k: c.encChunkKey(key) }, { method: "PUT", body: await c.sealFast(pt) });
           if (!r.ok) return r;
           const v = await r.json();
           return J({ ...v, key, size: pt.length });

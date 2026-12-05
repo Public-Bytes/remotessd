@@ -53,14 +53,14 @@ export function encClient(io, cr, { prefix = "", drive } = {}) {
       }
     },
     mkdir: (path, o = {}) => json("mkdir", { path, mode: o.mode, mtime: o.mtime }, { method: "POST" }),
-    async readChunk(key) { return cr.c.openContent(await bytes("chunk", { k: cr.c.encChunkKey(key) }, {}, true)); },
+    async readChunk(key) { return cr.c.openFast(await bytes("chunk", { k: cr.c.encChunkKey(key) }, {}, true)); },
     // The whole content of a file (or a link's target), opened and checked on this device.
     async read(path, st) {
       st ||= await cl.stat(path);
       if (st.kind === "d") throw new DriveError(400, { errno: "EISDIR", error: `${path}: is a folder` });
       if (!st.chunks || !st.chunks.length) {
         const raw = await bytes("read", { path, inlineOnly: 1 });
-        return st.kind === "l" ? E2.openLink(cr.c, raw) : cr.c.openContent(raw);
+        return st.kind === "l" ? E2.openLink(cr.c, raw) : cr.c.openFast(raw);
       }
       const parts = new Array(st.chunks.length);
       await pool(PAR, st.chunks.length, async (i) => { parts[i] = await cl.readChunk(st.chunks[i][0]); });
@@ -71,17 +71,17 @@ export function encClient(io, cr, { prefix = "", drive } = {}) {
     },
     // Uploads one sealed chunk named by the encrypted hash of its plaintext; returns [key, stored size].
     async putChunk(pt) {
-      const key = cr.c.encChunkKey(`${drive}/c/${sha(pt)}`);
-      await ok(await call("chunk", { k: key }, { method: "PUT", body: cr.c.sealContent(pt) }, true));
+      const key = cr.c.encChunkKey(`${drive}/c/${await E2.shaHex(pt)}`);
+      await ok(await call("chunk", { k: key }, { method: "PUT", body: await cr.c.sealFast(pt) }, true));
       return [key, pt.length + E2.OVERHEAD];
     },
     // Writes data (Uint8Array) to path. Small files go in one request; bigger ones are cut with the drive's
     // own chunking table (see commitList).
     async write(path, data, o = {}) {
       const q = { path, ifVersion: o.ifVersion, mode: o.mode, mtime: o.mtime };
-      if (data.length <= INLINE) return json("write", { ...q, hash: cr.c.encHash(sha(data)) }, { method: "POST", body: cr.c.sealContent(data) });
+      if (data.length <= INLINE) return json("write", { ...q, hash: cr.c.encHash(await E2.shaHex(data)) }, { method: "POST", body: await cr.c.sealFast(data) });
       const list = [];
-      for (let off = 0; off < data.length;) { const n = io.cut(data.subarray(off, off + MAX_CHUNK), cr.c.gear); list.push({ off, len: n, hash: sha(data.subarray(off, off + n)) }); off += n; }
+      for (let off = 0; off < data.length;) { const n = io.cut(data.subarray(off, off + MAX_CHUNK), cr.c.gear); list.push({ off, len: n, hash: await E2.shaHex(data.subarray(off, off + n)) }); off += n; }
       return cl.commitList(q, list, (p) => data.subarray(p.off, p.off + p.len));
     },
     // Commits a file from its pieces [{len, hash}] (hash: SHA-256 of the plaintext, hex): first without
@@ -93,7 +93,7 @@ export function encClient(io, cr, { prefix = "", drive } = {}) {
       try { return await commit(); } catch (e) {
         if (e.errno !== "EMISSING") throw e;
         const missing = (e.body.missing || []).filter((k) => byKey.has(k));
-        await pool(PAR, missing.length, async (i) => { await ok(await call("chunk", { k: missing[i] }, { method: "PUT", body: cr.c.sealContent(await get(byKey.get(missing[i]))) }, true)); });
+        await pool(PAR, missing.length, async (i) => { await ok(await call("chunk", { k: missing[i] }, { method: "PUT", body: await cr.c.sealFast(await get(byKey.get(missing[i]))) }, true)); });
         return commit();
       }
     },
