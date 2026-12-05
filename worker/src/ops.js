@@ -340,7 +340,10 @@ export async function eraseAccount(env, acct) {
   const eid = await emailId(env, acct.email);
   await env.DB.prepare("INSERT INTO deletions(drive,account,email_id,requested) VALUES(?,?,?,?) ON CONFLICT(drive) DO NOTHING").bind(acct.drive, acct.id, eid, Date.now()).run();
   const w = await stubOf(env, acct.drive).op("admin_wipe", {}, { internal: true });
-  if (w.status !== 202) return w;
+  // 404: the drive's Durable Object was never set up (a sign-up that failed before its first sign-in reached
+  // the drive), so it holds no keys, files or R2 objects, and only the D1 rows below remain to delete.
+  if (w.status === 404) await env.DB.prepare("UPDATE deletions SET finished=? WHERE drive=?").bind(Date.now(), acct.drive).run();
+  else if (w.status !== 202) return w;
   // Team drives this person was a member of: their sessions and keys there are turned off.
   for (const m of (await env.DB.prepare("SELECT drive FROM members WHERE email=?").bind(acct.email).all()).results)
     await stubOf(env, m.drive).op("member_revoke", { email: acct.email }, { internal: true });

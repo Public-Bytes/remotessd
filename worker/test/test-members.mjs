@@ -185,5 +185,11 @@ ok(r.status === 202 && (await call("GET", "/api/me", { key: carol3.session })).s
 r = await call("POST", "/api/admin/accounts/delete", { body: { email: "owner@example.com", confirm: drive }, headers: { "x-admin-key": "ak" } });
 ok(r.status === 202 && sql.prepare("SELECT COUNT(*) AS n FROM members WHERE drive=?").get(drive).n === 0, `erasing the owner's account removes its members (${r.status})`);
 
+// ---- an account whose drive was never set up can still be erased
+sql.prepare("INSERT INTO accounts(id,email,drive,plan,seats,created) VALUES('e1','empty@example.com',?,'free',1,0)").run("e".repeat(20));
+r = await call("POST", "/api/admin/accounts/delete", { body: { email: "empty@example.com", confirm: "e".repeat(20) }, headers: { "x-admin-key": "ak" } });
+ok(r.status === 202 && !sql.prepare("SELECT 1 FROM accounts WHERE email='empty@example.com'").get() && sql.prepare("SELECT finished FROM deletions WHERE drive=?").get("e".repeat(20)).finished,
+  `an account whose drive was never set up is erased (${r.status})`);
+
 print(fails ? `${fails} FAILED` : "all members checks passed");
 process.exit(fails ? 1 : 0);
