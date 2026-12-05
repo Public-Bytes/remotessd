@@ -339,8 +339,8 @@ export class AccountDrive extends BaseDrive {
     return this.srvCrypt() || false;
   }
   e2eeRekey() { try { return this.acct.e2ee_rekey ? JSON.parse(this.acct.e2ee_rekey) : null; } catch { return null; } }
-  // End-to-end encrypted drives (docs/e2ee.md): the drive holds only ciphertext and encrypted names, so
-  // writes must come from a client that encrypts (x-e2ee: 1), the server can't search or clone, and a
+  // Encrypted drives (docs/e2ee.md): the drive holds only ciphertext and encrypted names, so writes must come
+  // from a client that encrypts (x-e2ee: 1). In end-to-end mode the server also can't search or clone, and a
   // big file can't be split on the server. Chunk keys and inline hashes chosen by the client (encrypted
   // forms of the plaintext hashes) are accepted only on such drives.
   e2eeRule(name, a, auth, write, k) {
@@ -351,7 +351,8 @@ export class AccountDrive extends BaseDrive {
       return null;
     }
     const E = (m) => err(400, "EE2EE", m);
-    if (name === "search") return E("this drive is encrypted, so the server doesn't search it for a client that encrypts; search on your device");
+    // The drive searches its encrypted index only when it holds a copy of the key (src/search.js).
+    if (name === "search" && this.searchCrypt() === false) return E("the server can't read this drive (end-to-end mode, or a re-key is running), so it doesn't search it; search on your device");
     if (name === "clone" && !this.srvCrypt()) return E("this drive is in end-to-end mode, so the server can't clone into it; clone on your device into the mounted drive");
     if (a.serverSplit) return E("this drive is in end-to-end mode: upload big files with the remoteSSD app or CLI, which encrypt each chunk");
     // Reading a chunk (an opaque blob), stats and internal bookkeeping work without the header.
