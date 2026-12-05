@@ -87,7 +87,31 @@ func TestE2EELive(t *testing.T) {
 	r = liveJSON(t, "POST", base+"/api/e2ee/enable", key, nil, map[string]any{"envelopes": []any{
 		map[string]any{"fp": fingerprint(dev.pk), "pk": b64.EncodeToString(dev.pk), "label": "this device", "self": true, "envelope": e1},
 		map[string]any{"fp": fingerprint(rec.pk), "pk": b64.EncodeToString(rec.pk), "label": "recovery kit", "envelope": e2}}})
-	if r["_status"].(float64) != 200 {
+	if r["_status"].(float64) == 409 {
+		// A new drive starts encrypted, with remoteSSD holding the key: this device and the recovery kit get
+		// copies from it, and removing remoteSSD's copy puts the drive in end-to-end mode.
+		st := liveJSON(t, "GET", base+"/api/e2ee", key, nil, nil)
+		srv, _ := st["server"].(map[string]any)
+		sfp, _ := srv["fp"].(string)
+		r = liveJSON(t, "POST", base+"/api/e2ee/grant", key, nil, map[string]any{"recipients": []any{
+			map[string]any{"fp": fingerprint(dev.pk), "pk": b64.EncodeToString(dev.pk), "label": "this device", "self": true},
+			map[string]any{"fp": fingerprint(rec.pk), "pk": b64.EncodeToString(rec.pk), "label": "recovery kit"}}})
+		if r["_status"].(float64) != 200 {
+			t.Fatalf("grant: %v", r)
+		}
+		st = liveJSON(t, "GET", base+"/api/e2ee?fp="+fingerprint(dev.pk), key, nil, nil)
+		raw, _ := json.Marshal(st["envelope"])
+		var env Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("envelope: %v", err)
+		}
+		if dk, err = dev.openEnvelope(&env, drive); err != nil {
+			t.Fatalf("open the granted envelope: %v", err)
+		}
+		if r = liveJSON(t, "DELETE", base+"/api/e2ee/envelopes/"+sfp, key, nil, nil); r["_status"].(float64) != 200 {
+			t.Fatalf("remove remoteSSD's copy: %v", r)
+		}
+	} else if r["_status"].(float64) != 200 {
 		t.Fatalf("enable: %v", r)
 	}
 

@@ -83,7 +83,8 @@ ok(!(await A.getByTestId("e2ee-unlock").count()), "a browser key opens the drive
 await A.getByTestId("file-input").setInputFiles([{ name: "secret notes.txt", mimeType: "text/plain", buffer: Buffer.from(HELLO) }, { name: "big model.bin", mimeType: "application/octet-stream", buffer: BIG }]);
 ok(await poll(async () => (await row(A, "secret notes.txt").count()) && (await row(A, "big model.bin").count())), "the uploads are listed");
 await shot(A, "e2ee-01b-files");
-const raw = await j("GET", "/d/-/list?path=/&data=1", sA.session, null, { "x-e2ee": "1" });
+const K0 = (await j("GET", "/api/e2ee", sA.session)).epoch; // the key number after end-to-end mode's re-key
+const raw = await j("GET", "/d/-/list?path=/&data=1", sA.session, null, { "x-e2ee": String(K0) });
 ok(raw.entries?.length === 2 && !JSON.stringify(raw).includes("secret") && !JSON.stringify(raw).includes("quick brown"), "the server holds only encrypted names and contents");
 await row(A, "secret notes.txt").locator(".name").click();
 ok(await poll(async () => (await A.getByTestId("preview-text").textContent()).includes("quick brown fox")), "the preview opens the encrypted file");
@@ -145,8 +146,8 @@ console.log("   " + (await A.getByTestId("e2ee-log").textContent()).slice(0, 300
 await shot(A, "e2ee-04-rekeyed");
 await A.getByText("Close", { exact: true }).click();
 const st = await j("GET", "/api/e2ee", sA.session);
-ok(st.epoch === 2 && st.recipients.length === 3, "the drive uses key 2, held by A, the CLI and the kit");
-ok((await j("GET", "/d/-/list?path=/", sB.session, null, { "x-e2ee": "2" })).errno === "EAUTH", "B's sign-in is turned off");
+ok(st.epoch === K0 + 1 && st.recipients.length === 3, "the drive uses a new key, held by A, the CLI and the kit");
+ok((await j("GET", "/d/-/list?path=/", sB.session, null, { "x-e2ee": String(K0 + 1) })).errno === "EAUTH", "B's sign-in is turned off");
 
 await A.goto(APP + "/files");
 await row(A, "secret notes.txt").locator(".name").click();
