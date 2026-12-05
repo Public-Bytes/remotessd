@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode, Fragment } from "react";
-import { api, session, setSignedOutHandler, type Usage } from "./api";
+import { api, session, setSignedOutHandler, type Usage, type Drives } from "./api";
 import { Icon, Logo, Toaster, NavIcon } from "./ui";
 import { SignIn } from "./screens/SignIn";
 import { Join } from "./screens/Join";
@@ -9,6 +9,7 @@ import { Connect } from "./screens/Connect";
 import { UsagePage } from "./screens/Usage";
 import { BillingPage } from "./screens/Billing";
 import { Account } from "./screens/Account";
+import { Members } from "./screens/Members";
 import { takePlanIntent } from "./plans";
 
 declare const __BUILD_ID__: string;
@@ -54,6 +55,7 @@ const NAV = [
   { to: "/keys", label: "Agent keys", icon: "key" },
   { to: "/connect", label: "Connect", icon: "plug" },
   { to: "/usage", label: "Usage", icon: "chart", group: "Account" },
+  { to: "/members", label: "Members", icon: "users" },
   { to: "/billing", label: "Billing", icon: "card" },
   { to: "/account", label: "Account", icon: "user" },
 ];
@@ -75,6 +77,18 @@ export function App() {
     const t = setInterval(read, 300_000);
     return () => { live = false; clearInterval(t); };
   }, [signedIn, path]);
+  // Which drives this person can use and whether they own the current one (a team member doesn't).
+  const [drives, setDrives] = useState<Drives | null>(null);
+  useEffect(() => {
+    if (!signedIn) { setDrives(null); return; }
+    let live = true;
+    api.drives().then((d) => live && setDrives(d)).catch(() => {});
+    return () => { live = false; };
+  }, [signedIn, session.drive]);
+  const member = drives?.role === "member";
+  const teamOwner = drives?.drives.find((d) => d.drive === drives.current)?.owner;
+  // Members is for the owner of a Team drive; Billing is the owner's only.
+  const nav = NAV.filter((n) => n.to === "/members" ? !member && usage?.plan === "team" : n.to === "/billing" ? !member : true);
   useEffect(() => {
     const pop = () => setPath(location.pathname);
     window.addEventListener("popstate", pop);
@@ -100,7 +114,8 @@ export function App() {
     case "/connect": page = <Connect />; break;
     case "/usage": page = <UsagePage />; break;
     case "/billing": page = <BillingPage />; break;
-    case "/account": page = <Account onSignedOut={() => { setSignedIn(false); navigate("/signin", true); }}
+    case "/members": page = <Members />; break;
+    case "/account": page = <Account drives={drives} onSwitched={() => { setUsage(null); navigate("/files", true); }} onSignedOut={() => { setSignedIn(false); navigate("/signin", true); }}
       onDeleted={() => { setSignedIn(false); navigate("/signin?deleted=1", true); }} />; break;
     default: page = <div className="page"><h1>Not found</h1><p className="muted">There's no page here. <Link to="/files">Go to your files</Link>.</p></div>;
   }
@@ -115,7 +130,7 @@ export function App() {
       <aside className={"side" + (drawer ? " open" : "")} aria-label="Main">
         <div className="logo"><Logo height={20} /></div>
         <nav className="nav">
-          {NAV.map((n) => (
+          {nav.map((n) => (
             <Fragment key={n.to}>
               {n.group && <div className="nav-label">{n.group}</div>}
               <Link to={n.to} className={top === n.to ? "on" : ""} onClick={() => setDrawer(false)}><NavIcon n={n.icon} />{n.label}</Link>
@@ -123,11 +138,12 @@ export function App() {
           ))}
         </nav>
         <div className="foot tiny">
-          {usage && <Link to="/billing" className="plan-badge" onClick={() => setDrawer(false)}>{usage.planName} plan</Link>}
+          {member ? <span className="plan-badge" data-testid="team-of">Team drive of {teamOwner}</span>
+            : usage && <Link to="/billing" className="plan-badge" onClick={() => setDrawer(false)}>{usage.planName} plan</Link>}
           <span style={{ overflowWrap: "anywhere" }}>{session.email}</span>
         </div>
       </aside>
-      <main className="main">{usage && top !== "/usage" && top !== "/billing" && <LimitBanner u={usage} />}{page}</main>
+      <main className="main">{usage && top !== "/usage" && top !== "/billing" && <LimitBanner u={usage} member={member} />}{page}</main>
       <Toaster />
     </div>
   );
@@ -136,7 +152,7 @@ export function App() {
 // Shown on every page except Usage and Billing (which have their own notices) once this month's operations
 // or the storage reach 80% of the plan, so the limit doesn't arrive without warning. Over the operation limit,
 // saves are refused until the month resets while reads keep working; over the storage limit, uploads are refused.
-function LimitBanner({ u }: { u: Usage }) {
+function LimitBanner({ u, member }: { u: Usage; member: boolean }) {
   const ops = u.opsLimit ? u.ops / u.opsLimit : 0, disk = u.storageLimit ? u.storageBytes / u.storageLimit : 0;
   const resets = new Date(u.resets + "T00:00:00Z").toLocaleDateString([], { month: "long", day: "numeric", timeZone: "UTC" });
   let text = "";
@@ -145,5 +161,5 @@ function LimitBanner({ u }: { u: Usage }) {
   else if (ops >= 0.8) text = `You've used ${Math.floor(ops * 100)}% of this month's operations. It resets on ${resets}.`;
   else if (disk >= 0.8) text = `Your drive is ${Math.floor(disk * 100)}% full.`;
   if (!text) return null;
-  return <div className={"notice limit-banner" + (ops >= 1 || disk >= 1 ? " err" : "")}>{text} <Link to="/billing">See plans</Link></div>;
+  return <div className={"notice limit-banner" + (ops >= 1 || disk >= 1 ? " err" : "")}>{text} {member ? "The drive's owner can change the plan." : <Link to="/billing">See plans</Link>}</div>;
 }

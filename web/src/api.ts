@@ -49,11 +49,15 @@ const post = <T,>(url: string, body?: unknown, auth = true) =>
   json<T>(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) }, auth);
 
 // ---- account
-export type Key = { id: string; kind: string; name: string; folder: string; readOnly: boolean; expires: number | null; revoked: number | null; created: number; active: boolean };
+export type Key = { id: string; kind: string; name: string; folder: string; readOnly: boolean; expires: number | null; revoked: number | null; created: number; active: boolean; member?: string | null };
 export type Usage = { drive: string; plan: string; planName: string; seats: number; month: string; ops: number; opsLimit: number; storageBytes: number; storageLimit: number; resets: string };
 export type Billing = { plan: string; planName?: string; seats: number; status: string; renews: string | null; endsAt?: string | null;
   paymentFailed?: string | null; limits?: { ops: number; storage: number }; canManage?: boolean };
 export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
+export type Member = { email: string; added: number; active: boolean };
+export type Members = { plan: string; seats: number; room: number; owner: string; members: Member[] };
+export type DriveRef = { drive: string; owner: string; role: "owner" | "member"; plan: string };
+export type Drives = { current: string; email: string; role: "owner" | "member"; drives: DriveRef[] };
 export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null; signInWith?: { google: string | null; github: string | null } };
 
 export const api = {
@@ -72,6 +76,11 @@ export const api = {
   joinOpen: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string }; join: JoinReq }>("/api/join/open", { token }, false),
   joinInfo: (id: string) => json<JoinReq>(`/api/join/info?id=${encodeURIComponent(id)}`),
   joinDecide: (join_id: string, approve: boolean, folder: string, read_only: boolean) => post<JoinReq>("/api/join/decide", { join_id, approve, folder, read_only }),
+  members: () => json<Members>("/api/members"),
+  addMember: (email: string) => post<{ ok: boolean; members: Member[] }>("/api/members", { email }),
+  removeMember: (email: string) => json<{ ok: boolean; members: Member[] }>(`/api/members/${encodeURIComponent(email)}`, { method: "DELETE" }),
+  drives: () => json<Drives>("/api/drives"),
+  switchDrive: (drive: string) => post<{ session: string; drive: string; account: { email: string } }>("/api/drives/switch", { drive }),
   config: () => json<Config>("/api/config", {}, false),
   version: () => json<{ build: string | null }>("/api/version", { cache: "no-store" }, false),
   // A 404 means this deployment has no billing routes.

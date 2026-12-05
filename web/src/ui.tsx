@@ -12,6 +12,7 @@ const P: Record<string, string> = {
   chart: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   card: "M3 6h18v12H3zM3 10h18M7 15h3",
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
+  users: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21a7 7 0 0 1 14 0M16 3.5a4 4 0 0 1 0 7M18 14.5a6 6 0 0 1 4 6.5",
   upload: "M12 16V4M7 9l5-5 5 5M5 20h14",
   download: "M12 4v12M7 11l5 5 5-5M5 20h14",
   plus: "M12 5v14M5 12h14",

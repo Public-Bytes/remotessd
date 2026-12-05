@@ -66,6 +66,7 @@ const describe = (k: Key) => [
   k.folder === "/" ? "Whole drive" : `Only ${k.folder}`,
   k.readOnly ? "read-only" : "read and write",
   k.expires ? `expires ${fmtWhen(k.expires)}` : "no expiry",
+  ...(k.member ? [`made by ${k.member}`] : []),
 ].join(" · ");
 
 function KeyRow({ k, onOff }: { k: Key; onOff?: () => void }) {
