@@ -14,6 +14,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,8 +85,8 @@ func TestE2EELive(t *testing.T) {
 	e1, _ := sealEnvelope(dk, dev.pk, drive)
 	e2, _ := sealEnvelope(dk, rec.pk, drive)
 	r = liveJSON(t, "POST", base+"/api/e2ee/enable", key, nil, map[string]any{"envelopes": []any{
-		map[string]any{"fp": fingerprint(dev.pk), "label": "this device", "envelope": e1},
-		map[string]any{"fp": fingerprint(rec.pk), "label": "recovery kit", "envelope": e2}}})
+		map[string]any{"fp": fingerprint(dev.pk), "pk": b64.EncodeToString(dev.pk), "label": "this device", "self": true, "envelope": e1},
+		map[string]any{"fp": fingerprint(rec.pk), "pk": b64.EncodeToString(rec.pk), "label": "recovery kit", "envelope": e2}}})
 	if r["_status"].(float64) != 200 {
 		t.Fatalf("enable: %v", r)
 	}
@@ -98,7 +101,7 @@ func TestE2EELive(t *testing.T) {
 		t.Fatalf("mounting an encrypted drive without a key file must fail: %v", err)
 	}
 	api := newAPI()
-	if err := api.loadE2EE(kf); err != nil || api.crypt == nil {
+	if err := api.loadE2EE(kf); err != nil || api.crypt.Load() == nil {
 		t.Fatalf("load: %v", err)
 	}
 	f := &FS{api: api, cnt: cnt, cache: newDiskCache(t.TempDir(), 1<<30), batch: newBatcher(api, cnt, 4)}
@@ -188,32 +191,46 @@ func TestE2EELive(t *testing.T) {
 		t.Fatalf("listing after rename and link: %v", names)
 	}
 
-	// The same drive without the key: only ciphertext.
-	raw := newAPI()
-	rawList, err := raw.listDir("/")
-	if err != nil || len(rawList) != 1 || strings.Contains(rawList[0].Path, "Secret") {
-		t.Fatalf("raw root listing shows a plaintext name: %+v %v", rawList, err)
+	// The same drive without the key: only ciphertext. Plain requests (with the key number, without
+	// decryption) show what the server holds.
+	rawGet := func(path string, ep int) []byte {
+		req, _ := http.NewRequest("GET", base+path, nil)
+		req.Header.Set("authorization", "Bearer "+key)
+		if ep > 0 {
+			req.Header.Set("x-e2ee", strconv.Itoa(ep))
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return b
 	}
-	encDir := rawList[0].Path
-	rawEnts, _ := raw.listDir(encDir)
+	var rawList struct{ Entries []Meta }
+	json.Unmarshal(rawGet("/d/-/list?path=/&data=1", 1), &rawList)
+	if len(rawList.Entries) != 1 || strings.Contains(rawList.Entries[0].Path, "Secret") {
+		t.Fatalf("raw root listing shows a plaintext name: %+v", rawList)
+	}
+	encDir := rawList.Entries[0].Path
+	var rawIn struct{ Entries []Meta }
+	json.Unmarshal(rawGet("/d/-/list?data=1&path="+url.QueryEscape(encDir), 1), &rawIn)
+	rawEnts := rawIn.Entries
 	for _, e := range rawEnts {
 		if strings.Contains(e.Path, "notes") || strings.Contains(e.Path, "model") || bytes.Contains(e.Data, []byte("launch")) {
 			t.Fatalf("raw entry shows plaintext: %s %q", e.Path, e.Data)
 		}
 	}
-	rawSt, _ := raw.meta("GET", "stat", url.Values{"path": {api.crypt.encPath("/Secret Plans/model.bin")}}, nil)
+	var rawSt Meta
+	json.Unmarshal(rawGet("/d/-/stat?path="+url.QueryEscape(api.crypt.Load().encPath("/Secret Plans/model.bin")), 1), &rawSt)
 	for _, c := range rawSt.Chunks {
-		cb, _, err := raw.call("GET", "chunk", url.Values{"k": {c.Key}}, nil)
-		if err != nil || bytes.Contains(cb, marker) || bytes.Contains(cb, secret) {
-			t.Fatalf("a stored chunk holds plaintext (err %v)", err)
+		cb := rawGet("/d/-/chunk?k="+url.QueryEscape(c.Key), 0)
+		if bytes.Contains(cb, marker) || bytes.Contains(cb, secret) || len(cb) < 1000 {
+			t.Fatalf("a stored chunk holds plaintext, or was not read (%d bytes)", len(cb))
 		}
 	}
-	if _, err := raw.meta("POST", "mkdir", url.Values{"path": {"/plain"}}, nil); err == nil {
-		t.Fatal("a write without encryption was accepted on an encrypted drive")
-	}
-	sb, _, _ := raw.call("GET", "search", url.Values{"q": {"launch"}, "path": {"/"}}, nil)
-	if bytes.Contains(sb, []byte("notes")) {
-		t.Fatal("server search found plaintext")
+	if !bytes.Contains(rawGet("/d/-/list?path=/", 0), []byte("EE2EE")) {
+		t.Fatal("a read without the key number was answered")
 	}
 
 	// A second device gets the drive key only once a device that has it adds an envelope for it; the recovery
@@ -225,8 +242,9 @@ func TestE2EELive(t *testing.T) {
 	if err := newAPI().loadE2EE(kf2); err == nil {
 		t.Fatal("a device without an envelope opened the drive")
 	}
+	_ = dev2
 	e3, _ := sealEnvelope(api.cryptKeyForTest(dk), dev2.pk, drive)
-	r = liveJSON(t, "PUT", base+"/api/e2ee/envelopes", key, nil, map[string]any{"fp": fingerprint(dev2.pk), "label": "second laptop", "envelope": e3})
+	r = liveJSON(t, "PUT", base+"/api/e2ee/envelopes", key, nil, map[string]any{"fp": fingerprint(dev2.pk), "pk": b64.EncodeToString(dev2.pk), "label": "second laptop", "envelope": e3})
 	api2 := newAPI()
 	if err := api2.loadE2EE(kf2); err != nil {
 		t.Fatalf("second device: %v", err)
@@ -237,6 +255,45 @@ func TestE2EELive(t *testing.T) {
 	rkf, _ := json.Marshal(e2eeKeyFile{V: 1, Seed: b64.EncodeToString(rseed)})
 	if err := newAPI().loadE2EE(rkf); err != nil {
 		t.Fatalf("recovery kit: %v", err)
+	}
+
+	// A re-key (run by the CLI) while this client holds the old key: its next request is refused with
+	// EE2EEKEY, it opens the new envelope by itself and the request goes through.
+	if _, err := exec.LookPath("node"); err == nil {
+		cfg := t.TempDir()
+		os.WriteFile(filepath.Join(cfg, "e2ee-"+drive+".json"), kf, 0o600)
+		cmd := exec.Command("node", filepath.Join("..", "cli", "remotessd.mjs"), "e2ee", "rekey")
+		cmd.Env = append(os.Environ(), "REMOTESSD_URL="+base, "REMOTESSD_KEY="+key, "REMOTESSD_CONFIG_DIR="+cfg, "REMOTESSD_E2EE_KEY_FILE=")
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "uses key 2") {
+			t.Fatalf("rekey: %v %s", err, out)
+		}
+		old := api.crypt.Load()
+		b, _, err := api.call("GET", "read", url.Values{"path": {"/Secret Plans/renamed notes.txt"}, "inlineOnly": {"1"}}, nil)
+		if err != nil || !bytes.Equal(b, secret) || api.crypt.Load() == old || api.crypt.Load().epoch != 2 {
+			t.Fatalf("read after the re-key: %q %v", b, err)
+		}
+		st2, err := api.meta("GET", "stat", url.Values{"path": {"/Secret Plans/model.bin"}}, nil)
+		if err != nil || st2.Size != int64(len(big)) {
+			t.Fatalf("stat after the re-key: %+v %v", st2, err)
+		}
+		var got2 []byte
+		for _, c := range st2.Chunks {
+			cb, _, err := api.call("GET", "chunk", url.Values{"k": {c.Key}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got2 = append(got2, cb...)
+		}
+		if !bytes.Equal(got2, big) {
+			t.Fatal("the big file differs after the re-key")
+		}
+		if _, err := f.batch.do(map[string]any{"op": "commit", "path": "/Secret Plans/after.txt", "f": map[string]any{"len": 5}}, []byte("after")); err != nil {
+			t.Fatal("write after the re-key", err)
+		}
+		lb, _, err := api.call("GET", "read", url.Values{"path": {"/Secret Plans/link"}}, nil)
+		if err != nil || string(lb) != "renamed notes.txt" {
+			t.Fatalf("link after the re-key: %q %v", lb, err)
+		}
 	}
 	t.Logf("drive %s: %d raw entries under %s, all ciphertext", drive, len(rawEnts), encDir)
 }

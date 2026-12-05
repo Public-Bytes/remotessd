@@ -215,3 +215,39 @@ func TestXWingVectors(t *testing.T) {
 		}
 	}
 }
+
+// TestE2EESkipsOtherKeys: a list answer drops entries this key can't decrypt (a re-key's copy, or files
+// already re-encrypted with a newer key), and change feed events for them are ignored.
+func TestE2EESkipsOtherKeys(t *testing.T) {
+	k1, k2 := make([]byte, 32), make([]byte, 32)
+	rand.Read(k1)
+	rand.Read(k2)
+	c1, _ := newDriveCrypt(k1)
+	c2, _ := newDriveCrypt(k2)
+	body, _ := json.Marshal(map[string]any{"entries": []any{
+		map[string]any{"path": c1.encPath("/mine.txt"), "kind": "f", "size": 40},
+		map[string]any{"path": c2.encPath("/theirs.txt"), "kind": "f", "size": 40},
+		map[string]any{"path": rekeyDir, "kind": "d", "size": 0},
+	}, "next": "abc"})
+	out, err := c1.response(body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r struct {
+		Entries []Meta
+		Next    string
+	}
+	json.Unmarshal(out, &r)
+	if len(r.Entries) != 1 || r.Entries[0].Path != "/mine.txt" || r.Next != "abc" {
+		t.Fatalf("got %+v", r)
+	}
+	for _, ev := range []event{{Type: "commit", Path: rekeyDir + "/x"}, {Type: "commit", Path: c2.encPath("/a")}, {Type: "rekey", Path: "/"}} {
+		if c1.decEvent(&ev) {
+			t.Fatalf("event %+v should be ignored", ev)
+		}
+	}
+	ev := event{Type: "rename", Path: c1.encPath("/a"), To: c1.encPath("/b")}
+	if !c1.decEvent(&ev) || ev.Path != "/a" || ev.To != "/b" {
+		t.Fatalf("event %+v", ev)
+	}
+}

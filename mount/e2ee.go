@@ -204,6 +204,7 @@ type driveCrypt struct {
 	nameIV    []byte
 	hash      cipher.Block
 	gear      [256]uint32 // content-defined chunking table derived from the drive key (cdc.go)
+	epoch     int         // the drive key's number, sent as x-e2ee
 }
 
 func subkey(dk []byte, label string) []byte {

@@ -2122,7 +2122,8 @@ func (j *Journal) result(r *jrec, m *Meta, err error, inline []byte) {
 // holds reports an answer that says "not now" and can pass: a spent quota or rate limit (429), full
 // storage (507, ENOSPC) or a key the drive refuses for the moment (401).
 func (e *apiErr) holds() bool {
-	return e.status == 429 || e.status == 401 || e.status == 507 || e.errno == "ENOSPC"
+	// 423: an end-to-end encrypted drive is being re-keyed; writes work again when it finishes.
+	return e.status == 429 || e.status == 401 || e.status == 507 || e.status == 423 || e.errno == "ENOSPC"
 }
 
 // retry decides what a failed request does. A network error, a 5xx answer or a holds() answer keeps

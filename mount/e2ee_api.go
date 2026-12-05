@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -251,24 +252,40 @@ func (c *driveCrypt) response(b []byte, _ http.Header) ([]byte, error) {
 	if err := dec.Decode(&v); err != nil {
 		return b, nil
 	}
-	if err := c.walkAny(v); err != nil {
+	v, err := c.walkAny(v)
+	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(v)
 }
 
-func (c *driveCrypt) walkAny(v any) error {
+// rekeyDir is where a re-key writes its re-encrypted copy (docs/e2ee.md); clients don't show it.
+const rekeyDir = "/.rssd-rekey"
+
+// errSkip marks an entry whose name this key can't decrypt: a re-key's copy, or a file already
+// re-encrypted with a newer key. Such entries are left out of lists.
+var errSkip = errors.New("e2ee: entry encrypted with another key")
+
+// walkAny translates v and returns it; a list loses the entries walk can't decrypt.
+func (c *driveCrypt) walkAny(v any) (any, error) {
 	switch x := v.(type) {
 	case map[string]any:
-		return c.walk(x)
+		return x, c.walk(x)
 	case []any:
+		out := x[:0]
 		for _, e := range x {
-			if err := c.walkAny(e); err != nil {
-				return err
+			nv, err := c.walkAny(e)
+			if errors.Is(err, errSkip) {
+				continue
 			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, nv)
 		}
+		return out, nil
 	}
-	return nil
+	return v, nil
 }
 
 func (c *driveCrypt) walk(m map[string]any) error {
@@ -289,12 +306,14 @@ func (c *driveCrypt) walk(m map[string]any) error {
 		if entry && (k == "chunks" || k == "data") {
 			continue
 		}
-		if k == "next" || k == "cursor" || k == "after" {
+		if k == "next" || k == "cursor" || k == "after" || k == "missing" {
 			continue // opaque position markers, sent back as they came
 		}
-		if err := c.walkAny(v); err != nil {
+		nv, err := c.walkAny(v)
+		if err != nil {
 			return err
 		}
+		m[k] = nv
 	}
 	return nil
 }
@@ -304,7 +323,7 @@ func (c *driveCrypt) entry(m map[string]any) error {
 		if s, ok := m[k].(string); ok && s != "" {
 			d, err := c.decPath(s)
 			if err != nil {
-				return fmt.Errorf("%w (%s)", err, k)
+				return fmt.Errorf("%w: %s %s", errSkip, k, s)
 			}
 			m[k] = d
 		}
@@ -374,16 +393,41 @@ func linkCode(fp string) string {
 	return strings.Join(parts, "-")
 }
 
-// decEvent turns a change feed event's paths back into plaintext.
-func (c *driveCrypt) decEvent(ev *event) {
-	if p, err := c.decPath(ev.Path); err == nil {
-		ev.Path = p
+// decEvent turns a change feed event's paths back into plaintext. It returns false for an event the mount
+// should not act on: a re-key's copy, or names this key can't decrypt.
+func (c *driveCrypt) decEvent(ev *event) bool {
+	if ev.Type == "rekey" || ev.Path == rekeyDir || strings.HasPrefix(ev.Path, rekeyDir+"/") {
+		return false
 	}
+	p, err := c.decPath(ev.Path)
+	if err != nil {
+		return false
+	}
+	ev.Path = p
 	if ev.To != "" {
-		if p, err := c.decPath(ev.To); err == nil {
-			ev.To = p
+		if p, err = c.decPath(ev.To); err != nil {
+			return false
 		}
+		ev.To = p
 	}
+	return true
+}
+
+// reloadE2EE opens the drive key again after a re-key (the drive answered EE2EEKEY, or sent a rekey
+// event). Paths and plaintext in the cache and journal stay valid, since they never held ciphertext.
+func (a *API) reloadE2EE(old *driveCrypt) error {
+	a.reload.Lock()
+	defer a.reload.Unlock()
+	if a.crypt.Load() != old {
+		return nil // another request already did it
+	}
+	err := a.loadE2EE(a.keyFile)
+	if err != nil {
+		log.Printf("e2ee: opening the new drive key: %v", err)
+	} else {
+		log.Printf("e2ee: the drive was re-keyed; now using key %d", a.crypt.Load().epoch)
+	}
+	return err
 }
 
 // loadE2EE opens the drive key with this device's key file: it asks the drive for the envelope stored under
@@ -415,6 +459,7 @@ func (a *API) loadE2EE(keyFile []byte) error {
 	}
 	var r struct {
 		Enabled  bool      `json:"enabled"`
+		Epoch    int       `json:"epoch"`
 		Envelope *Envelope `json:"envelope"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -434,6 +479,12 @@ func (a *API) loadE2EE(keyFile []byte) error {
 	if err != nil {
 		return err
 	}
-	a.crypt, err = newDriveCrypt(dk)
-	return err
+	c, err := newDriveCrypt(dk)
+	if err != nil {
+		return err
+	}
+	c.epoch = max(r.Epoch, 1)
+	a.keyFile = keyFile
+	a.crypt.Store(c)
+	return nil
 }

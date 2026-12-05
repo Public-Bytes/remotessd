@@ -205,8 +205,11 @@ type API struct {
 	// Uploads a program is waiting for (a lock file's content). While there are any, background
 	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
 	urgent atomic.Int32
-	// Set for an end-to-end encrypted drive: requests and answers are translated (e2ee_api.go).
-	crypt *driveCrypt
+	// Set for an end-to-end encrypted drive: requests and answers are translated (e2ee_api.go). Swapped for
+	// the new key when a re-key finishes; keyFile is kept to open the new envelope.
+	crypt   atomic.Pointer[driveCrypt]
+	keyFile []byte
+	reload  sync.Mutex
 }
 
 // chunkPrefix is the start of the drive's chunk keys: its own name. A key for one drive may name it "-"
@@ -296,9 +299,11 @@ func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.H
 // requests don't wait behind their bytes in one connection's send buffer).
 func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
 	var post respFn
-	if a.crypt != nil {
+	q0, body0 := q, body
+	cr := a.crypt.Load()
+	if cr != nil {
 		var err error
-		if q, body, post, err = a.crypt.request(a.chunkPrefix, method, op, q, body); err != nil {
+		if q, body, post, err = cr.request(a.chunkPrefix, method, op, q, body); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -335,8 +340,8 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		if gz {
 			req.Header.Set("x-gz", "1")
 		}
-		if a.crypt != nil {
-			req.Header.Set("x-e2ee", "1")
+		if cr != nil {
+			req.Header.Set("x-e2ee", strconv.Itoa(cr.epoch))
 		}
 		t0 := time.Now()
 		hc := a.hc
@@ -380,6 +385,12 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 			json.Unmarshal(b, &m)
 			if res.StatusCode == 429 {
 				log.Printf("drive refused request (429): cap reached")
+			}
+			// The drive key changed (a re-key finished): open the new envelope and send the request again.
+			if cr != nil && res.StatusCode == 409 && m.Errno == "EE2EEKEY" && a.reloadE2EE(cr) == nil {
+				<-a.sem
+				defer func() { a.sem <- struct{}{} }()
+				return a.callOn(bulk, method, op, q0, body0)
 			}
 			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno, retry: retryAfter(res.Header, &m.RetryAfter)}
 		}
@@ -1259,8 +1270,13 @@ func (f *FS) watchOnce() error {
 			evs = []event{ev}
 		}
 		for _, ev := range evs {
-			if f.api.crypt != nil {
-				f.api.crypt.decEvent(&ev)
+			if c := f.api.crypt.Load(); c != nil {
+				if ev.Type == "rekey" {
+					go f.api.reloadE2EE(c)
+				}
+				if !c.decEvent(&ev) {
+					continue
+				}
 			}
 			f.cnt.misc("feedEvents", 1)
 			if ev.C == f.api.cid {
@@ -3084,8 +3100,8 @@ func (f *FS) endUrgent() {
 func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64, urgent bool) (*Meta, error) {
 	t0 := time.Now()
 	g := &gear
-	if f.api.crypt != nil {
-		g = &f.api.crypt.gear
+	if c := f.api.crypt.Load(); c != nil {
+		g = &c.gear
 	}
 	pieces, err := cdcSplitG(r, size, g)
 	if err != nil {
@@ -3449,16 +3465,22 @@ func main() {
 		hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}, sem: make(chan struct{}, 64), cnt: cnt}
 	// An end-to-end encrypted drive needs this device's key file; a plain drive must not get one.
 	var keyFile []byte
+	// "-": the key file comes on stdin (the desktop app passes it from the system keychain that way).
 	if kf := os.Getenv("DRIVE_E2EE_KEY_FILE"); kf != "" {
 		var err error
-		if keyFile, err = os.ReadFile(kf); err != nil {
+		if kf == "-" {
+			keyFile, err = io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		} else {
+			keyFile, err = os.ReadFile(kf)
+		}
+		if err != nil {
 			log.Fatalf("e2ee key file: %v", err)
 		}
 	}
 	if err := api.loadE2EE(keyFile); err != nil {
 		log.Fatal(err)
 	}
-	if api.crypt != nil {
+	if api.crypt.Load() != nil {
 		log.Printf("end-to-end encrypted drive: names and contents are encrypted on this device")
 	}
 	// One mount per cache directory: a second client would wipe the first one's staging files and
