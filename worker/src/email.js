@@ -7,6 +7,11 @@
 //   "relay"      posts the message to EMAIL_RELAY_URL with the FORWARD_SECRET header, for a deployment whose
 //                sending domain's zone is in another Cloudflare account; the forwarder (forward/) in that
 //                account sends it with its own send_email binding.
+//   "nightmail"  posts the message to Nightmail's API (an Amazon SES based email API) with the NIGHTMAIL_API_KEY
+//                secret, from EMAIL_FROM. The sending domain must be verified in the Nightmail workspace.
+// EMAIL_FALLBACK (optional) names a second mode from the list above. When the first send fails for any reason
+// (a refusal, a sending limit, the service unreachable), the same message goes out through the fallback, and
+// only the fallback's error reaches the caller.
 import { log, count, emailId } from "./obs.js";
 import { sha } from "./account-drive.js";
 import { FORWARD_HEADER } from "./forwarded.js";
@@ -14,6 +19,16 @@ import { FORWARD_HEADER } from "./forwarded.js";
 export async function sendEmail(env, msg) {
   const mode = env.EMAIL_MODE || "log";
   count("emails");
+  const fallback = env.EMAIL_FALLBACK && env.EMAIL_FALLBACK !== mode ? env.EMAIL_FALLBACK : null;
+  if (!fallback) return sendWith(env, mode, msg);
+  try { return await sendWith(env, mode, msg); }
+  catch (e) {
+    log("warn", "email_fallback", { from: mode, to: fallback, code: (e && e.code) || null });
+    return sendWith(env, fallback, msg);
+  }
+}
+
+async function sendWith(env, mode, msg) {
   // Test deployments only: EMAIL_SIMULATE_ERROR="E_DAILY_LIMIT_EXCEEDED" makes every send fail with that
   // code, to check what people see when the sending quota is used up.
   if (env.EMAIL_SIMULATE_ERROR && env.ENV !== "production") {
@@ -50,6 +65,27 @@ export async function sendEmail(env, msg) {
     }
     log("info", "email_sent", { to: await emailId(env, msg.to), messageId: b.id });
     return { ok: true, mode, id: b.id };
+  }
+  if (mode === "nightmail") {
+    if (!env.NIGHTMAIL_API_KEY || !env.EMAIL_FROM) throw new Error("NIGHTMAIL_API_KEY or EMAIL_FROM missing");
+    let r, b = {};
+    try {
+      r = await fetch(env.NIGHTMAIL_URL || "https://nightmail.dev/v1/emails/send", { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${env.NIGHTMAIL_API_KEY}` },
+        body: JSON.stringify({ from: env.EMAIL_FROM, to: msg.to, subject: msg.subject, text: msg.text, html: msg.html }) });
+      b = await r.json().catch(() => ({}));
+    } catch (e) {
+      log("error", "email_failed", { to: await emailId(env, msg.to), mode, message: String(e && e.message || e) });
+      throw e;
+    }
+    if (!r.ok) {
+      const code = (b.error && b.error.code) || String(r.status);
+      log("error", "email_failed", { to: await emailId(env, msg.to), mode, code, status: r.status });
+      const e = new Error((b.error && b.error.message) || "nightmail answered " + r.status); e.code = code; throw e;
+    }
+    const id = b.id || (b.data && b.data.id) || null;
+    log("info", "email_sent", { to: await emailId(env, msg.to), mode, messageId: id });
+    return { ok: true, mode, id };
   }
   throw new Error("unknown EMAIL_MODE " + mode);
 }
