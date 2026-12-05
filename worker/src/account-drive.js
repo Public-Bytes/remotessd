@@ -58,7 +58,7 @@ const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
 const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge"]);
-const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end", "clone_charge"]);
+const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
 // counted in operations at list prices (docs/billing.md has the sources):
@@ -94,8 +94,9 @@ export function segments(chunks, start, end) {
 }
 const isActive = (k) => !k.revoked && !(k.expires && Date.now() >= k.expires);
 const KEY_KEEP = 24 * 3600 * 1000; // a revoked or expired key stays listed this long, then its row is deleted
+// member: the team member's email for a key made by (or for) a member of a Team drive; null for the owner's keys.
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
-  revoked: k.revoked || null, created: k.created, active: isActive(k) });
+  revoked: k.revoked || null, created: k.created, active: isActive(k), member: k.member || null });
 
 export class AccountDrive extends BaseDrive {
   constructor(ctx, env) {
@@ -154,6 +155,8 @@ export class AccountDrive extends BaseDrive {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);`);
+    // Drives created before team members existed have no member column.
+    if (!this.sql.exec("PRAGMA table_info(keys)").toArray().some((c) => c.name === "member")) this.sql.exec("ALTER TABLE keys ADD COLUMN member TEXT");
     this.load();
   }
   load() {
@@ -284,6 +287,7 @@ export class AccountDrive extends BaseDrive {
     // Rolling the whole drive back undoes everyone's work, so only a person can do it. Agents undo single
     // files (revert, undelete).
     if (name === "restore" && k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "restoring the whole drive needs a signed-in session; agent keys can revert or undelete single files");
+    if (name === "restore" && k.member) return err(403, "EACCES", "only the team's owner can restore the whole drive; members can revert or undelete single files");
     const write = isWrite(name, auth);
     if (write && k.ro) return err(403, "EROFS", "this key is read-only");
     const s = k.scope;
@@ -554,7 +558,8 @@ export class AccountDrive extends BaseDrive {
           this.setAcct("created", Date.now()); if (a.hint) this.setAcct("hint", a.hint);
         }
         const id = hex(crypto.getRandomValues(new Uint8Array(6)));
-        const row = { id, hash: a.h, kind: "session", name: "session", scope: null, ro: 0, expires: Date.now() + (a.ttl ? a.ttl * 1000 : SESSION_TTL), revoked: null, created: Date.now() };
+        const row = { id, hash: a.h, kind: "session", name: "session", scope: null, ro: 0, expires: Date.now() + (a.ttl ? a.ttl * 1000 : SESSION_TTL), revoked: null, created: Date.now(),
+          member: a.member || null };
         this.insertKey(row);
         let colo = null;
         if (fresh || a.where) { // where this Durable Object runs, from Cloudflare's trace endpoint
@@ -574,9 +579,14 @@ export class AccountDrive extends BaseDrive {
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const folder = norm(a.folder || "/"), now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
-          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: null, revoked: null, created: now };
+          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: null, revoked: null, created: now, member: a.member || null };
         this.insertKey(row);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
+      }
+      case "member_revoke": { // internal: a member was removed (email), or the drive left the Team plan (all)
+        let n = 0;
+        for (const x of [...this.keys.values()]) if (x.member && isActive(x) && (a.all || x.member === a.email)) { this.revoke(x.id); n++; }
+        return { status: 200, revoked: n };
       }
       case "meter": // internal: spending guard totals for /__stats
         this.flushUsage();
@@ -626,7 +636,7 @@ export class AccountDrive extends BaseDrive {
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list": { // oldest first, a page of at most 1000 starting at offset; next is the offset of the following page
-        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created);
+        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket" && (!k.member || x.member === k.member)).sort((x, y) => x.created - y.created);
         const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
         return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
       }
@@ -648,15 +658,15 @@ export class AccountDrive extends BaseDrive {
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
-          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: ttl ? now + ttl * 1000 : null, revoked: null, created: now };
+          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: ttl ? now + ttl * 1000 : null, revoked: null, created: now, member: k.member || null };
         this.insertKey(row);
         if (a.replaceSame) for (const x of [...this.keys.values()])
-          if (x.id !== row.id && x.kind === "agent" && x.name === row.name && !x.scope && !x.ro && isActive(x)) this.revoke(x.id);
+          if (x.id !== row.id && x.kind === "agent" && x.name === row.name && (x.member || null) === row.member && !x.scope && !x.ro && isActive(x)) this.revoke(x.id);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
       }
       case "keys_revoke": {
         const t = this.keysById.get(String(a.id || ""));
-        if (!t) return err(404, "ENOENT", "no such key");
+        if (!t || (k.member && t.member !== k.member)) return err(404, "ENOENT", "no such key");
         this.revoke(t.id);
         return { status: 200, ...publicKey(this.keysById.get(t.id)) };
       }
@@ -664,8 +674,9 @@ export class AccountDrive extends BaseDrive {
     return err(400, "EINVAL", "bad op");
   }
   insertKey(r, replace) {
-    this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created) VALUES(?,?,?,?,?,?,?,?,?)`,
-      r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created);
+    r.member = r.member || null;
+    this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created,member) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created, r.member);
     this.keys.set(r.hash, r); this.keysById.set(r.id, r);
   }
   // Deletes the rows of keys that were revoked or expired more than KEY_KEEP ago.
