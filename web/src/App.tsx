@@ -138,7 +138,7 @@ export function App() {
           ))}
         </nav>
         <div className="foot tiny">
-          {member ? <span className="plan-badge" data-testid="team-of">Team drive of {teamOwner}</span>
+          {member ? <span data-testid="team-of" style={{ overflowWrap: "anywhere" }}>Team drive of {teamOwner}</span>
             : usage && <Link to="/billing" className="plan-badge" onClick={() => setDrawer(false)}>{usage.planName} plan</Link>}
           <span style={{ overflowWrap: "anywhere" }}>{session.email}</span>
         </div>
