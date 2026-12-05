@@ -11,6 +11,12 @@
 //       it: /signin?token=... in the web app, or `next` with ?token=... for the MCP server. The existing link
 //       verification then signs the person in, so accounts are matched by email and MAX_ACCOUNTS and
 //       sessions behave exactly as for email sign-in. No email is sent.
+//   ?app=<challenge> on start, for the desktop app: its window can't finish the provider's sign-in (Google
+//       refuses embedded browsers, and the app opens other sites in the system browser). The app opens start
+//       in the system browser with a random 43-character challenge, and the callback shows a six-digit code
+//       there instead of redirecting. The person types the code into the app, which redeems it with the same
+//       challenge + code check as an emailed code (POST /api/auth/verify, five attempts). The code reaches the
+//       app only through the person, so a link someone else sends can't sign them in elsewhere.
 //
 // Configuration per provider: GOOGLE_CLIENT_ID (var) and GOOGLE_CLIENT_SECRET (secret); GITHUB_CLIENT_ID (var)
 // and GITHUB_CLIENT_SECRET (secret). The redirect URI registered with the provider is
@@ -50,6 +56,7 @@ const PROVIDERS = {
 const NAME = { google: "Google", github: "GitHub" };
 const ROUTE = /^\/api\/auth\/(google|github)\/(start|callback)$/;
 const COOKIE = "__Host-rssd-oauth";
+const APP_RE = /^[A-Za-z0-9_-]{43}$/;
 const FLOW_TTL = 600; // seconds the browser has to finish at the provider
 
 const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -73,11 +80,11 @@ function allowedNext(env, raw) {
 function readCookie(req) {
   const m = (req.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_.-]+)`));
   if (!m) return null;
-  const [provider, state, verifier, next] = m[1].split(".");
+  const [provider, state, verifier, next, appChallenge] = m[1].split(".");
   if (!provider || !state || !verifier) return null;
   let n = null;
   if (next) { try { n = dec(next); } catch { return null; } }
-  return { provider, state, verifier, next: n };
+  return { provider, state, verifier, next: n, app: APP_RE.test(appChallenge || "") ? appChallenge : null };
 }
 
 const clearCookie = `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
@@ -89,8 +96,20 @@ function failTo(env, u, next, msg) {
   return new Response(null, { status: 302, headers: { location: to.toString(), "set-cookie": clearCookie, "cache-control": "no-store" } });
 }
 
-// `mintLink(email)` stores a one-time sign-in link for a verified address and returns its token.
-export async function oauthSignIn(req, env, u, path, { mintLink, safeEq }) {
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+function codePage(name, code) {
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in code</title>
+<body style="font:16px/1.5 system-ui,sans-serif;max-width:30em;margin:3em auto;padding:0 16px;text-align:center"><h1>remoteSSD</h1>
+<p>You signed in with ${esc(name)}. Enter this code in the remoteSSD app:</p>
+<p style="font:600 40px/1.2 ui-monospace,monospace;letter-spacing:.15em;margin:.6em 0" data-testid="app-code">${esc(code)}</p>
+<p style="color:#666;font-size:.9em">It works once and expires in 15 minutes. You can close this tab afterwards.</p>`,
+    { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
+      "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'", "set-cookie": clearCookie } });
+}
+
+// `mintLink(email)` stores a one-time sign-in link for a verified address and returns its token;
+// `mintCode(email, challenge)` stores a six-digit code for the desktop app's challenge and returns the code.
+export async function oauthSignIn(req, env, u, path, { mintLink, mintCode, safeEq }) {
   const m = path.match(ROUTE);
   if (!m || req.method !== "GET") return null;
   const [, name, step] = m;
@@ -101,12 +120,14 @@ export async function oauthSignIn(req, env, u, path, { mintLink, safeEq }) {
   if (step === "start") {
     const next = allowedNext(env, u.searchParams.get("next"));
     if (next === undefined) return Response.json({ errno: "EINVAL", error: "next is not an allowed sign-in page" }, { status: 400 });
+    const appChallenge = u.searchParams.get("app");
+    if (appChallenge && (next || !APP_RE.test(appChallenge))) return Response.json({ errno: "EINVAL", error: "app must be a 43-character challenge" }, { status: 400 });
     const state = b64url(rand(24)), verifier = b64url(rand(32));
     const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
     const to = new URL(p.authUrl);
     for (const [k, v] of Object.entries({ client_id: env[p.id], redirect_uri: redirectUri, response_type: "code", state,
       code_challenge: challenge, code_challenge_method: "S256", ...p.authParams })) to.searchParams.set(k, v);
-    const value = [name, state, verifier, next ? enc(next.toString()) : ""].join(".");
+    const value = [name, state, verifier, next ? enc(next.toString()) : "", appChallenge || ""].join(".");
     return new Response(null, { status: 302, headers: { location: to.toString(), "cache-control": "no-store",
       "set-cookie": `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${FLOW_TTL}` } });
   }
@@ -134,6 +155,7 @@ export async function oauthSignIn(req, env, u, path, { mintLink, safeEq }) {
     return failTo(env, u, next, `Couldn't reach ${NAME[name]}. Try again in a moment.`);
   }
 
+  if (c.app) return codePage(NAME[name], await mintCode(email, c.app));
   const token = await mintLink(email);
   const to = next ? new URL(next) : new URL(`${env.LINK_BASE || (env.PUBLIC_URL || u.origin) + "/signin"}`);
   to.searchParams.set("token", token);

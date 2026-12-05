@@ -19,6 +19,13 @@ function CodeBoxes({ value, bad, disabled, onChange }: { value: string; bad: boo
 
 // Sign in by email link: enter email -> "check your inbox" -> the emailed link opens /signin?token=...,
 // which signs in with a POST (so mail scanners that open links can't use it up) and lands in the app.
+// The desktop app shows this page in its own window, which can't finish a Google or GitHub sign-in (Google
+// refuses embedded browsers, and the app opens other sites in the system browser). There the provider opens in
+// the system browser and shows a six-digit code, which is entered here like an emailed code.
+const IN_APP = /remoteSSD-Desktop\//.test(navigator.userAgent);
+const randomChallenge = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
 export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const qs = new URLSearchParams(location.search);
   const token = qs.get("token");
@@ -29,6 +36,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const [email, setEmail] = useState(session.email || "");
   // error=: a Google or GitHub sign-in that came back without signing in (src/oauth.js in the Worker).
   const [err, setErr] = useState<string | null>(qs.get("error"));
+  const [via, setVia] = useState<string | null>(null); // "Google" or "GitHub" while waiting for the browser's code
   const [providers, setProviders] = useState<{ google: string | null; github: string | null }>({ google: null, github: null });
   const [challenge, setChallenge] = useState("");
   const [code, setCode] = useState("");
@@ -65,7 +73,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
     // A visible challenge wants a click first; sending without it would only be refused for a new address.
     if (ts.shown && !(await ts.token(0))) { setErr("Tick the box below to confirm you're a person, then send the code."); return; }
     setBusy(true); setErr(null);
-    try { const r = await api.requestCode(email.trim(), await ts.token()); setChallenge(r.challenge); setCode(""); setStep("sent"); }
+    try { const r = await api.requestCode(email.trim(), await ts.token()); setChallenge(r.challenge); setCode(""); setVia(null); setStep("sent"); }
     catch (x) { setErr(x instanceof ApiError ? sentence(x.message) : "Couldn't reach remoteSSD. Check your connection and try again."); }
     finally { setBusy(false); ts.reset(); }
   };
@@ -86,23 +94,30 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
             </label>
             {err && <div className="notice err" role="alert">{err}</div>}
             <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in code"}</button>
-            {providers.google && <a className="btn" href={providers.google} data-testid="google-signin">Continue with Google</a>}
-            {providers.github && <a className="btn" href={providers.github} data-testid="github-signin">Continue with GitHub</a>}
+            {([["google", "Google"], ["github", "GitHub"]] as const).map(([k, name]) => providers[k] && (IN_APP
+              ? <button key={k} type="button" data-testid={k + "-signin"} onClick={() => {
+                  const c = randomChallenge();
+                  window.open(`${providers[k]}?app=${c}`, "_blank");
+                  setChallenge(c); setCode(""); setErr(null); setVia(name); setStep("sent");
+                }}>Continue with {name}</button>
+              : <a key={k} className="btn" href={providers[k]!} data-testid={k + "-signin"}>Continue with {name}</a>))}
           </form>
         )}
         {!token && <div ref={ts.el} className={ts.shown ? "turnstile shown" : "turnstile"} data-testid="turnstile" />}
         {step === "sent" && (
           <div className="stack" data-testid="check-inbox">
-            <h1 style={{ fontSize: 20 }}>Check your inbox</h1>
-            <p className="muted">We sent a six-digit code to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>
+            <h1 style={{ fontSize: 20 }}>{via ? "Finish in your browser" : "Check your inbox"}</h1>
+            {via
+              ? <p className="muted">We opened {via} in your browser. After you sign in there, enter the six-digit code it shows.</p>
+              : <p className="muted">We sent a six-digit code to <b style={{ color: "var(--ink)" }}>{email}</b>. It works once and expires in 15 minutes.</p>}
             <form className="stack" onSubmit={(e) => { e.preventDefault(); submitCode(code); }}>
               <CodeBoxes value={code} bad={!!err} disabled={busy} onChange={(v) => { setCode(v); setErr(null); if (v.length === 6) submitCode(v); }} />
               <button className="primary" disabled={busy || code.length !== 6}>{busy ? "Checking…" : "Sign in"}</button>
             </form>
             {err && <div className="notice err" role="alert">{err}</div>}
             <div className="row wrap">
-              <button onClick={() => send()} disabled={busy}>{busy ? "Sending…" : "Send again"}</button>
-              <button className="ghost" disabled={busy} onClick={() => { setStep("email"); setErr(null); }}>Use another email</button>
+              {!via && <button onClick={() => send()} disabled={busy}>{busy ? "Sending…" : "Send again"}</button>}
+              <button className="ghost" disabled={busy} onClick={() => { setStep("email"); setErr(null); setVia(null); }}>{via ? "Back" : "Use another email"}</button>
             </div>
           </div>
         )}

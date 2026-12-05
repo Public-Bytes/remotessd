@@ -126,6 +126,14 @@ async function api(req, env, u) {
     const token = b64url(rand(32)), now = Date.now();
     await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr) VALUES(?,?,?,0,?,0)").bind(await sha(token), email, now + LINK_TTL, now).run();
     return token;
+  }, mintCode: async (email, challenge) => {
+    // Same row as an emailed code (links.code_hash), so POST /api/auth/verify redeems it with its five attempts.
+    let value;
+    do { value = crypto.getRandomValues(new Uint32Array(1))[0]; } while (value >= 4294000000);
+    const code = String(value % 1000000).padStart(6, "0"), now = Date.now();
+    await db.prepare("INSERT OR REPLACE INTO links(hash,email,expires,used,created,new_addr,code_hash) VALUES(?,?,?,0,?,0,?)")
+      .bind(await sha(challenge), email, now + LINK_TTL, now, await sha(challenge + ":" + code)).run();
+    return code;
   } });
   if (g) return g;
 

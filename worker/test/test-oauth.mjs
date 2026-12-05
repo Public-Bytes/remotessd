@@ -7,7 +7,9 @@ const safeEq = async (given, secret) => !!secret && typeof given === "string" &&
 const env = { PUBLIC_URL: "https://app.example", LINK_BASE: "https://app.example/signin", SIGNIN_ORIGINS: "https://mcp.example",
   GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsecret", GITHUB_CLIENT_ID: "hid", GITHUB_CLIENT_SECRET: "hsecret" };
 const minted = [];
-const deps = { safeEq, mintLink: async (email) => { minted.push(email); return "TOKEN" + minted.length; } };
+const codes = [];
+const deps = { safeEq, mintLink: async (email) => { minted.push(email); return "TOKEN" + minted.length; },
+  mintCode: async (email, challenge) => { codes.push({ email, challenge }); return "123456"; } };
 const call = (url, cookie, e = env) => {
   const u = new URL(url);
   const req = new Request(url, { headers: cookie ? { cookie } : {} });
@@ -121,3 +123,23 @@ console.log("PASS GitHub uses the primary verified address and returns to the MC
   assert.equal(minted.length, before);
 }
 console.log("PASS GitHub token errors, unverified addresses and a cancel get no link");
+
+// Desktop app: ?app=<challenge> ends on a page with a six-digit code for that challenge, not a redirect.
+{
+  const ch = "A".repeat(43);
+  const r0 = await call(`https://app.example/api/auth/google/start?app=${ch}`);
+  assert.equal(r0.status, 302);
+  const cookie = r0.headers.get("set-cookie").split(";")[0], state = new URL(r0.headers.get("location")).searchParams.get("state");
+  provider = { "oauth2.googleapis.com/token": { body: { access_token: "AT" } },
+    "openidconnect.googleapis.com/v1/userinfo": { body: { email: "App@Example.com", email_verified: true } } };
+  const before = minted.length;
+  const r = await call(`https://app.example/api/auth/google/callback?code=C&state=${state}`, cookie);
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /123456/);
+  assert.deepEqual(codes.at(-1), { email: "app@example.com", challenge: ch });
+  assert.equal(minted.length, before);
+  assert.match(r.headers.get("set-cookie"), /Max-Age=0/);
+  assert.equal((await call("https://app.example/api/auth/google/start?app=short")).status, 400);
+  assert.equal((await call(`https://app.example/api/auth/github/start?app=${ch}&next=${encodeURIComponent("https://mcp.example/a")}`)).status, 400);
+}
+console.log("PASS the desktop app's challenge gets a six-digit code page, and a bad challenge is refused");
