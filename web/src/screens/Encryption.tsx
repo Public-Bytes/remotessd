@@ -16,7 +16,7 @@ export function useCrypt() {
 // Shown where the drive's files would be when the drive is end-to-end encrypted and this device hasn't
 // opened its key: unlock with this device's key, ask for access from a device that has it, or use the
 // recovery kit.
-export function Unlock({ onOpen }: { onOpen?: () => void }) {
+export function Unlock({ onOpen, title, note }: { onOpen?: () => void; title?: string; note?: string }) {
   const drive = session.drive!;
   const [has, setHas] = useState<boolean | null>(null);
   const [code, setCode] = useState<string | null>(null);
@@ -48,8 +48,8 @@ export function Unlock({ onOpen }: { onOpen?: () => void }) {
 
   return (
     <section className="card stack" data-testid="e2ee-unlock">
-      <h2><Icon n="key" /> This drive is end-to-end encrypted</h2>
-      <p className="muted">Its files can only be opened with a key that stays on your devices. The key is kept in {enc.protectedBy()}.</p>
+      <h2><Icon n="key" /> {title || "This drive is in end-to-end mode"}</h2>
+      <p className="muted">{note || "Its files can only be opened with a key that stays on your devices."} The key is kept in {enc.protectedBy()}.</p>
       {err && <div className="notice err" role="alert">{err}</div>}
       {has && !code && <div className="acts"><button className="primary" disabled={busy} onClick={async () => { setBusy(true); setErr(null); await tryOpen(); setBusy(false); }}>Unlock</button></div>}
       {code ? (
@@ -84,6 +84,9 @@ export function Encryption() {
   const [code, setCode] = useState("");
   const [off, setOff] = useState<enc.Status["recipients"][0] | null>(null);
   const [log, setLog] = useState<string[] | null>(null);
+  const [e2e, setE2e] = useState(false);
+  const [toE2e, setToE2e] = useState(false);
+  const holds = !!st?.server?.holds;
   const load = async () => {
     try {
       const s = await enc.status(cr?.dev.fp || "");
@@ -105,17 +108,22 @@ export function Encryption() {
   return (
     <div className="page">
       <div className="page-head"><h1>Encryption</h1>{cr && <button onClick={() => enc.lock()}>Lock</button>}</div>
-      <p className="muted">Post-quantum end-to-end encryption: AES-256 for your files, and ML-KEM with X25519 for every key exchange. File names, contents and hashes are encrypted on your devices; the server stores only ciphertext. It still sees how many files there are, their sizes and when they change.</p>
+      <p className="muted">Post-quantum encryption: AES-256 for your files, and ML-KEM with X25519 for every key exchange. File names, contents and hashes are stored encrypted; the server still sees how many files there are, their sizes and when they change.
+        {st?.enabled && (holds
+          ? " remoteSSD holds a copy of the drive key, so the web app, AI connectors and the Python SDK can use the drive. End-to-end mode removes that copy."
+          : " This drive is in end-to-end mode: only your devices hold the key, and remoteSSD can't read the files.")}</p>
       {err && <div className="notice err" role="alert">{err}</div>}
       {!st ? <div className="card"><div className="empty">Loading…</div></div> : !st.enabled ? (
         <section className="card stack">
           <h2>Encryption is off</h2>
-          <p className="muted">It can be turned on for an empty drive. This device gets the key, and you get a recovery kit to keep somewhere safe. Agents and other devices are added by approving them. While a drive is encrypted, search and clone run on your devices, and public links aren't available.</p>
+          <p className="muted">It can be turned on for an empty drive. This device gets the key, and you get a recovery kit to keep somewhere safe. remoteSSD keeps a copy of the key too, so the web app, AI connectors (remote MCP), the Python SDK and download links keep working.</p>
+          <label className="row" style={{ gap: 8 }}><input type="checkbox" checked={e2e} onChange={(e) => setE2e(e.target.checked)} data-testid="e2ee-e2e" />
+            <span>End-to-end mode: remoteSSD keeps no copy, so only your devices can read the files. AI connectors and the Python SDK can't read the drive, and each browser needs a key you approve.</span></label>
           <div className="acts"><button className="primary" data-testid="e2ee-init" onClick={async () => {
-            try { const r = await enc.init(session.drive!, deviceLabel()); setKit(r.kit); toast(`Encryption is on. This device's key is kept in ${r.where}.`); load(); } catch (e) { setErr(say(e)); }
+            try { const r = await enc.init(session.drive!, deviceLabel(), e2e); setKit(r.kit); toast(`Encryption is on. This device's key is kept in ${r.where}.`); load(); } catch (e) { setErr(say(e)); }
           }}>Turn on encryption</button></div>
         </section>
-      ) : !cr ? <Unlock onOpen={load} /> : (
+      ) : !cr ? <Unlock onOpen={load} {...(holds ? { title: "Open the drive key in this browser", note: "Your files work here without it. Approving devices, re-keying and end-to-end mode need a key on this device." } : {})} /> : (
         <>
           {st.rekey && (
             <div className="notice">A re-key to key {st.rekey.epoch} started {fmtWhen(st.rekey.started)} and hasn't finished. Saves wait until it does.
@@ -132,6 +140,20 @@ export function Encryption() {
             </div>
             {reqs.length > 0 && <div className="tiny muted">Waiting: {reqs.map((r) => `${r.label || "device"} (${enc.linkCode(r.fp).slice(0, 5)}…)`).join(", ")}</div>}
           </section>
+          <section className="card stack" data-testid="e2ee-mode">
+            <h2>{holds ? "End-to-end mode is off" : "End-to-end mode is on"}</h2>
+            {holds ? (
+              <>
+                <p className="muted">remoteSSD holds a copy of the drive key, so the web app, AI connectors, the Python SDK and download links work. Turning on end-to-end mode removes that copy and re-keys the drive here, so only your devices can read the files. After that, AI connectors and the Python SDK can't read the drive, and each browser needs a key you approve.</p>
+                <div className="acts"><button onClick={() => setToE2e(true)}>Turn on end-to-end mode</button></div>
+              </>
+            ) : (
+              <>
+                <p className="muted">Only your devices hold the key. To use the drive from AI connectors (remote MCP), the Python SDK, or a browser without a key, give remoteSSD a copy of the key.</p>
+                {st.server && <div className="acts"><button onClick={async () => { try { await enc.serverCopy(); toast("remoteSSD now holds a copy of the key"); load(); } catch (e) { setErr(say(e)); } }}>Turn off end-to-end mode</button></div>}
+              </>
+            )}
+          </section>
           <section className="card flush">
             <div className="keyrow"><b className="grow">Who holds the key</b><span className="tiny">Key {st.epoch}</span></div>
             {st.recipients.map((r) => (
@@ -139,7 +161,7 @@ export function Encryption() {
                 <Icon n="key" />
                 <div className="grow"><div>{r.label || "device"}{r.fp === cr.dev.fp && <span className="pill">this device</span>}</div>
                   <div className="tiny mono">{enc.linkCode(r.fp)}, added {fmtWhen(r.created)}</div></div>
-                {r.fp !== cr.dev.fp && <button className="ghost" onClick={() => setOff(r)}>Remove</button>}
+                {r.fp !== cr.dev.fp && r.fp !== st.server?.fp && <button className="ghost" onClick={() => setOff(r)}>Remove</button>}
               </div>
             ))}
           </section>
@@ -152,7 +174,9 @@ export function Encryption() {
       )}
       {kit && (
         <Modal title="Your recovery kit" onClose={() => {}}>
-          <div className="notice">If every device with the key is lost, this kit is the only way to open the drive. Nobody else, including remoteSSD, can recover it. It's shown only once.</div>
+          <div className="notice">{e2e
+            ? "If every device with the key is lost, this kit is the only way to open the drive. Nobody else, including remoteSSD, can recover it. It's shown only once."
+            : "Keep it to add a device if every device with the key is lost, or to turn on end-to-end mode later. It's shown only once."}</div>
           <div className="secret"><code data-testid="e2ee-kit-text">{kit}</code></div>
           <div className="acts"><CopyButton text={kit} label="Copy kit" className="primary" /><button onClick={() => setKit(null)}>I saved it</button></div>
         </Modal>
@@ -162,6 +186,13 @@ export function Encryption() {
           <p className="muted">Its access key is turned off, and the drive is re-keyed here, so the old key can't open new or existing files. Keep this tab open until it finishes.</p>
           <div className="acts"><button onClick={() => setOff(null)}>Cancel</button>
             <button className="primary" style={{ background: "var(--danger)", color: "#fff" }} onClick={() => { const r = off; setOff(null); run((l) => enc.remove(r.fp, l)); }}>Remove and re-key</button></div>
+        </Modal>
+      )}
+      {toE2e && st?.server && (
+        <Modal title="Turn on end-to-end mode?" onClose={() => setToE2e(false)}>
+          <p className="muted">remoteSSD's copy of the key is removed and the drive is re-keyed here. AI connectors (remote MCP), the Python SDK, download links and browsers without a key stop reading the drive. Keep this tab open until it finishes.</p>
+          <div className="acts"><button onClick={() => setToE2e(false)}>Cancel</button>
+            <button className="primary" onClick={() => { const fp = st.server!.fp; setToE2e(false); run((l) => enc.remove(fp, l)); }}>Turn on end-to-end mode</button></div>
         </Modal>
       )}
       {log && (

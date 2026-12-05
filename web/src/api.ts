@@ -190,9 +190,12 @@ export const drive = {
   },
   restore: (o: { t: number } | { bookmark: string }) =>
     json<{ bookmark: string; undo: string; how: "recorded" | "approximate" | "bookmark"; at: number | null; exact: boolean }>(d("restore", o), { method: "POST" }),
-  clone: (b: { url: string; path: string; ref?: string; token?: string }) => enc.current()
-    ? Promise.reject(new ApiError(400, { errno: "EE2EE", error: "The server can't clone into an end-to-end encrypted drive. Clone on your computer with `remotessd clone`, or with git in the mounted folder." }))
-    : json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
+  // On an encrypted drive the server clones only when it holds a copy of the drive key (it encrypts what it
+  // writes); in end-to-end mode the drive refuses and says to clone on a computer.
+  clone: (b: { url: string; path: string; ref?: string; token?: string }) => {
+    const cr = enc.current();
+    return json<CloneJob>(d("clone"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(cr ? { ...b, path: cr.c.encPath(b.path) } : b) });
+  },
   cloneStatus: (job: string) => json<CloneJob>(d("clone", { job })),
   // The server deletes a folder tree a few thousand files per request; onStep gets the count so far.
   async removeTree(path: string, onStep?: (removed: number) => void): Promise<void> {
@@ -286,7 +289,8 @@ export function watch(onEvent: (e: FeedEvent) => void, onState: (live: boolean) 
       return;
     }
     if (stopped) return;
-    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?batch=1&${q}`);
+    const cr = enc.current(); // a device that decrypts gets the events as stored (see account-drive.js emit)
+    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/d/-/watch?batch=1&${q}${cr ? `&e2ee=${cr.epoch}` : ""}`);
     ws.onopen = () => { delay = 1000; onState(true); ping = window.setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30000); };
     // batch=1: a message is one change or an array of changes.
     ws.onmessage = (m) => { if (m.data === "pong") return; try { const v = JSON.parse(m.data); for (const e of Array.isArray(v) ? v : [v]) { const x = decEvent(e); if (x) onEvent(x); } } catch { /* ignore */ } };

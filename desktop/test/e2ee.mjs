@@ -72,7 +72,7 @@ try {
   // The mount restarts with the key.
   const logFile = () => readdirSync(join(home, MAC ? "Library/Caches" : ".cache"), { recursive: true }).map(String).find((f) => f.endsWith(`mount-${drive}.log`));
   const cacheBase = join(home, MAC ? "Library/Caches" : ".cache");
-  const restarted = await poll(async () => (await state())?.id === "mounted" && logFile() && readFileSync(join(cacheBase, logFile()), "utf8").includes("end-to-end encrypted drive"), 90000);
+  const restarted = await poll(async () => (await state())?.id === "mounted" && logFile() && readFileSync(join(cacheBase, logFile()), "utf8").includes("encrypted drive: names and contents are encrypted on this device"), 90000);
   ok(restarted, "the mount restarts with the device key", (await state())?.label);
 
   // A file saved in the mounted folder reaches the drive encrypted and shows in the window.

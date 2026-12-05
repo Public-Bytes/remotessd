@@ -4,7 +4,8 @@
 // Browser A turns encryption on (no passkey: its key is kept under a browser key that can't be exported) and
 // uploads files. Browser B has a virtual passkey with the PRF extension, asks for access and is approved
 // by A. A searches, then removes B, which re-keys the drive in A's tab; B's sign-in stops working, and A and
-// the CLI still read everything.
+// the CLI still read everything. That flow uses end-to-end mode. Last, a drive where remoteSSD holds a copy
+// of the key (the default) works in a browser that has no key of its own.
 import { chromium } from "playwright";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
@@ -59,13 +60,14 @@ const row = (p, name) => p.locator("tr[data-path]", { hasText: name });
 // ---- A turns encryption on
 const A = await open(sA, false);
 await A.goto(APP + "/encryption");
+await A.getByTestId("e2ee-e2e").check();
 await A.getByTestId("e2ee-init").click();
 await A.getByTestId("e2ee-kit-text").waitFor({ timeout: 20000 });
 const kit = await A.getByTestId("e2ee-kit-text").textContent();
 ok(/^[A-Z2-7 -]{52,}$/.test(kit.trim()), "turning encryption on shows the recovery kit");
 await shot(A, "e2ee-01-kit");
 await A.getByRole("button", { name: "I saved it" }).click();
-ok(await A.getByTestId("e2ee-recipient").count() === 2, "this browser and the recovery kit hold the key");
+ok(await poll(async () => (await A.getByTestId("e2ee-recipient").count()) === 2), "this browser and the recovery kit hold the key");
 
 // ---- A uploads; the drive holds only ciphertext
 await A.goto(APP + "/files");
@@ -143,6 +145,39 @@ await A.goto(APP + "/files");
 await row(A, "secret notes.txt").locator(".name").click();
 ok(await poll(async () => (await A.getByTestId("preview-text").textContent()).includes("quick brown fox")), "A reads after the re-key");
 ok(run(["cat", "/big model.bin"]).out.equals(BIG) && run(["cat", "/from cli.txt"]).out.toString() === "written by the CLI", "the CLI reads after the re-key");
+
+// ---- the default: remoteSSD holds a copy of the key, and a browser without a key uses the drive
+{
+  const email2 = `e2ee-srv-web-${Date.now()}@example.com`;
+  const s1 = await signIn(email2), s2 = await signIn(email2);
+  const ctxOf = async (s) => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } }); await ctx.addInitScript(([t, e]) => { localStorage.setItem("remotessd_session", t); localStorage.setItem("remotessd_email", e); }, [s.session, email2]); return ctx.newPage(); };
+  const C = await ctxOf(s1);
+  await C.goto(APP + "/encryption");
+  await C.getByTestId("e2ee-init").click();
+  await C.getByTestId("e2ee-kit-text").waitFor({ timeout: 20000 });
+  await C.getByRole("button", { name: "I saved it" }).click();
+  ok(await poll(async () => (await C.getByTestId("e2ee-recipient").count()) === 3), "the default adds remoteSSD's copy of the key (3 keys)");
+  ok(await poll(async () => (await C.getByTestId("e2ee-mode").textContent()).includes("End-to-end mode is off")), "the page says end-to-end mode is off");
+  await shot(C, "e2ee-05-server-copy");
+  const D = await ctxOf(s2); // the same account in a browser with no device key
+  await D.goto(APP + "/files");
+  await D.getByTestId("get-started").waitFor({ timeout: 20000 });
+  ok(!(await D.getByTestId("e2ee-unlock").count()), "a browser without a key opens the drive without Unlock");
+  await D.getByTestId("file-input").setInputFiles([{ name: "plain upload.txt", mimeType: "text/plain", buffer: Buffer.from(HELLO) }, { name: "big.bin", mimeType: "application/octet-stream", buffer: BIG }]);
+  ok(await poll(async () => (await row(D, "plain upload.txt").count()) && (await row(D, "big.bin").count())), "it uploads small and big files");
+  await row(D, "plain upload.txt").locator(".name").click();
+  ok(await poll(async () => (await D.getByTestId("preview-text").textContent()).includes("quick brown fox")), "it previews a file");
+  await D.keyboard.press("Escape");
+  const raw2 = await j("GET", "/d/-/list?path=/&data=1", s1.session, null, { "x-e2ee": "1" });
+  ok(raw2.entries?.length === 2 && !JSON.stringify(raw2).includes("plain upload") && !JSON.stringify(raw2).includes("quick brown"), "the drive stores the browser's uploads encrypted");
+  await C.goto(APP + "/files");
+  ok(await poll(async () => (await row(C, "big.bin").count()) > 0), "the browser with the key lists the other browser's files");
+  await row(C, "big.bin").locator(".name").click().catch(() => {});
+  await C.keyboard.press("Escape").catch(() => {});
+  await D.getByLabel("Search").fill("quick brown");
+  ok(await poll(async () => (await D.locator(".keyrow", { hasText: "/plain upload.txt" }).count()) > 0), "search works in the browser without a key");
+  await shot(D, "e2ee-06-no-key");
+}
 
 await browser.close();
 console.log(failed ? `${failed} failed` : "all passed");

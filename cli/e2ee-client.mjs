@@ -144,7 +144,7 @@ export async function localSearch(cl, query, { path = "/", regex = false, inWhat
 // dev: this device's key ({seed, pk, fp}); drive: the drive's name.
 export async function rekey(io, { dev, drive, log = () => {} }) {
   let st = await io.api("GET", `/api/e2ee?fp=${dev.fp}`);
-  if (!st.enabled) throw new Error("this drive isn't end-to-end encrypted");
+  if (!st.enabled) throw new Error("this drive isn't encrypted");
   if (!st.envelope) throw new Error("this device isn't approved for the drive");
   const oldKey = { c: E2.driveCrypt(E2.openEnvelope(dev, st.envelope, drive)), epoch: st.epoch };
   let newDk;

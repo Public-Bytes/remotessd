@@ -1202,6 +1202,9 @@ func (f *FS) watchOnce() error {
 	wsu := strings.Replace(f.api.base, "http", "ws", 1) + "/d/" + f.api.drive + "/watch?batch=1"
 	f.cnt.net("watch")
 	wh := http.Header{"x-client": {f.api.cid}}
+	if cr := f.api.crypt.Load(); cr != nil {
+		wh.Set("x-e2ee", strconv.Itoa(cr.epoch)) // this mount decrypts: it gets the events as stored
+	}
 	setAuth(wh, f.api.key)
 	c, _, err := websocket.Dial(ctx, wsu, &websocket.DialOptions{HTTPHeader: wh})
 	if err != nil {
@@ -3481,7 +3484,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if api.crypt.Load() != nil {
-		log.Printf("end-to-end encrypted drive: names and contents are encrypted on this device")
+		log.Printf("encrypted drive: names and contents are encrypted on this device")
 	}
 	// One mount per cache directory: a second client would wipe the first one's staging files and
 	// keep its own idea of the cache size. The lock is released by the kernel when the process dies.

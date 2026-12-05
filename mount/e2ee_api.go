@@ -461,6 +461,9 @@ func (a *API) loadE2EE(keyFile []byte) error {
 		Enabled  bool      `json:"enabled"`
 		Epoch    int       `json:"epoch"`
 		Envelope *Envelope `json:"envelope"`
+		Server   *struct {
+			Holds bool `json:"holds"`
+		} `json:"server"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
@@ -468,10 +471,14 @@ func (a *API) loadE2EE(keyFile []byte) error {
 	switch {
 	case !r.Enabled && dev == nil:
 		return nil
+	case dev == nil && r.Server != nil && r.Server.Holds:
+		// The server holds a copy of the drive key and translates this mount's requests.
+		log.Printf("encrypted drive: the server holds a copy of its key; without a key file this mount sends plain requests")
+		return nil
 	case !r.Enabled:
-		return errors.New("e2ee: a key file was given, but this drive isn't end-to-end encrypted")
+		return errors.New("e2ee: a key file was given, but this drive isn't encrypted")
 	case dev == nil:
-		return errors.New("this drive is end-to-end encrypted: give this device's key file (DRIVE_E2EE_KEY_FILE); get one with `remotessd e2ee link`")
+		return errors.New("this drive is in end-to-end mode: give this device's key file (DRIVE_E2EE_KEY_FILE); get one with `remotessd e2ee link`")
 	case r.Envelope == nil:
 		return fmt.Errorf("e2ee: this device isn't approved for the drive yet; on a device that has the key, run `remotessd e2ee approve %s`", linkCode(fp))
 	}

@@ -6,6 +6,7 @@
 // The Worker hashes the key and hands { h, op, method } to the drive's Durable Object, which checks the key,
 // its folder, read-only flag and expiry, and counts the operation, all in the one call the drive already makes.
 import driveWorker from "./drive.js";
+import { e2eeState, forgetState, knownState, proxyRequest } from "./e2ee-proxy.js";
 import { badKey, badKeyBlock } from "./badkey.js";
 import { AccountDrive, sha, safeEq, testKeyOk, READ_OPS } from "./account-drive.js";
 import { codeEmail } from "./code-email.js";
@@ -514,6 +515,9 @@ export default {
     // The number of the drive key the client encrypts with (end-to-end encrypted drives refuse requests without it).
     const xe = req.headers.get("x-e2ee");
     if (xe && /^[1-9][0-9]{0,8}$/.test(xe)) auth.e2ee = xe;
+    // A browser can't set headers on a WebSocket, so the change feed also takes it as ?e2ee=.
+    const qe = m && m[2] === "watch" && u.searchParams.get("e2ee");
+    if (!auth.e2ee && qe && /^[1-9][0-9]{0,8}$/.test(qe)) auth.e2ee = qe;
     if (m && m[2] === "read" && !bearer(req) && qt && tok === qt) auth.dl = true; // a download ticket may be redeemed
     // A big-file read is charged per R2 object it streams, so the drive needs the range asked for.
     if (m && m[2] === "read") auth.rng = { range: req.headers.get("range"), off: u.searchParams.get("off"), len: u.searchParams.get("len") };
@@ -527,7 +531,17 @@ export default {
     url.searchParams.delete("key"); url.searchParams.delete("ticket");
     const headers = new Headers(req.headers);
     headers.delete("authorization"); headers.delete("x-rssd-auth"); headers.set("x-key", INNER);
-    const inner = new Request(url, { method: req.method, headers, body: req.body, duplex: "half" });
+    // A request without a key number may be for an encrypted drive whose key the server holds: then the Worker
+    // translates it (src/e2ee-proxy.js). Its body is kept so it can be sent again that way.
+    const mayProxy = !!(m && tok && !auth.e2ee && m[2] !== "watch");
+    // Chunk reads and clone status pass the drive's encryption check (they never return plaintext), so a plain
+    // one would get an encrypted drive's raw answer: the drive's state is looked up first for those.
+    let known = mayProxy ? knownState(drive) : null;
+    if (mayProxy && !known && (m[2] === "chunk" || m[2] === "clone")) { const st = await e2eeState(env, stubFor(env, drive), drive, auth); if (st.crypt) known = st; }
+    const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body;
+    const cl = req.headers.get("content-length");
+    const kept = mayProxy && hasBody && (known || (cl != null && Number(cl) <= 16 << 20)) ? new Uint8Array(await req.arrayBuffer()) : null;
+    const inner = new Request(url, { method: req.method, headers, body: kept || req.body, duplex: "half" });
     const wrap = (s) => ({
       op: async (name, a) => {
         const r = await s.op(name, a, auth);
@@ -545,9 +559,30 @@ export default {
       fetch: (r) => { const h = new Headers(r.headers); h.set("x-rssd-auth", JSON.stringify(auth)); return s.fetch(new Request(r, { headers: h })); },
     });
     const DRIVE = { idFromName: (n) => env.DRIVE.idFromName(n), get: (id) => wrap(env.DRIVE.get(id)) };
+    const run = (r) => driveWorker.fetch(r, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+    const proxied = (st) => proxyRequest({ op: m[2], req, u, body: kept || new Uint8Array(0), crypt: st.crypt, epoch: st.epoch, drive, auth, run, inner: headers });
     let res;
     try {
-      res = await driveWorker.fetch(inner, { ...env, KEY: INNER, DRIVES: drive || "", DRIVE }, ctx);
+      if (known) {
+        res = await proxied(known);
+        if (res.status === 409 || res.status === 403) { // the key changed (a re-key), or the server's copy was removed
+          const e = await res.clone().json().catch(() => ({}));
+          if (e.errno === "EE2EEKEY" || e.errno === "EE2EE") {
+            forgetState(drive);
+            const st = await e2eeState(env, stubFor(env, drive), drive, auth, true);
+            // Without the server's copy now (end-to-end mode), the drive answers the request as sent.
+            if (st.crypt) res = await proxied(st); else { delete auth.e2ee; delete auth.proxy; auth.op = m[2]; auth.method = req.method; res = await run(inner); }
+          }
+        }
+      } else {
+        res = await run(inner);
+        // An encrypted drive refuses a plain request before changing anything (400 for search, clone and big
+        // writes, 403 for the rest), so it can be sent again translated.
+        if (mayProxy && (res.status === 403 || res.status === 400) && (!hasBody || kept)) {
+          const e = await res.clone().json().catch(() => ({}));
+          if (e.errno === "EE2EE") { const st = await e2eeState(env, stubFor(env, drive), drive, auth, true); if (st.crypt) { delete auth.e2ee; res = await proxied(st); } }
+        }
+      }
     } catch (e) {
       // The runtime turned the request away before the drive ran it, so the client may send it again.
       if (/overloaded/i.test(String(e && e.message))) return J({ errno: "EBUSY", error: "the drive is busy; try again" }, 503);

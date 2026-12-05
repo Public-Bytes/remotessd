@@ -34,7 +34,7 @@ const run = (d, args, input) => {
 const A = dev("a"), B = { ...dev("b"), key: keyB }, C = dev("c");
 const X1 = { "x-e2ee": "1" };
 
-let r = run(A, ["e2ee", "init", "--label", "laptop A"]);
+let r = run(A, ["e2ee", "init", "--end-to-end", "--label", "laptop A"]); // end-to-end mode: remoteSSD keeps no copy
 const kit = (/\n {4}([A-Z2-7-]{60,})\n/.exec(r.out.toString()) || [])[1];
 ok(r.code === 0 && kit, "e2ee init turns encryption on and prints a recovery kit");
 const small = Buffer.from("tax return 2026: refund 4,212.55\n");

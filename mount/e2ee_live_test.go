@@ -97,7 +97,7 @@ func TestE2EELive(t *testing.T) {
 			hc: &http.Client{Timeout: 60 * time.Second}, sem: make(chan struct{}, 16), cnt: cnt}
 	}
 	kf, _ := json.Marshal(e2eeKeyFile{V: 1, Seed: b64.EncodeToString(seed)})
-	if err := newAPI().loadE2EE(nil); err == nil || !strings.Contains(err.Error(), "end-to-end encrypted") {
+	if err := newAPI().loadE2EE(nil); err == nil || !strings.Contains(err.Error(), "end-to-end mode") {
 		t.Fatalf("mounting an encrypted drive without a key file must fail: %v", err)
 	}
 	api := newAPI()

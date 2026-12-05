@@ -12,7 +12,10 @@ import { cut } from "./cdc";
 
 export type Cr = { c: ReturnType<typeof E2.driveCrypt>; epoch: number; dk: Uint8Array; drive: string; dev: { seed: Uint8Array; pk: Uint8Array; fp: string } };
 export type Status = { enabled: boolean; epoch: number | null; envelope: any; recipients: { fp: string; label: string | null; created: number; pk?: string }[];
-  rekey: null | { epoch: number; phase: string; started: number; mine: boolean } };
+  rekey: null | { epoch: number; phase: string; started: number; mine: boolean };
+  // remoteSSD's own key: holds is true when the server has a copy of the drive key (end-to-end mode is off).
+  server: null | { fp: string; pk: string; holds: boolean } };
+export const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
 export { E2 };
 
 const shell = (globalThis as any).remoteSSDShell as undefined | {
@@ -130,7 +133,7 @@ export async function unlock(drive: string): Promise<"open" | "nokey" | "waiting
   if (!seed) return "nokey";
   const dev = E2.keyFromSeed(seed);
   const st = await status(dev.fp);
-  if (!st.enabled) throw new Error("this drive isn't end-to-end encrypted");
+  if (!st.enabled) throw new Error("this drive isn't encrypted");
   if (!st.envelope) return "waiting";
   const dk = E2.openEnvelope(dev, st.envelope, drive);
   cur = { c: E2.driveCrypt(dk), epoch: st.epoch!, dk, drive, dev };
@@ -152,16 +155,20 @@ export async function reopen() {
 const pkB64 = (k: { pk: Uint8Array }) => E2.b64.enc(k.pk);
 export const linkCode = (fp: string) => E2.linkCode(fp);
 
-// Turns encryption on for an empty drive. Returns the recovery kit text to show once.
-export async function init(drive: string, label: string): Promise<{ kit: string; where: string }> {
+// Turns encryption on for an empty drive. Returns the recovery kit text to show once. Unless endToEnd is set,
+// remoteSSD also gets a copy of the drive key, so the web app, AI connectors and the Python SDK work.
+export async function init(drive: string, label: string, endToEnd = false): Promise<{ kit: string; where: string }> {
   if (await hasDeviceKey(drive)) await forgetDeviceKey(drive);
   const seed = shell?.e2eeSeed ? E2.b64.dec((await shell.e2eeSeed(drive, true))!) : E2.newSeed();
   const where = shell?.e2eeSeed ? "the system keychain" : await saveSeed(drive, seed);
   const rseed = E2.newSeed(), dk = E2.newDriveKey();
   const dev = E2.keyFromSeed(seed), rec = E2.keyFromSeed(rseed);
-  await io.api("POST", "/api/e2ee/enable", { envelopes: [
+  const envelopes: any[] = [
     { fp: dev.fp, pk: pkB64(dev), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
-    { fp: rec.fp, pk: pkB64(rec), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }] });
+    { fp: rec.fp, pk: pkB64(rec), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }];
+  const srv = endToEnd ? null : serverPk((await status("")).server);
+  if (srv) envelopes.push({ fp: srv.fp, pk: E2.b64.enc(srv.pk), label: SERVER_LABEL, envelope: E2.sealEnvelope(dk, srv.pk, drive) });
+  await io.api("POST", "/api/e2ee/enable", { envelopes });
   await unlock(drive);
   return { kit: E2.recoveryText(rseed), where };
 }
@@ -202,6 +209,19 @@ export async function approve(code: string) {
 }
 
 // Removes a device or agent (its access key is turned off), then re-keys the drive.
+function serverPk(s: Status["server"]) {
+  if (!s || !s.pk) return null;
+  const pk = E2.b64.dec(s.pk);
+  if (E2.fingerprint(pk) !== s.fp) throw new Error("the server's key doesn't match its fingerprint");
+  return { fp: s.fp, pk };
+}
+// Gives remoteSSD a copy of the open drive key again (end-to-end mode off).
+export async function serverCopy() {
+  if (!cur) throw new Error("unlock the drive first");
+  const srv = serverPk((await status(cur.dev.fp)).server);
+  if (!srv) throw new Error("this server can't hold drive keys");
+  await io.api("PUT", "/api/e2ee/envelopes", { fp: srv.fp, pk: E2.b64.enc(srv.pk), label: SERVER_LABEL, envelope: E2.sealEnvelope(cur.dk, srv.pk, cur.drive) });
+}
 export async function remove(fp: string, log: (t: string) => void) {
   const r = await io.api("DELETE", `/api/e2ee/envelopes/${fp}`);
   log(r.revoked ? "Removed it and turned off its access key." : "Removed it.");

@@ -62,8 +62,12 @@ Usage: remotessd <command> [options]
                                                 --token-stdin reads a token for a private repository
   clone-status [JOB] [--json]                   show a clone job, or the recent ones
   watch [--json]                                print changes made to the drive as they happen
-  e2ee init [--label L]                         make an empty drive end-to-end encrypted (AES-256 for files,
-                                                ML-KEM-768 with X25519 for every key exchange); prints the recovery kit
+  e2ee init [--label L] [--end-to-end]          encrypt an empty drive (AES-256 for files, ML-KEM-768 with X25519
+                                                for every key exchange); prints the recovery kit. remoteSSD keeps a
+                                                copy of the key so web apps and AI connectors work; --end-to-end
+                                                leaves it out
+  e2ee end-to-end                               remove remoteSSD's copy of the key and re-key (only your devices read)
+  e2ee server-copy                              give remoteSSD a copy of the key again
   e2ee link [--label L]                         ask for the drive key on a new device or agent; prints a code
   e2ee approve CODE                             on a device that has the key: give it to the device showing CODE
   e2ee remove CODE|LABEL [--no-rekey]           remove a device or agent: turns off its access key, then re-encrypts
@@ -122,7 +126,7 @@ function client(cfg) {
     if (!existsSync(f)) return null;
     const dev = E2.parseKeyFile(readFileSync(f, "utf8"));
     const j = await api("GET", `/api/e2ee?fp=${dev.fp}`);
-    if (!j.enabled) throw new Fail(EXIT.ERROR, `this device has a key file for the drive (${f}), but the drive isn't end-to-end encrypted`);
+    if (!j.enabled) throw new Fail(EXIT.ERROR, `this device has a key file for the drive (${f}), but the drive isn't encrypted`);
     if (!j.envelope) throw new Fail(EXIT.AUTH, `this device isn't approved for the drive yet: on a device that has the key, run \`remotessd e2ee approve ${E2.linkCode(dev.fp)}\``);
     const dk = E2.openEnvelope(dev, j.envelope, drive);
     return { c: E2.driveCrypt(dk), dk, drive, dev, epoch: j.epoch, recipients: j.recipients, rekey: j.rekey };
@@ -161,7 +165,7 @@ function client(cfg) {
     const t = await r.text();
     try { b = JSON.parse(t); } catch { b = { error: t.slice(0, 200) }; }
     const e = b.errno || "";
-    if (e === "EE2EE" && r.status === 403) throw new Fail(EXIT.AUTH, "this drive is end-to-end encrypted and this device has no key for it: run `remotessd e2ee link` (then approve it on a device that has the key), or `remotessd e2ee recover` with the recovery kit");
+    if (e === "EE2EE" && r.status === 403) throw new Fail(EXIT.AUTH, "this drive is in end-to-end mode and this device has no key for it: run `remotessd e2ee link` (then approve it on a device that has the key), or `remotessd e2ee recover` with the recovery kit");
     if (e === "EE2EE") throw new Fail(EXIT.ERROR, `${what}: ${b.error}`);
     if (r.status === 423) throw new Fail(EXIT.CONFLICT, `${what}: ${b.error || "the drive is locked"}`);
     if (r.status === 401 || r.status === 403) throw new Fail(EXIT.AUTH, "key refused");
@@ -600,7 +604,7 @@ const cmds = {
       else if (r.status !== 404) throw new Fail(EXIT.NETWORK, `watch ticket: server error ${r.status}`);
     }
     const cr = await c.crypt();
-    const u = `${cfg.url.replace(/^http/, "ws")}/d/${encodeURIComponent(driveOf(cfg))}/watch?${q}`;
+    const u = `${cfg.url.replace(/^http/, "ws")}/d/${encodeURIComponent(driveOf(cfg))}/watch?${q}${cr ? `&e2ee=${cr.epoch}` : ""}`;
     await new Promise((res, rej) => {
       const ws = new WebSocket(u);
       const ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 30000);
@@ -662,7 +666,7 @@ async function cloneLocal(c, body, opts) {
 const writeKeyFile = (f, seed) => { mkdirSync(dirname(f), { recursive: true, mode: 0o700 }); writeFileSync(f, E2.keyFileText(seed), { mode: 0o600, flag: "wx" }); chmodSync(f, 0o600); };
 const hostLabel = () => `${process.env.USER || "user"} on ${process.env.HOSTNAME || (spawnSync("hostname").stdout || "").toString().trim() || "this computer"}`;
 cmds.e2ee = async function (argv, c) {
-  const { opts, pos } = parseArgs(argv, { label: "value", json: "bool", "recovery-stdin": "bool", "no-rekey": "bool" });
+  const { opts, pos } = parseArgs(argv, { label: "value", json: "bool", "recovery-stdin": "bool", "no-rekey": "bool", "end-to-end": "bool" });
   let sub = pos[0];
   const drive = await c.chunkPrefix(), f = e2eeFile(drive);
   const label = opts.label || hostLabel();
@@ -670,20 +674,27 @@ cmds.e2ee = async function (argv, c) {
     if (existsSync(f)) throw new Fail(EXIT.CONFLICT, `${f} already exists; this device already has a key for the drive`);
     const seed = E2.newSeed(), rseed = E2.newSeed(), dk = E2.newDriveKey();
     const dev = E2.keyFromSeed(seed), rec = E2.keyFromSeed(rseed);
-    await c.api("POST", "/api/e2ee/enable", { envelopes: [
+    const envelopes = [
       { fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
-      { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }] });
+      { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }];
+    // By default remoteSSD also holds a copy of the drive key, so the web app, AI connectors (the remote MCP
+    // server), the Python SDK and download links work. --end-to-end leaves it out.
+    const srv = opts["end-to-end"] ? null : await serverRecipient(c);
+    if (srv) envelopes.push({ fp: srv.fp, pk: srv.pk, label: SERVER_LABEL, envelope: E2.sealEnvelope(dk, E2.b64.dec(srv.pk), drive) });
+    await c.api("POST", "/api/e2ee/enable", { envelopes });
     writeKeyFile(f, seed);
-    out(`This drive is now end-to-end encrypted (AES-256 for files, ML-KEM-768 with X25519 for key exchange).\n` +
+    out(`This drive is now encrypted with post-quantum encryption (AES-256 for files, ML-KEM-768 with X25519 for every key exchange).\n` +
       `This device's key: ${f}\n\nRecovery kit (write it down and keep it offline; it is the only way back in if every device is lost):\n\n    ${E2.recoveryText(rseed)}\n\n` +
-      `Nobody else, remoteSSD included, can read the files or reset this.\n`);
+      (srv ? `remoteSSD holds a copy of the key, so the web app, AI connectors and the Python SDK work without a key of their own.\n` +
+        `For end-to-end mode, where only your devices can read the files, run: remotessd e2ee end-to-end\n`
+        : `End-to-end mode: only your devices can read the files; remoteSSD can't read or reset this. The web app needs a device key, and AI connectors can't read the drive.\n`));
     return;
   }
   if (sub === "link") {
     if (!existsSync(f)) writeKeyFile(f, E2.newSeed());
     const dev = E2.parseKeyFile(readFileSync(f, "utf8"));
     const st = await c.api("GET", `/api/e2ee?fp=${dev.fp}`);
-    if (!st.enabled) throw new Fail(EXIT.ERROR, "this drive isn't end-to-end encrypted; run `remotessd e2ee init` to turn it on");
+    if (!st.enabled) throw new Fail(EXIT.ERROR, "this drive isn't encrypted; run `remotessd e2ee init` to turn it on");
     if (st.envelope) return out("This device is already approved for the drive.\n");
     await c.api("POST", "/api/e2ee/requests", { fp: dev.fp, pk: E2.b64.enc(dev.pk), label });
     out(`Asked the drive for access as "${label}". On a device that already has the key, run:\n\n    remotessd e2ee approve ${E2.linkCode(dev.fp)}\n\nThen run this command again to check. The request lasts 24 hours.\n`);
@@ -692,7 +703,7 @@ cmds.e2ee = async function (argv, c) {
   if (sub === "approve") {
     need(pos, 2, "e2ee approve CODE");
     const cr = await c.crypt();
-    if (!cr) throw new Fail(EXIT.ERROR, "this drive isn't end-to-end encrypted");
+    if (!cr) throw new Fail(EXIT.ERROR, "this drive isn't encrypted");
     const want = pos[1].toUpperCase().replace(/[^0-9A-F]/g, "");
     const { requests } = await c.api("GET", "/api/e2ee/requests");
     const m = requests.filter((r) => { const pk = E2.b64.dec(r.pk); return E2.fingerprint(pk) === r.fp && r.fp.toUpperCase().startsWith(want) && want.length >= 20; });
@@ -729,6 +740,26 @@ cmds.e2ee = async function (argv, c) {
     if (opts["no-rekey"]) return out("The drive key is unchanged: run `remotessd e2ee rekey` so that key can't read anything it gets hold of later.\n");
     sub = "rekey";
   }
+  // end-to-end: remove remoteSSD's copy of the key and re-key, so only the devices that hold a key can read.
+  // server-copy: give remoteSSD a copy again (from this device's key).
+  if (sub === "end-to-end") {
+    const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
+    if (!dev) throw new Fail(EXIT.AUTH, "this device has no key for the drive");
+    const st = await c.api("GET", `/api/e2ee?fp=${dev.fp}`);
+    if (!st.server || !st.server.holds) return out("The drive is already in end-to-end mode: remoteSSD holds no copy of its key.\n");
+    await c.api("DELETE", `/api/e2ee/envelopes/${st.server.fp}`);
+    out("Removed remoteSSD's copy of the key. Re-keying so that copy can't open anything.\n");
+    sub = "rekey";
+  }
+  if (sub === "server-copy") {
+    const cr = await c.crypt();
+    if (!cr) throw new Fail(EXIT.AUTH, "this device has no key for the drive");
+    const st = await c.api("GET", `/api/e2ee?fp=${cr.dev.fp}`);
+    if (!st.server) throw new Fail(EXIT.ERROR, "this server can't hold drive keys");
+    if (st.server.holds) return out("remoteSSD already holds a copy of the key.\n");
+    await c.api("PUT", "/api/e2ee/envelopes", { fp: st.server.fp, pk: st.server.pk, label: SERVER_LABEL, envelope: E2.sealEnvelope(cr.dk, E2.b64.dec(st.server.pk), drive) });
+    return out("remoteSSD now holds a copy of the key: the web app, AI connectors and the Python SDK work again. The drive is no longer end-to-end.\n");
+  }
   if (sub === "rekey") {
     const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
     if (!dev) throw new Fail(EXIT.AUTH, "this device has no key for the drive");
@@ -739,16 +770,27 @@ cmds.e2ee = async function (argv, c) {
   if (sub === "status" || !sub) {
     const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
     const st = await c.api("GET", `/api/e2ee?fp=${dev ? dev.fp : ""}`);
-    if (opts.json) return out(JSON.stringify({ enabled: st.enabled, thisDevice: dev ? { fp: dev.fp, approved: !!st.envelope } : null, recipients: st.recipients }, null, 2) + "\n");
-    if (!st.enabled) return out("This drive isn't end-to-end encrypted.\n");
-    out(`End-to-end encrypted (key ${st.epoch}). This device: ${!dev ? "no key (run remotessd e2ee link)" : st.envelope ? "approved" : "waiting for approval"}\n`);
+    const holds = !!(st.server && st.server.holds);
+    if (opts.json) return out(JSON.stringify({ enabled: st.enabled, endToEnd: st.enabled && !holds, serverHoldsKey: holds, thisDevice: dev ? { fp: dev.fp, approved: !!st.envelope } : null, recipients: st.recipients }, null, 2) + "\n");
+    if (!st.enabled) return out("This drive isn't encrypted.\n");
+    out(`Encrypted (key ${st.epoch}), ${holds ? "remoteSSD holds a copy of the key (end-to-end mode is off; turn it on with remotessd e2ee end-to-end)" : "end-to-end mode: only your devices hold the key"}. This device: ${!dev ? "no key (run remotessd e2ee link)" : st.envelope ? "approved" : "waiting for approval"}\n`);
     if (st.rekey) out(`A re-key to key ${st.rekey.epoch} is running (${st.rekey.phase}); writes wait until it finishes. Continue it with remotessd e2ee rekey.\n`);
     out("Keys that can open the drive (remove one with remotessd e2ee remove CODE):\n");
     for (const r of st.recipients || []) out(`  ${E2.linkCode(r.fp)}  ${r.label || ""}${dev && r.fp === dev.fp ? "  (this device)" : ""}\n`);
     return;
   }
-  throw new Fail(EXIT.USAGE, "usage: remotessd e2ee init | link | approve CODE | remove CODE | rekey | recover | status");
+  throw new Fail(EXIT.USAGE, "usage: remotessd e2ee init [--end-to-end] | link | approve CODE | remove CODE | rekey | recover | end-to-end | server-copy | status");
 };
+
+// remoteSSD's own key for encrypted drives, from the drive's status; null when the server can't hold keys.
+const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
+async function serverRecipient(c) {
+  const st = await c.api("GET", "/api/e2ee");
+  const s = st.server;
+  if (!s || !s.pk) return null;
+  if (E2.fingerprint(E2.b64.dec(s.pk)) !== s.fp) throw new Fail(EXIT.ERROR, "the server's key doesn't match its fingerprint");
+  return s;
+}
 
 async function rmTree(c, dir) {
   while ((await c.json("rmtree", { path: dir }, { method: "POST" })).more);
