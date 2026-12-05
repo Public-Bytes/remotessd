@@ -5,12 +5,13 @@ Paid plans are sold with Stripe Checkout and managed in the Stripe customer port
 | Plan | Price | Limits per month |
 | --- | --- | --- |
 | Free | $0, no Stripe object | 1M operations, 10 GB |
+| Starter | $5/month | 3M operations, 100 GB |
 | Personal | $15/month | 10M operations, 500 GB |
 | Team | $40 per seat per month, seats = quantity | 20M operations and 1 TB per seat |
 
 The limits live in `worker/src/plans.js`. The prices live in `worker/billing/stripe-setup.mjs`. Each
 plan also limits the drive's SQLite index (file names, folders and the hot set of small files' bytes,
-held in the drive's Durable Object): 0.5 GB on Free, 1 GB on Personal, 8 GB on Team. At about 500 bytes
+held in the drive's Durable Object): 0.5 GB on Free and Starter, 1 GB on Personal, 8 GB on Team. At about 500 bytes
 per file or folder, that is about 1 million files and folders on Free, 2 million on Personal and 16 million
 on Team, whatever their size (file history counts too; [api.md](api.md) has the details). SQLite storage costs
 about 13 times what R2 storage does, so it has its own limit. The hot set is held to half of it (and at
@@ -172,6 +173,7 @@ in the EU), so 9.6% of 1.27 times the price, plus $0.30. Typical: a US card, no 
 | Plan | Price | Net, worst | Net, typical |
 | --- | --- | --- | --- |
 | Free | $0 | $0 | $0 |
+| Starter | $5 | $4.09 | $4.34 |
 | Personal | $15 | $12.87 | $13.64 |
 | Team, per seat (one seat; more seats share the $0.30) | $40 | $34.82 | $36.86 |
 
@@ -181,14 +183,14 @@ CPU and duration about $0.02); everything else is charged at list price or above
 is any mix that uses every operation, holds the full storage, fills the SQLite index and asks for every
 email allowed:
 
-| | Free | Personal | Team (per seat, one seat) |
-| --- | --- | --- | --- |
-| Operations at $0.50 per million | 1M: $0.50 | 10M: $5.00 | 20M: $10.00 |
-| R2 storage, the plan's full amount | 10 GB: $0.15 | 500 GB: $7.50 | 1 TB: $15.00 |
-| SQLite index, the plan's limit | 0.5 GB: $0.10 | 1 GB: $0.20 | 8 GB: $1.60 |
-| Emails: 5 sign-in + 5 agent sign-up a day | $0.11 | $0.11 | $0.11 |
-| History packs kept up to a day past expiry | under $0.01 | $0.02 | $0.04 |
-| **Total** | **$0.86 (the most a Free account can lose)** | **$12.83 (net $12.87 worst)** | **$26.75 (net $34.82 worst)** |
+| | Free | Starter | Personal | Team (per seat, one seat) |
+| --- | --- | --- | --- | --- |
+| Operations at $0.50 per million | 1M: $0.50 | 3M: $1.50 | 10M: $5.00 | 20M: $10.00 |
+| R2 storage, the plan's full amount | 10 GB: $0.15 | 100 GB: $1.50 | 500 GB: $7.50 | 1 TB: $15.00 |
+| SQLite index, the plan's limit | 0.5 GB: $0.10 | 0.5 GB: $0.10 | 1 GB: $0.20 | 8 GB: $1.60 |
+| Emails: 5 sign-in + 5 agent sign-up a day | $0.11 | $0.11 | $0.11 | $0.11 |
+| History packs kept up to a day past expiry | under $0.01 | under $0.01 | $0.02 | $0.04 |
+| **Total** | **$0.86 (the most a Free account can lose)** | **$3.21 (net $4.09 worst)** | **$12.83 (net $12.87 worst)** | **$26.75 (net $34.82 worst)** |
 
 A server-side clone doesn't change this table: everything it uses (the job's run time, its R2 calls and
 SQLite rows, the rows it writes in the drive) is charged at list price or above, so it is bounded by the
@@ -196,7 +198,7 @@ plan's operations like any other request. A clone whose rows don't fit in what i
 refused before its first row is written; one that reaches the limit while it runs stops at the end of its
 current slice (20 seconds of work at most past the limit).
 
-Every plan passes: Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
+Every plan passes: Starter costs at most $3.21 against $4.09 net in the worst case ($4.34 typical), Personal costs at most $12.83 against $12.87 net in the worst case ($13.64 typical),
 Team at most $26.75 per seat against $34.82, and a Free account can lose at most $0.86 a month. The bound
 holds per operation, so writing fewer rows per save doesn't change it; it makes each plan go further.
 Restore points don't change it either: each is one SQLite row, charged when it is written and again
