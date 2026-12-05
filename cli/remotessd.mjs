@@ -246,7 +246,7 @@ async function uploadE2EE(c, k, q, src) {
   const hash = (b) => createHash("sha256").update(b).digest("hex");
   if (data.length <= INLINE) return c.json("write", { ...q, hash: k.encHash(hash(data)) }, { method: "POST", body: k.sealContent(data) });
   const prefix = await c.chunkPrefix(), byKey = new Map();
-  const pieces = await split(async (off, len) => data.subarray(off, off + len), data.length);
+  const pieces = await split(async (off, len) => data.subarray(off, off + len), data.length, k.gear);
   const chunks = pieces.map((p) => { const key = k.encChunkKey(`${prefix}/c/${p.hash}`); byKey.set(key, p); return [key, p.len + E2.OVERHEAD]; });
   const size = chunks.reduce((t, x) => t + x[1], 0);
   // Chunk keys are already encrypted here; the commit is sent with call() so only the path is translated.

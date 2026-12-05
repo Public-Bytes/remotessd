@@ -3083,7 +3083,11 @@ func (f *FS) endUrgent() {
 // for it), each chunk waits while an urgent upload runs.
 func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64, urgent bool) (*Meta, error) {
 	t0 := time.Now()
-	pieces, err := cdcSplit(r, size)
+	g := &gear
+	if f.api.crypt != nil {
+		g = &f.api.crypt.gear
+	}
+	pieces, err := cdcSplitG(r, size, g)
 	if err != nil {
 		return nil, err
 	}

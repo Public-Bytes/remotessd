@@ -203,6 +203,7 @@ type driveCrypt struct {
 	name      cipher.Block
 	nameIV    []byte
 	hash      cipher.Block
+	gear      [256]uint32 // content-defined chunking table derived from the drive key (cdc.go)
 }
 
 func subkey(dk []byte, label string) []byte {
@@ -220,7 +221,15 @@ func newDriveCrypt(dk []byte) (*driveCrypt, error) {
 	c, _ := gcm(subkey(dk, "content-enc"))
 	nb, _ := aes.NewCipher(subkey(dk, "name-enc"))
 	hb, _ := aes.NewCipher(subkey(dk, "hash-enc"))
-	return &driveCrypt{content: c, contentIV: subkey(dk, "content-iv"), name: nb, nameIV: subkey(dk, "name-iv"), hash: hb}, nil
+	d := &driveCrypt{content: c, contentIV: subkey(dk, "content-iv"), name: nb, nameIV: subkey(dk, "name-iv"), hash: hb}
+	g, err := hkdf.Key(sha256.New, dk, []byte("remotessd-e2ee-v1"), "cdc-gear", 1024)
+	if err != nil {
+		return nil, err
+	}
+	for i := range d.gear {
+		d.gear[i] = uint32(g[4*i])<<24 | uint32(g[4*i+1])<<16 | uint32(g[4*i+2])<<8 | uint32(g[4*i+3])
+	}
+	return d, nil
 }
 
 func hmac256(key, msg []byte) []byte { m := hmac.New(sha256.New, key); m.Write(msg); return m.Sum(nil) }

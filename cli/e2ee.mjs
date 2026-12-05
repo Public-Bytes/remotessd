@@ -62,8 +62,12 @@ const sub = (dk, label) => hkdf(sha256, dk, te.encode("remotessd-e2ee-v1"), te.e
 export function driveCrypt(dk) {
   if (dk.length !== 32) throw new Error("drive key must be 32 bytes");
   const kc = sub(dk, "content-enc"), kci = sub(dk, "content-iv"), kn = sub(dk, "name-enc"), kni = sub(dk, "name-iv"), kh = sub(dk, "hash-enc");
+  // Content-defined chunking table from the drive key, so chunk lengths don't reveal known files (cdc.mjs).
+  const gb = hkdf(sha256, dk, te.encode("remotessd-e2ee-v1"), te.encode("cdc-gear"), 1024);
+  const gear = new Uint32Array(256).map((_, i) => ((gb[4 * i] << 24) | (gb[4 * i + 1] << 16) | (gb[4 * i + 2] << 8) | gb[4 * i + 3]) >>> 0);
   const blk = { encrypt: (b) => ecb(kh, { disablePadding: true }).encrypt(b), decrypt: (b) => ecb(kh, { disablePadding: true }).decrypt(b) };
   const c = {
+    gear,
     sealContent(pt) {
       if (!pt.length) return new Uint8Array(0);
       const n = hmac(sha256, kci, pt).slice(0, 12);

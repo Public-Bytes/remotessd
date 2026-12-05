@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,9 +123,12 @@ func TestE2EEInteropWithJS(t *testing.T) {
 	goEnv, _ := sealEnvelope(dk, k.pk, "drv")
 	names := []string{"a", "README.md", "naïve résumé.txt", "日本語"}
 	content := [][]byte{[]byte("hello"), bytes.Repeat([]byte("abc"), 50000)}
+	big := make([]byte, 12<<20)
+	rand.Read(big)
 	h := sha256.Sum256([]byte("x"))
 	req := map[string]any{"seed": b64.EncodeToString(seed), "dk": b64.EncodeToString(dk), "drive": "drv", "names": names,
-		"content": []string{b64.EncodeToString(content[0]), b64.EncodeToString(content[1])}, "hashes": []string{hex.EncodeToString(h[:])}, "env": goEnv}
+		"content": []string{b64.EncodeToString(content[0]), b64.EncodeToString(content[1])}, "hashes": []string{hex.EncodeToString(h[:])}, "env": goEnv,
+		"big": base64.StdEncoding.EncodeToString(big)}
 	in, _ := json.Marshal(req)
 	cmd := exec.Command("node", filepath.Join("..", "cli", "test", "e2ee-interop.mjs"))
 	cmd.Stdin = bytes.NewReader(in)
@@ -138,6 +143,7 @@ func TestE2EEInteropWithJS(t *testing.T) {
 		Names, Paths, Content []string
 		Hashes                []string
 		Env                   Envelope
+		CutsCli, CutsWeb      []int64
 	}
 	if err := json.Unmarshal(outb, &out); err != nil {
 		t.Fatal(err)
@@ -164,6 +170,21 @@ func TestE2EEInteropWithJS(t *testing.T) {
 	got, err := k.openEnvelope(&out.Env, "drv")
 	if err != nil || !bytes.Equal(got, dk) {
 		t.Fatal("Go could not open the JavaScript envelope", err)
+	}
+	keyed, _ := cdcSplitG(bytes.NewReader(big), int64(len(big)), &c.gear)
+	plain, _ := cdcSplit(bytes.NewReader(big), int64(len(big)))
+	var lens, plens []int64
+	for _, p := range keyed {
+		lens = append(lens, p.Len)
+	}
+	for _, p := range plain {
+		plens = append(plens, p.Len)
+	}
+	if fmt.Sprint(lens) != fmt.Sprint(out.CutsCli) || fmt.Sprint(lens) != fmt.Sprint(out.CutsWeb) {
+		t.Fatalf("keyed chunk lengths differ: go %v cli %v web %v", lens, out.CutsCli, out.CutsWeb)
+	}
+	if fmt.Sprint(lens) == fmt.Sprint(plens) {
+		t.Fatal("the drive's gear table cuts like the public one")
 	}
 }
 

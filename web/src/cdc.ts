@@ -10,20 +10,21 @@ for (let i = 0, x = 0x9e3779b9; i < 256; i++) {
 const MASK_S = (0xffffffff << 10) >>> 0, MASK_L = (0xffffffff << 14) >>> 0; // 22 and 18 high bits
 
 // Length of the next chunk at the start of b, which holds MAX bytes or all the rest of the data.
-export function cut(b: Uint8Array): number {
+export function cut(b: Uint8Array, gear: Uint32Array = GEAR): number {
   const n = Math.min(b.length, MAX);
   if (n <= MIN) return n;
   const normal = Math.min(AVG, n);
   let h = 0, i = MIN;
-  for (; i < normal; i++) { h = ((h << 1) + GEAR[b[i]]) >>> 0; if ((h & MASK_S) === 0) return i + 1; }
-  for (; i < n; i++) { h = ((h << 1) + GEAR[b[i]]) >>> 0; if ((h & MASK_L) === 0) return i + 1; }
+  for (; i < normal; i++) { h = ((h << 1) + gear[b[i]]) >>> 0; if ((h & MASK_S) === 0) return i + 1; }
+  for (; i < n; i++) { h = ((h << 1) + gear[b[i]]) >>> 0; if ((h & MASK_L) === 0) return i + 1; }
   return n;
 }
 
 const hex = (d: ArrayBuffer) => Array.from(new Uint8Array(d), (x) => x.toString(16).padStart(2, "0")).join("");
 
 // Splits a blob into chunks { off, len, hash } (hash: SHA-256, hex).
-export async function split(file: Blob): Promise<{ off: number; len: number; hash: string }[]> {
+// gear: an end-to-end encrypted drive's own table (e2ee driveCrypt().gear).
+export async function split(file: Blob, gear: Uint32Array = GEAR): Promise<{ off: number; len: number; hash: string }[]> {
   const out = [];
   let buf = new Uint8Array(0);
   for (let off = 0; off < file.size; ) {
@@ -34,7 +35,7 @@ export async function split(file: Blob): Promise<{ off: number; len: number; has
       all.set(buf); all.set(more, buf.length);
       buf = all;
     }
-    const len = cut(buf);
+    const len = cut(buf, gear);
     out.push({ off, len, hash: hex(await crypto.subtle.digest("SHA-256", buf.subarray(0, len))) });
     buf = buf.subarray(len);
     off += len;
