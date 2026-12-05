@@ -109,6 +109,7 @@ function codePage(name, code) {
 
 // `mintLink(email)` stores a one-time sign-in link for a verified address and returns its token;
 // `mintCode(email, challenge)` stores a six-digit code for the desktop app's challenge and returns the code.
+// Either may return a refusal object ({ error, ... }) instead, which ends the sign-in with that message.
 export async function oauthSignIn(req, env, u, path, { mintLink, mintCode, safeEq }) {
   const m = path.match(ROUTE);
   if (!m || req.method !== "GET") return null;
@@ -155,8 +156,11 @@ export async function oauthSignIn(req, env, u, path, { mintLink, mintCode, safeE
     return failTo(env, u, next, `Couldn't reach ${NAME[name]}. Try again in a moment.`);
   }
 
-  if (c.app) return codePage(NAME[name], await mintCode(email, c.app));
-  const token = await mintLink(email);
+  // Either mint returns a refusal ({ error }) when the network has made too many new accounts (oauthGuard).
+  const minted = c.app ? await mintCode(email, c.app) : await mintLink(email);
+  if (minted && typeof minted === "object") return failTo(env, u, next, String(minted.error || "Sign-in isn't available right now. Try again later."));
+  if (c.app) return codePage(NAME[name], minted);
+  const token = minted;
   const to = next ? new URL(next) : new URL(`${env.LINK_BASE || (env.PUBLIC_URL || u.origin) + "/signin"}`);
   to.searchParams.set("token", token);
   return new Response(null, { status: 302, headers: { location: to.toString(), "set-cookie": clearCookie,

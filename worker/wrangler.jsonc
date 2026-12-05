@@ -55,8 +55,10 @@
     // Sign-up guard (docs/operations.md, "Sign-up limits"), for emails to addresses that have no account yet:
     // at most NEW_EMAIL_HOURLY an hour over the whole deployment (sign-in links and agent sign-ups each),
     // and NEW_EMAIL_PER_IP_HOURLY an hour from one network (both kinds together). 0 turns a rule off.
-    "NEW_EMAIL_HOURLY": "500",
+    "NEW_EMAIL_HOURLY": "5000",
     "NEW_EMAIL_PER_IP_HOURLY": "3",
+    // New accounts made through Google or GitHub sign-in (no email), per network an hour (src/email.js oauthGuard).
+    "NEW_OAUTH_PER_IP_HOURLY": "10",
     // Turnstile widget sitekey (public). New addresses must pass the widget when TURNSTILE_SECRET is set.
     "TURNSTILE_SITEKEY": "0x4AAAAAAGdI7wUoeWcSabTR",
     "DRIVES": "",

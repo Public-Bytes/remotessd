@@ -145,3 +145,16 @@ console.log("PASS GitHub token errors, unverified addresses and a cancel get no 
   assert.equal((await call(`https://app.example/api/auth/github/start?app=${ch}&next=${encodeURIComponent("https://mcp.example/a")}`)).status, 400);
 }
 console.log("PASS the desktop app's challenge gets a six-digit code page, and a bad challenge is refused");
+
+// A refused account limit (oauthGuard) ends the sign-in on the sign-in page with its message, and no link.
+{
+  const { cookie, state } = await start("google");
+  provider = { "oauth2.googleapis.com/token": { body: { access_token: "AT" } },
+    "openidconnect.googleapis.com/v1/userinfo": { body: { email: "x@example.com", email_verified: true } } };
+  const u = new URL(`https://app.example/api/auth/google/callback?code=C&state=${state}`);
+  const r = await oauthSignIn(new Request(u, { headers: { cookie } }), env, u, u.pathname, { safeEq,
+    mintLink: async () => ({ status: 429, errno: "ERATE", error: "too many new accounts from this network; try again in about an hour" }), mintCode: deps.mintCode });
+  const loc = new URL(r.headers.get("location"));
+  assert.equal(loc.pathname, "/signin"); assert.match(loc.searchParams.get("error"), /too many new accounts/); assert.equal(loc.searchParams.get("token"), null);
+}
+console.log("PASS a refused account limit ends the sign-in with its message");

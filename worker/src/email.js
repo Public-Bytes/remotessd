@@ -220,3 +220,23 @@ export function brandEmail({ intro, button, link, foot, extra = "" }) {
 }
 
 export { esc as escapeHtml };
+
+// Google and GitHub sign-in (src/oauth.js) sends no email, so emailGuard doesn't apply, but it can still create
+// accounts, each with a free drive. Addresses that have no account yet are limited per network: at most
+// NEW_OAUTH_PER_IP_HOURLY (default 10) an hour, counted in D1 from links rows marked new_addr=2 (the email
+// limits count only new_addr=1, so the two never mix). People who already have an account are never limited.
+// Returns { isNew, ipHash } or a refusal { status, errno, error, retry_after }.
+export async function oauthGuard(env, req, email) {
+  const ipHash = await ipHashOf(clientIp(req));
+  const db = env.DB, now = Date.now();
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
+  const perIp = Number(env.NEW_OAUTH_PER_IP_HOURLY ?? 10);
+  if (perIp && ipHash) {
+    const r = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE new_addr=2 AND ip_hash=? AND created>?").bind(ipHash, now - 3600_000).first();
+    if (r.n >= perIp) {
+      const wait = r.first + 3600_000 - now;
+      return refuse(429, "ERATE", `too many new accounts from this network; try again in ${waitText(wait / 1000)}`, wait / 1000);
+    }
+  }
+  return { isNew: true, ipHash };
+}
