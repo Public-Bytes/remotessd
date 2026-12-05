@@ -135,7 +135,9 @@ console.log("PASS GitHub token errors, unverified addresses and a cancel get no 
   const before = minted.length;
   const r = await call(`https://app.example/api/auth/google/callback?code=C&state=${state}`, cookie);
   assert.equal(r.status, 200);
-  assert.match(await r.text(), /123456/);
+  const page = await r.text();
+  assert.match(page, /123456/);
+  assert.match(page, /<link rel="icon" href="\/icon\.svg"/);
   assert.deepEqual(codes.at(-1), { email: "app@example.com", challenge: ch });
   assert.equal(minted.length, before);
   assert.match(r.headers.get("set-cookie"), /Max-Age=0/);
