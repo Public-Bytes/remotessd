@@ -1,6 +1,6 @@
 {
   "name": "remotessd",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Command-line client for remoteSSD, a shared drive for people and AI agents",
   "keywords": [
     "remotessd",
@@ -25,6 +25,8 @@
   "files": [
     "remotessd.mjs",
     "cdc.mjs",
+    "e2ee.mjs",
+    "e2ee-client.mjs",
     "README.md",
     "LICENSE",
     "NOTICE"

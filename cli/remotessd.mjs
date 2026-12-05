@@ -12,7 +12,7 @@ import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
 import { encClient, localSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
-const VERSION = "0.2.5";
+const VERSION = "0.2.6";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight

@@ -1,5 +1,22 @@
 # Release notes
 
+## December 5, 2026: encrypted drives
+
+An empty drive can now be encrypted: post-quantum encryption, with AES-256 for your files and ML-KEM with
+X25519 for every key exchange. File names, contents and hashes are stored encrypted. Turn it on from the
+Encryption page in the web app, or with `remotessd e2ee init`, and keep the recovery kit it shows.
+
+- By default remoteSSD holds a copy of the drive key, so the web app, AI connectors (remote MCP), the
+  Python SDK, download links and server git clone keep working, including older CLI and mount versions.
+- End-to-end mode removes that copy, so only your devices can read the files: `remotessd e2ee end-to-end`,
+  or the switch on the Encryption page. In end-to-end mode AI connectors, the Python SDK and download links
+  can't read the drive, and each new device or browser needs your approval. `remotessd e2ee server-copy`
+  turns it off again.
+- Devices are added with `remotessd e2ee link` and `approve`, and removing one re-encrypts the drive with
+  a new key. Details: docs/e2ee.md.
+- CLI 0.2.6, mount 0.2.5 and desktop 0.1.6 encrypt on the device when they hold a key for the drive. The
+  desktop app keeps its key in the system key store.
+
 ## December 3, 2026 — server-side search
 
 All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0.2.5 and Python SDK 0.2.3 add regex and continuation cursors. Content matches include file paths and numbered lines within the key’s folder. [Examples and coverage](https://remotessd.com/docs#server-side-search)
