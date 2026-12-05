@@ -245,8 +245,9 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   if (path === "/api/e2ee" && req.method === "GET") return call("e2ee_get", { fp: u.searchParams.get("fp") });
   if (path === "/api/e2ee/enable" && req.method === "POST") return call("e2ee_enable", { envelopes: (await body()).envelopes });
   if (path === "/api/e2ee/requests" && req.method === "POST") { const b = await body(); return call("e2ee_request", { fp: b.fp, pk: b.pk, label: b.label }); }
+  if (path === "/api/e2ee/rekey" && req.method === "POST") { const b = await body(); return call("e2ee_rekey", { action: b.action, epoch: b.epoch, envelopes: b.envelopes }); }
   if (path === "/api/e2ee/requests" && req.method === "GET") return call("e2ee_requests");
-  if (path === "/api/e2ee/envelopes" && req.method === "PUT") { const b = await body(); return call("e2ee_put", { fp: b.fp, label: b.label, envelope: b.envelope }); }
+  if (path === "/api/e2ee/envelopes" && req.method === "PUT") { const b = await body(); return call("e2ee_put", { fp: b.fp, pk: b.pk, label: b.label, envelope: b.envelope, self: !!b.self }); }
   const em = path.match(/^\/api\/e2ee\/envelopes\/([0-9a-f]{32})$/);
   if (em && req.method === "DELETE") return call("e2ee_del", { fp: em[1] });
   const rm = path.match(/^\/api\/keys\/([0-9a-f]{12})(\/revoke)?$/);
@@ -510,7 +511,9 @@ export default {
     const over = m && OVER_LIMIT.get(drive);
     if (over && over.n >= 20 && over.until > Date.now() && (over.all || !(READ_OPS.has(m[2]) || (m[2] === "chunk" && req.method === "GET")))) return J(over.body, 429);
     if (m) { auth.op = m[2]; auth.method = req.method; }
-    if (req.headers.get("x-e2ee") === "1") auth.e2ee = true; // the client encrypts (end-to-end encrypted drives refuse writes without it)
+    // The number of the drive key the client encrypts with (end-to-end encrypted drives refuse requests without it).
+    const xe = req.headers.get("x-e2ee");
+    if (xe && /^[1-9][0-9]{0,8}$/.test(xe)) auth.e2ee = xe;
     if (m && m[2] === "read" && !bearer(req) && qt && tok === qt) auth.dl = true; // a download ticket may be redeemed
     // A big-file read is charged per R2 object it streams, so the drive needs the range asked for.
     if (m && m[2] === "read") auth.rng = { range: req.headers.get("range"), off: u.searchParams.get("off"), len: u.searchParams.get("len") };

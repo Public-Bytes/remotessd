@@ -21,6 +21,7 @@ export async function load(url, c, next) {
 process.removeAllListeners("warning");
 const { DatabaseSync } = await import("node:sqlite");
 const { RemotessdDrive, default: worker } = await import("../src/ops.js");
+const X = await import("../../cli/e2ee.mjs");
 
 const print = console.log;
 console.log = console.warn = console.error = () => {};
@@ -99,6 +100,9 @@ const batch = (key, items, datas, headers = E) => {
 };
 const H = (c) => c.repeat(64);
 const env1 = { v: 1, alg: "X-Wing(ML-KEM-768,X25519)+AES-256-GCM", ct: "Y3Q", n: "bg", w: "dw" };
+const kp = (i) => X.keyFromSeed(new Uint8Array(32).fill(i));
+const [k1, k2, k3, k4] = [kp(1), kp(2), kp(3), kp(4)];
+const rcp = (key, label, extra = {}) => ({ fp: key.fp, pk: X.b64.enc(key.pk), label, envelope: env1, ...extra });
 
 // ---- a plain drive
 const plain = await signIn("plain@example.com");
@@ -109,7 +113,7 @@ r = await batch(P, [{ op: "commit", path: "/a.txt", f: { len: 3, hash: H("b") } 
 ok(r.status === 400, "a plain drive refuses a client-chosen inline hash");
 r = await batch(P, [{ op: "commit", path: "/a.txt", f: { len: 3 } }], [new Uint8Array([1, 2, 3])], {});
 ok(r.status === 200 && r.results[0].status === 200, "a plain drive takes ordinary writes without x-e2ee");
-r = await call("POST", "/api/e2ee/enable", { key: P, body: { envelopes: [{ fp: "0".repeat(32), envelope: env1 }] } });
+r = await call("POST", "/api/e2ee/enable", { key: P, body: { envelopes: [rcp(k1, "x")] } });
 ok(r.status === 409 && r.errno === "ENOTEMPTY", "a drive with files can't be made encrypted");
 r = await call("GET", "/api/e2ee", { key: P });
 ok(r.status === 200 && r.enabled === false, "a plain drive reports encryption off");
@@ -120,27 +124,27 @@ const S = me.session, drive = me.drive;
 const A = (await call("POST", "/api/keys", { key: S, body: { name: "agent" } })).key;
 const F = (await call("POST", "/api/keys", { key: S, body: { name: "folder", folder: "/x" } })).key;
 const R = (await call("POST", "/api/keys", { key: S, body: { name: "ro", readOnly: true } })).key;
-r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [{ fp: "nothex", envelope: env1 }] } });
-ok(r.status === 400, "envelopes need a 32-hex fingerprint");
-r = await call("POST", "/api/e2ee/enable", { key: F, body: { envelopes: [{ fp: "1".repeat(32), envelope: env1 }] } });
+r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [{ ...rcp(k1, "x"), fp: k2.fp }] } });
+ok(r.status === 400, "an envelope's fingerprint must be its public key's");
+r = await call("POST", "/api/e2ee/enable", { key: F, body: { envelopes: [rcp(k1, "x")] } });
 ok(r.status === 403, "a key limited to a folder can't turn encryption on");
-r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [{ fp: "1".repeat(32), label: "laptop", envelope: env1 }, { fp: "2".repeat(32), label: "recovery kit", envelope: env1 }] } });
+r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [rcp(k1, "laptop", { self: true }), rcp(k2, "recovery kit")] } });
 ok(r.status === 200 && r.enabled && r.recipients.length === 2, "an empty drive is made encrypted with its first envelopes");
-r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [{ fp: "1".repeat(32), envelope: env1 }] } });
+r = await call("POST", "/api/e2ee/enable", { key: A, body: { envelopes: [rcp(k1, "x")] } });
 ok(r.status === 409, "turning it on twice is refused");
 for (const [k, who] of [[F, "a folder key"], [R, "a read-only key"], [S, "the session"]]) {
-  r = await call("GET", "/api/e2ee?fp=" + "1".repeat(32), { key: k });
+  r = await call("GET", "/api/e2ee?fp=" + k1.fp, { key: k });
   ok(r.status === 200 && r.enabled && r.envelope && r.envelope.ct === "Y3Q", `${who} reads its envelope`);
 }
 r = await call("GET", "/api/e2ee?fp=" + "9".repeat(32), { key: A });
 ok(r.status === 200 && r.envelope === null, "an unknown fingerprint has no envelope");
-r = await call("PUT", "/api/e2ee/envelopes", { key: F, body: { fp: "3".repeat(32), envelope: env1 } });
+r = await call("PUT", "/api/e2ee/envelopes", { key: F, body: rcp(k3, "x") });
 ok(r.status === 403, "a folder key can't add an envelope");
-r = await call("PUT", "/api/e2ee/envelopes", { key: R, body: { fp: "3".repeat(32), envelope: env1 } });
+r = await call("PUT", "/api/e2ee/envelopes", { key: R, body: rcp(k3, "x") });
 ok(r.status === 403, "a read-only key can't add an envelope");
-r = await call("PUT", "/api/e2ee/envelopes", { key: A, body: { fp: "3".repeat(32), label: "agent", envelope: env1 } });
+r = await call("PUT", "/api/e2ee/envelopes", { key: A, body: rcp(k3, "agent") });
 ok(r.status === 200 && r.recipients.length === 3, "a whole-drive key adds an envelope for a new device or agent");
-r = await call("DELETE", "/api/e2ee/envelopes/" + "3".repeat(32), { key: A });
+r = await call("DELETE", "/api/e2ee/envelopes/" + k3.fp, { key: A });
 ok(r.status === 200 && r.recipients.length === 2, "and removes it");
 
 // writes
@@ -158,7 +162,7 @@ r = await raw("PUT", `/d/-/chunk?k=${encodeURIComponent("otherdrive/c/" + H("d")
 ok(r.status === 400, "a chunk key for another drive is refused");
 r = await batch(A, [{ op: "commit", path: "/enc/big", f: { size: 200, chunks: [[ck, 200]] } }, { op: "commit", path: "/enc/small", f: { len: 3, hash: H("e") } }], [new Uint8Array([9, 9, 9])]);
 ok(r.status === 200 && r.results.every((x) => x.status === 200), "commits of a chunked file and an inline file work");
-r = await raw("GET", "/d/-/stat?path=/enc/small", { key: A });
+r = await raw("GET", "/d/-/stat?path=/enc/small", { key: A, headers: E });
 ok(r.hash === H("e"), "the inline file keeps the hash the client sent");
 r = await raw("GET", "/d/-/search?q=x&path=/", { key: A });
 ok(r.status === 400 && r.errno === "EE2EE", "the server refuses to search an encrypted drive");
@@ -173,11 +177,11 @@ const v1 = r.version;
 await raw("PUT", `/d/-/write?path=/enc/t.txt&base=${v1}&hash=${H("2")}`, { key: A, headers: E, body: new TextEncoder().encode("line one CHANGED\nline two\n") });
 r = await raw("PUT", `/d/-/write?path=/enc/t.txt&base=${v1}&hash=${H("3")}`, { key: A, headers: E, body: new TextEncoder().encode("line one\nline two CHANGED\n") });
 ok(r.status === 200 && !r.merged && r.overwrote > 0, "an encrypted drive never merges: the last save wins and reports what it replaced");
-r = await raw("GET", "/d/-/versions?path=/enc/t.txt", { key: A });
+r = await raw("GET", "/d/-/versions?path=/enc/t.txt", { key: A, headers: E });
 ok(r.versions && r.versions.length >= 2, "the replaced save stays in the file's history");
 
 // linking a device or agent: it posts its public key, a whole-drive key lists requests and answers with an envelope
-const pk = Buffer.alloc(1216, 5).toString("base64url"), fpq = "4".repeat(32);
+const pk = X.b64.enc(k4.pk), fpq = k4.fp;
 r = await call("POST", "/api/e2ee/requests", { key: F, body: { fp: fpq, pk: "short", label: "agent" } });
 ok(r.status === 400, "a request needs a full X-Wing public key");
 r = await call("POST", "/api/e2ee/requests", { key: F, body: { fp: fpq, pk, label: "folder agent" } });
@@ -186,10 +190,70 @@ r = await call("GET", "/api/e2ee/requests", { key: F });
 ok(r.status === 403, "a folder key can't list requests");
 r = await call("GET", "/api/e2ee/requests", { key: A });
 ok(r.status === 200 && r.requests.length === 1 && r.requests[0].pk === pk && r.requests[0].label === "folder agent", "a whole-drive key lists the request with its public key");
-await call("PUT", "/api/e2ee/envelopes", { key: A, body: { fp: fpq, label: "folder agent", envelope: env1 } });
+await call("PUT", "/api/e2ee/envelopes", { key: A, body: rcp(k4, "folder agent") });
 r = await call("GET", "/api/e2ee/requests", { key: A });
 ok(r.requests.length === 0, "answering with an envelope closes the request");
 r = await call("POST", "/api/e2ee/requests", { key: P, body: { fp: fpq, pk } });
 ok(r.status === 400, "a plain drive takes no requests");
+
+// reads need x-e2ee too, and it must name the current key
+r = await raw("GET", "/d/-/list?path=/", { key: A });
+ok(r.status === 403 && r.errno === "EE2EE" && r.epoch === 1, "a read without x-e2ee is refused, and says the key number");
+r = await raw("GET", "/d/-/list?path=/", { key: A, headers: { "x-e2ee": "7" } });
+ok(r.status === 409 && r.errno === "EE2EEKEY", "a request with a wrong key number is refused");
+
+// removing a device turns off the access key it used
+r = await call("GET", "/api/e2ee?fp=" + k4.fp, { key: F });
+ok(r.status === 200 && r.envelope, "the linked folder agent has its envelope");
+r = await call("DELETE", "/api/e2ee/envelopes/" + k4.fp, { key: A });
+ok(r.status === 200 && r.revoked && r.recipients.length === 2, "removing it reports the access key it turned off");
+r = await call("GET", "/api/e2ee?fp=" + k4.fp, { key: F });
+ok(r.status === 401, "the removed agent's key no longer works");
+
+// re-key
+const E2 = { "x-e2ee": "2" };
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "begin", epoch: 2, envelopes: [{ fp: k1.fp, envelope: env1 }] } });
+ok(r.status === 400, "a re-key must give every recipient the new key");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "begin", epoch: 3, envelopes: [{ fp: k1.fp, envelope: env1 }, { fp: k2.fp, envelope: env1 }] } });
+ok(r.status === 400, "a re-key must use the next key number");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "begin", epoch: 2, envelopes: [{ fp: k1.fp, envelope: { ...env1, ct: "bmV3" } }, { fp: k2.fp, envelope: env1 }] } });
+ok(r.status === 200 && r.phase === "copy" && r.dir === "/.rssd-rekey", "a re-key begins");
+r = await call("GET", "/api/e2ee?fp=" + k1.fp, { key: S });
+ok(r.rekey && r.rekey.epoch === 2 && r.rekey.envelope.ct === "bmV3" && r.envelope.ct === "Y3Q", "a device sees both its current and its new envelope");
+r = await raw("POST", "/d/-/mkdir?path=/during", { key: S, headers: E });
+ok(r.status === 423, "other writes wait while the drive is re-encrypted");
+r = await raw("GET", "/d/-/list?path=/", { key: S, headers: E });
+ok(r.status === 200, "reads with the current key still work");
+r = await raw("POST", "/d/-/mkdir?path=/x2", { key: S, headers: E2 });
+ok(r.status === 423, "only the device running the re-key writes with the new key");
+r = await raw("POST", "/d/-/mkdir?path=/.rssd-rekey", { key: A, headers: E2 });
+ok(r.status === 200, "the device running the re-key writes its copy");
+r = await call("PUT", "/api/e2ee/envelopes", { key: A, body: rcp(k3, "late") });
+ok(r.status === 423, "no devices are added during a re-key");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "abort" } });
+ok(r.status === 409, "an abort needs the copy deleted first");
+r = await call("POST", "/api/e2ee/rekey", { key: S, body: { action: "take" } });
+ok(r.status === 200, "another whole-drive key can take over a re-key");
+r = await raw("POST", "/d/-/mkdir?path=/.rssd-rekey/y", { key: A, headers: E2 });
+ok(r.status === 423, "after a take-over the old device can't write the copy");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "take" } });
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "swap" } });
+ok(r.status === 200 && r.phase === "swap", "the swap phase starts");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "abort" } });
+ok(r.status === 409, "no abort once old files are being replaced");
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "finish" } });
+ok(r.status === 409, "finish needs the copy moved out first");
+await raw("POST", "/d/-/rmtree?path=/enc", { key: A, headers: E2 });
+await raw("POST", "/d/-/rmdir?path=/.rssd-rekey", { key: A, headers: E2 });
+r = await call("POST", "/api/e2ee/rekey", { key: A, body: { action: "finish" } });
+ok(r.status === 200 && r.epoch === 2, "the re-key finishes with key number 2");
+r = await call("GET", "/api/e2ee?fp=" + k1.fp, { key: S });
+ok(r.epoch === 2 && r.envelope.ct === "bmV3" && !r.rekey, "the new envelopes are in place");
+r = await raw("GET", "/d/-/list?path=/", { key: S, headers: E });
+ok(r.status === 409 && r.errno === "EE2EEKEY" && r.epoch === 2, "a client on the old key is told to fetch the new one");
+r = await raw("POST", "/d/-/mkdir?path=/after", { key: S, headers: E2 });
+ok(r.status === 200, "writes work again with the new key");
+r = await call("POST", "/d/-/restore?t=" + (Date.now() - 600_000), { key: S, headers: E2 });
+ok(r.status === 400 && /re-encrypted/.test(r.error || ""), "the drive can't be restored to before the re-key");
 
 if (fails) { print(fails + " failed"); process.exit(1); }
