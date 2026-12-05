@@ -671,6 +671,18 @@ The web app (React, in `web/`) is served as static assets by the same Worker as 
 | `POST /api/account/delete-link` | Session only. Emails the account's address a one-time link (15 minutes) to confirm deleting the account: `{"ok":true,"expiresIn":900}`. The link is a sign-in link (`/signin?token=…&then=delete`) that signs in afresh and opens the web app's delete dialog. It shares the limit of 5 sign-in links per address an hour. |
 | `DELETE /api/account {"confirm"}` | Session only. Deletes the account and all its data (see below). `confirm` must be the account's email address (case and surrounding spaces don't matter). |
 
+### Team members and drive switching
+
+All with a signed-in session (`Authorization: Bearer <session>`):
+
+- `GET /api/members` (owner only) returns `{plan, seats, room, owner, members: [{email, added, active}]}`. `room` is seats - 1; members past it have `active: false` and can't sign in to the drive.
+- `POST /api/members {"email"}` (owner, Team plan) adds a member and emails them an invitation. 409 `ESEATS` when every seat is used, 409 `EEXIST` for someone already added.
+- `DELETE /api/members/<email>` (owner) removes a member and turns off their sessions and agent keys in the drive.
+- `GET /api/drives` returns `{current, email, role, drives: [{drive, owner, role, plan}]}`: the person's own drive, if any, and the team drives they belong to.
+- `POST /api/drives/switch {"drive"}` signs in to another of those drives and ends the current session. It answers like a sign-in (`session`, `drive`, `account`).
+
+A sign-in answer has `account.role` (`owner` or `member`, with `account.owner` for a member) and `drives`. Keys made in a member's session have `member` set to their email. Member sessions get 403 on `/api/billing*`, on account deletion and on whole-drive restore.
+
 ### Deleting an account
 
 `DELETE /api/account` with `{"confirm": "<the account's email>"}` deletes the account for good. It needs a session key that was signed in within the last 10 minutes; an older session gets `403 ESTALE`, and the person then asks for a confirmation link with `POST /api/account/delete-link`, opens it (which signs in again) and repeats the request with the new session. Other refusals: `401` without a valid key, `403 EACCES` for an agent key, `400 EINVAL` when `confirm` doesn't match, `410 EGONE` once the account is being deleted.

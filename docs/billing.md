@@ -17,6 +17,16 @@ about 13 times what R2 storage does, so it has its own limit. The hot set is hel
 most 1 GB); colder small files move to R2 packs. Over the limit, new files and folders are refused with
 507 ENOSPC (`index: true`), as when the drive's hard SQLite limit is near.
 
+## Team members
+
+On the Team plan the owner adds people by email on the Members page (`/members`). The owner has one seat,
+so a drive takes seats - 1 members. Each member signs in with their own email (code, link, Google or GitHub)
+and lands in the team drive; someone in several team drives, or with a drive of their own, switches on the
+Account page. Members make their own agent keys, which carry their email, and list or turn off only those.
+They can't see billing, restore the whole drive or delete the account. Removing a member, or the drive
+leaving the Team plan, turns off their sessions and keys at once. With fewer seats than members, the members
+added last lose access first, until seats are added or someone is removed. API details: [api.md](api.md).
+
 ## What counts as an operation
 
 Operations are metered by what a request costs to run. Every request that reaches the drive with a valid
