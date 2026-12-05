@@ -657,3 +657,7 @@ node worker/loadtest/run.mjs hot '{"agents":300,"clients":30,"sockets":30,"steps
 The many-accounts run costs about $2.30 per million requests at list prices with this write-heavy
 mix; estimate before running. The drive's `__stats` endpoint (admin key) gives each drive's request
 count and billed operations before and after, for the metering comparison.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

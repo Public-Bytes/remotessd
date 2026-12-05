@@ -24,3 +24,7 @@ engineering tests.
 
 We acknowledge a report within a few business days, keep you updated while we work on a fix, and credit
 you in the release notes if you'd like. There is no bug bounty.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

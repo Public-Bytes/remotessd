@@ -14,6 +14,8 @@
 import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
 import { cloneOp, cloneInternal } from "./clone.js";
+import { serverKey, serverCrypt } from "./e2ee-server.js";
+import { sealEnvelope, openEnvelope, newDriveKey } from "../../cli/e2ee.mjs";
 
 const err = (status, errno, error, extra) => ({ status, errno, error, ...extra });
 const month = () => new Date().toISOString().slice(0, 7);
@@ -54,11 +56,16 @@ export const READ_OPS = new Set(["stat", "list", "tree", "read", "readmany", "se
 // "cleanup" runs the history and chunk cleanup now instead of at its next alarm.
 const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
+// A re-key writes its re-encrypted copy of the drive here (see e2ee_rekey); clients hide it.
+export const REKEY_DIR = "/.rssd-rekey";
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge"]);
-const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "clone_apply", "clone_end", "clone_charge"]);
+// The label of the server's own envelope, as the CLI and web app write it.
+const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
+  "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv", "e2ee_grant"]);
+const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
 // counted in operations at list prices (docs/billing.md has the sources):
@@ -94,8 +101,9 @@ export function segments(chunks, start, end) {
 }
 const isActive = (k) => !k.revoked && !(k.expires && Date.now() >= k.expires);
 const KEY_KEEP = 24 * 3600 * 1000; // a revoked or expired key stays listed this long, then its row is deleted
+// member: the team member's email for a key made by (or for) a member of a Team drive; null for the owner's keys.
 const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
-  revoked: k.revoked || null, created: k.created, active: isActive(k) });
+  revoked: k.revoked || null, created: k.created, active: isActive(k), member: k.member || null });
 
 export class AccountDrive extends BaseDrive {
   constructor(ctx, env) {
@@ -153,7 +161,16 @@ export class AccountDrive extends BaseDrive {
   openAccount() {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);`);
+      CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE IF NOT EXISTS e2ee(fp TEXT PRIMARY KEY, label TEXT, env TEXT NOT NULL, created INTEGER NOT NULL, by TEXT);
+      CREATE TABLE IF NOT EXISTS e2ee_req(fp TEXT PRIMARY KEY, pk TEXT NOT NULL, label TEXT, created INTEGER NOT NULL, by TEXT);
+      CREATE TABLE IF NOT EXISTS e2ee_next(fp TEXT PRIMARY KEY, label TEXT, env TEXT NOT NULL, created INTEGER NOT NULL, by TEXT, pk TEXT, key_id TEXT);`);
+    // pk: the recipient's public key, so a re-key can seal the new drive key for it; key_id: the access key
+    // that device uses, turned off when its envelope is removed.
+    const ecols = this.sql.exec("PRAGMA table_info(e2ee)").toArray().map((c) => c.name);
+    for (const c of ["pk", "key_id"]) if (!ecols.includes(c)) this.sql.exec(`ALTER TABLE e2ee ADD COLUMN ${c} TEXT`);
+    // Drives created before team members existed have no member column.
+    if (!this.sql.exec("PRAGMA table_info(keys)").toArray().some((c) => c.name === "member")) this.sql.exec("ALTER TABLE keys ADD COLUMN member TEXT");
     this.load();
   }
   load() {
@@ -284,8 +301,11 @@ export class AccountDrive extends BaseDrive {
     // Rolling the whole drive back undoes everyone's work, so only a person can do it. Agents undo single
     // files (revert, undelete).
     if (name === "restore" && k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "restoring the whole drive needs a signed-in session; agent keys can revert or undelete single files");
+    if (name === "restore" && k.member) return err(403, "EACCES", "only the team's owner can restore the whole drive; members can revert or undelete single files");
     const write = isWrite(name, auth);
     if (write && k.ro) return err(403, "EROFS", "this key is read-only");
+    const no = this.e2eeRule(name, a, auth, write, k);
+    if (no) return no;
     const s = k.scope;
     if (!s) return null;
     const deny = (p) => err(403, "EACCES", `this key is limited to ${s}`, p ? { path: p } : undefined);
@@ -301,6 +321,68 @@ export class AccountDrive extends BaseDrive {
     }
   }
 
+  isE2EE() { return this.acct.e2ee === "1"; }
+  e2eeEpoch() { return Number(this.acct.e2ee_epoch || 1); }
+  // The drive key opened with the server's key, when the owner lets the server hold a copy (src/e2ee-server.js).
+  srvCrypt() {
+    const e = this.srvEnvelope();
+    try { return e ? serverCrypt(this.env, this.acct.drive || this.name, this.e2eeEpoch(), e) : null; } catch { return null; }
+  }
+  srvEnvelope() {
+    if (!this.isE2EE()) return null;
+    const sk = serverKey(this.env);
+    const row = sk && this.sql.exec("SELECT env FROM e2ee WHERE fp=?", sk.fp).toArray()[0];
+    return row ? JSON.parse(row.env) : null;
+  }
+  // A new drive starts encrypted (docs/e2ee.md): a new drive key, sealed only to the server key, so every
+  // client works through the Worker's translation. A device gets its own copy later with e2ee_grant.
+  // Without E2EE_SERVER_SEED a new drive starts unencrypted.
+  encryptAtStart() {
+    const sk = serverKey(this.env);
+    if (!sk || this.isE2EE()) return;
+    const env = sealEnvelope(newDriveKey(), sk.pk, this.acct.drive || this.name);
+    this.sql.exec("INSERT INTO e2ee(fp,label,env,created,by,pk,key_id) VALUES(?,?,?,?,NULL,?,NULL)", sk.fp, SERVER_LABEL, JSON.stringify(env), Date.now(), sk.pkB64);
+    this.setAcct("e2ee", "1");
+    this.setAcct("e2ee_epoch", "1");
+  }
+  // The drive key for the search index (src/search.js): null on an unencrypted drive, false when the server
+  // can't read the drive (end-to-end mode, or a re-key running, whose new copies the current key can't open).
+  searchCrypt() {
+    if (!this.isE2EE()) return null;
+    if (this.e2eeRekey()) return false;
+    return this.srvCrypt() || false;
+  }
+  e2eeRekey() { try { return this.acct.e2ee_rekey ? JSON.parse(this.acct.e2ee_rekey) : null; } catch { return null; } }
+  // Encrypted drives (docs/e2ee.md): the drive holds only ciphertext and encrypted names, so writes must come
+  // from a client that encrypts (x-e2ee: 1). In end-to-end mode the server also can't search or clone, and a
+  // big file can't be split on the server. Chunk keys and inline hashes chosen by the client (encrypted
+  // forms of the plaintext hashes) are accepted only on such drives.
+  e2eeRule(name, a, auth, write, k) {
+    const clientHash = (it) => it && it.f && it.f.clientHash;
+    if (!this.isE2EE()) {
+      if (a.clientKey || clientHash(a) || (name === "batch" && (a.items || []).some(clientHash)))
+        return err(400, "EINVAL", "client-chosen chunk keys and hashes are only for encrypted drives");
+      return null;
+    }
+    const E = (m) => err(400, "EE2EE", m);
+    // The drive searches its encrypted index only when it holds a copy of the key (src/search.js).
+    if (name === "search" && this.searchCrypt() === false) return E("the server can't read this drive (end-to-end mode, or a re-key is running), so it doesn't search it; search on your device");
+    if (name === "clone" && !this.srvCrypt()) return E("this drive is in end-to-end mode, so the server can't clone into it; clone on your device into the mounted drive");
+    if (a.serverSplit) return E("this drive is in end-to-end mode: upload big files with the remoteSSD app or CLI, which encrypt each chunk");
+    // Reading a chunk (an opaque blob), stats and internal bookkeeping work without the header.
+    if (["tick", "stats", "chunkstored", "clonestatus"].includes(name)) return null;
+    // x-e2ee carries the number of the drive key the client encrypts with. Without it a client would see
+    // only ciphertext (reads) or put plaintext into the drive (writes), so both are refused.
+    if (!auth.e2ee) return err(403, "EE2EE", "this drive is in end-to-end mode: open it with a remoteSSD app or CLI that has this device's key", { epoch: this.e2eeEpoch() });
+    const sent = Number(auth.e2ee), rk = this.e2eeRekey();
+    // During a re-key only the device running it uses the new key's number, for reading and for writing the
+    // re-encrypted copy; everyone else keeps reading with the current key and can't write until it finishes.
+    if (rk && sent === rk.epoch) return k && k.id === rk.by ? null : err(423, "ELOCKED", "another device is re-encrypting this drive");
+    if (sent !== this.e2eeEpoch()) return err(409, "EE2EEKEY", "the drive key changed: fetch this device's envelope again", { epoch: this.e2eeEpoch() });
+    if (rk && write) return err(423, "ELOCKED", "this drive is being re-encrypted after a device was removed; writes work again when it finishes", { retry_after: 30 });
+    return null;
+  }
+
   async op(name, a = {}, auth) {
     this.mark(name);
     const no = this.badKeyOver(auth) || this.opened(auth);
@@ -308,7 +390,7 @@ export class AccountDrive extends BaseDrive {
     if (ACCOUNT_OPS.has(name)) {
       const r = await this.account(name, a, auth);
       if (name === "signin" && r.fresh) this.forgiveUsage();
-      if (!INTERNAL_OPS.has(name) && r.status !== 401) { // internal calls (sign-in, billing, monitoring) are charged with the next request
+      if (!INTERNAL_OPS.has(name) && name !== "e2ee_srv" && r.status !== 401) { // internal calls (sign-in, billing, monitoring) are charged with the next request
         const s = this.settle();
         if (this.lastCost) this.lastCost = { ops: this.lastCost.ops + s.ops, ...s.used };
       }
@@ -325,15 +407,23 @@ export class AccountDrive extends BaseDrive {
   }
   async driveOp(name, a, auth) {
     this.settle(); // anything used since the last request (an alarm, another request's await) is charged first
-    const k = this.check(auth, false, name === "read" && !!(auth && auth.dl));
+    // A download on an encrypted drive whose key the server holds is opened by the Worker (src/e2ee-proxy.js):
+    // it also reads the file's chunk list (stat) and its chunks (tick).
+    const dl = !!(auth && auth.dl) && (name === "read" || (auth.proxy && (name === "stat" || name === "tick")));
+    let k = this.check(auth, false, dl);
     if (k.status) return k;
     if (k.kind === "dlticket") { // for the current version of its one file, until it expires (a resumed Range download reads again)
-      if (norm(a.path) !== k.scope || a.vid != null || a.version != null) return err(403, "EACCES", "this download ticket is for another file");
+      const c = auth.proxy && this.isE2EE() ? this.srvCrypt() : null; // a translated request's path is encrypted
+      if ((name !== "tick" && norm(a.path) !== (c ? c.encPath(k.scope) : k.scope)) || a.vid != null || a.version != null) return err(403, "EACCES", "this download ticket is for another file");
       const by = this.check({ h: (this.keysById.get(k.name) || {}).hash }); // the session that asked for it
       if (by.status) return by;
     }
     if (DEV_OPS.has(name) && k.kind !== "dev") return err(403, "EACCES", "internal operation");
     if (WORKER_OPS.has(name) && !a.uncounted) return err(403, "EACCES", "internal operation");
+    // On an encrypted drive paths arrive encrypted. Names are encrypted one part at a time, always the same
+    // way, so a key's folder (kept in plaintext) is compared in its encrypted form. Without the server's copy
+    // of the drive key it can't be encrypted, and such a key reaches nothing.
+    if (k.scope && (k.kind !== "dlticket" || auth.proxy) && this.isE2EE()) { const c = this.srvCrypt(); k = { ...k, scope: c ? c.encPath(k.scope) : "/\u0000" }; }
     const d = this.allow(k, name, a, auth);
     // Metering: every request counts one operation here, and what it uses is added by settle() after it
     // ran (a batch thus counts what its items write). The Worker marks the follow-up steps of a request
@@ -441,7 +531,7 @@ export class AccountDrive extends BaseDrive {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     // batch=1: the client takes several changes in one message (a JSON array), sent at most every FEED_TICK.
-    const at = { kid: k.id, scope: k.scope || null, ...(new URL(req.url).searchParams.get("batch") === "1" ? { batch: 1 } : {}) };
+    const at = { kid: k.id, scope: k.scope || null, ...(new URL(req.url).searchParams.get("batch") === "1" ? { batch: 1 } : {}), ...(auth && auth.e2ee ? { enc: 1 } : {}) };
     server.serializeAttachment(at);
     this.attached.set(server, at);
     return new Response(null, { status: 101, webSocket: client });
@@ -453,27 +543,42 @@ export class AccountDrive extends BaseDrive {
     if (!at) { at = ws.deserializeAttachment() || {}; this.attached.set(ws, at); }
     return at;
   }
-  emit(ev) {
+  emit(ev0) {
     const now = Date.now();
-    const all = JSON.stringify({ ...ev, t: now });
+    // An encrypted drive: sockets that encrypt (x-e2ee or ?e2ee=) get the event as stored; the others get
+    // plaintext paths when the server holds the drive key (not the re-key's own changes), and the event as
+    // stored when it doesn't, as before the server could hold a key.
+    let plain = ev0;
+    const e2ee = this.isE2EE(), c = e2ee ? this.srvCrypt() : null;
+    if (e2ee && c) {
+      plain = null;
+      if (c && ev0.type !== "rekey" && !(ev0.path === "/.rssd-rekey" || String(ev0.path).startsWith("/.rssd-rekey/"))) {
+        try { plain = { ...ev0, path: c.decPath(ev0.path), ...(ev0.to != null ? { to: c.decPath(ev0.to) } : {}) }; } catch { plain = null; }
+      }
+    }
+    const allOf = (ev) => JSON.stringify({ ...ev, t: now });
+    const all = allOf(ev0), allPlain = e2ee && plain ? allOf(plain) : all;
     let shared = false;
     for (const ws of this.ctx.getWebSockets()) {
       try {
         const at = this.attachment(ws);
+        const ev = e2ee && !at.enc ? plain : ev0;
+        if (!ev) continue;
         if (at.kid) {
           const k = this.keysById.get(at.kid);
           if (!k || k.revoked || (k.expires && now >= k.expires)) { ws.close(4001, "key turned off or expired"); continue; }
         }
-        let msg = all;
+        let msg = ev === ev0 ? all : allPlain;
         if (at.scope) {
-          const from = inScope(at.scope, ev.path), to = ev.to != null && inScope(at.scope, ev.to);
+          const sc = e2ee && at.enc ? (c ? c.encPath(at.scope) : "/\u0000") : at.scope; // the folder in the form the socket's paths take
+          const from = inScope(sc, ev.path), to = ev.to != null && inScope(sc, ev.to);
           if (!from && !to) continue;
           if (ev.type === "rename" && from && !to) msg = JSON.stringify({ type: "delete", path: ev.path, c: ev.c, t: now });
           else if (ev.type === "rename" && !from && to) msg = JSON.stringify({ type: ev.dir ? "mkdir" : "commit", path: ev.to, c: ev.c, t: now });
         }
         if (!at.batch) { ws.send(msg); this.st.sent++; continue; }
         const q = this.feedQueue();
-        if (at.scope) (q.own.get(ws) || q.own.set(ws, []).get(ws)).push(msg);
+        if (at.scope || e2ee) (q.own.get(ws) || q.own.set(ws, []).get(ws)).push(msg); // an encrypted drive's sockets differ in what they get
         else { q.allWs.add(ws); shared = true; }
       } catch {}
     }
@@ -533,7 +638,23 @@ export class AccountDrive extends BaseDrive {
       // data, so they are not carried.
       meter: this.sql.exec("SELECT k,v FROM meter WHERE k NOT IN ('bytes','hot','idnext','vidnext','offvid')").toArray(),
       acct: this.sql.exec("SELECT k,v FROM acct").toArray(),
+      e2ee: this.sql.exec("SELECT * FROM e2ee").toArray(), // envelopes are keys, not data: a restore keeps today's
     };
+    // After a re-key, older data is encrypted with a key the drive no longer has envelopes for, so the drive
+    // can't go back to before it (by time, or by an undo bookmark made before it).
+    if (this.isE2EE()) {
+      if (this.e2eeRekey()) return err(423, "ELOCKED", "this drive is being re-encrypted; restore it after that finishes");
+      const at = Number(this.acct.e2ee_rekeyed || 0);
+      let marks = [];
+      try { marks = JSON.parse(this.acct.e2ee_marks || "[]"); } catch {}
+      if (at && bookmark == null && ts < at) return err(400, "EINVAL", "this drive was re-encrypted after that time, so it can't be restored to before then");
+      if (at && bookmark != null && !marks.some((m) => m.b === bookmark && m.t >= at)) return err(400, "EINVAL", "this drive was re-encrypted after that bookmark was made, so it can't be restored to it");
+      const r = await super.restore(ts, bookmark);
+      if (r.status !== 200) return r;
+      marks = [...marks, { b: r.undo, t: Date.now() }].slice(-20);
+      carry.acct = carry.acct.filter((x) => x.k !== "e2ee_marks").concat({ k: "e2ee_marks", v: JSON.stringify(marks) });
+      return { ...r, carry };
+    }
     const r = await super.restore(ts, bookmark);
     return r.status === 200 ? { ...r, carry } : r;
   }
@@ -552,9 +673,11 @@ export class AccountDrive extends BaseDrive {
           this.setAcct("drive", a.drive); this.setAcct("account", a.account);
           this.setAcct("plan", a.plan || "free"); this.setAcct("seats", a.seats || 1);
           this.setAcct("created", Date.now()); if (a.hint) this.setAcct("hint", a.hint);
+          this.encryptAtStart();
         }
         const id = hex(crypto.getRandomValues(new Uint8Array(6)));
-        const row = { id, hash: a.h, kind: "session", name: "session", scope: null, ro: 0, expires: Date.now() + (a.ttl ? a.ttl * 1000 : SESSION_TTL), revoked: null, created: Date.now() };
+        const row = { id, hash: a.h, kind: "session", name: "session", scope: null, ro: 0, expires: Date.now() + (a.ttl ? a.ttl * 1000 : SESSION_TTL), revoked: null, created: Date.now(),
+          member: a.member || null };
         this.insertKey(row);
         let colo = null;
         if (fresh || a.where) { // where this Durable Object runs, from Cloudflare's trace endpoint
@@ -574,9 +697,14 @@ export class AccountDrive extends BaseDrive {
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const folder = norm(a.folder || "/"), now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
-          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: null, revoked: null, created: now };
+          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: null, revoked: null, created: now, member: a.member || null };
         this.insertKey(row);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
+      }
+      case "member_revoke": { // internal: a member was removed (email), or the drive left the Team plan (all)
+        let n = 0;
+        for (const x of [...this.keys.values()]) if (x.member && isActive(x) && (a.all || x.member === a.email)) { this.revoke(x.id); n++; }
+        return { status: 200, revoked: n };
       }
       case "meter": // internal: spending guard totals for /__stats
         this.flushUsage();
@@ -586,6 +714,7 @@ export class AccountDrive extends BaseDrive {
         for (const k of a.keys || []) this.insertKey(k, true);
         for (const m of a.meter || []) this.sql.exec("INSERT INTO meter(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", m.k, m.v);
         for (const m of a.acct || []) this.setAcct(m.k, m.v);
+        if (a.e2ee) { this.sql.exec("DELETE FROM e2ee"); for (const e of a.e2ee) this.sql.exec("INSERT INTO e2ee(fp,label,env,created,by,pk,key_id) VALUES(?,?,?,?,?,?,?)", e.fp, e.label, e.env, e.created, e.by, e.pk ?? null, e.key_id ?? null); }
         this.recountBytes();
         this.load();
         const r = this.sql.exec("SELECT v FROM meter WHERE k='requests'").toArray()[0];
@@ -616,6 +745,7 @@ export class AccountDrive extends BaseDrive {
         scope: k.scope, ro: 1, expires: now + 60_000, revoked: null, created: now });
       return { status: 200, ticket: token, expires: now + 60_000 };
     }
+    if (name.startsWith("e2ee_")) return await this.e2eeOp(name, a, k);
     if (k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "this needs a signed-in session, not an agent key");
     switch (name) {
       case "logout": this.revoke(k.id); return { status: 200, ok: true };
@@ -626,7 +756,7 @@ export class AccountDrive extends BaseDrive {
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list": { // oldest first, a page of at most 1000 starting at offset; next is the offset of the following page
-        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket").sort((x, y) => x.created - y.created);
+        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket" && (!k.member || x.member === k.member)).sort((x, y) => x.created - y.created);
         const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
         return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
       }
@@ -648,22 +778,173 @@ export class AccountDrive extends BaseDrive {
         const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
         const now = Date.now();
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
-          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: ttl ? now + ttl * 1000 : null, revoked: null, created: now };
+          scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: ttl ? now + ttl * 1000 : null, revoked: null, created: now, member: k.member || null };
         this.insertKey(row);
+        if (a.replaceSame) for (const x of [...this.keys.values()])
+          if (x.id !== row.id && x.kind === "agent" && x.name === row.name && (x.member || null) === row.member && !x.scope && !x.ro && isActive(x)) this.revoke(x.id);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
       }
       case "keys_revoke": {
         const t = this.keysById.get(String(a.id || ""));
-        if (!t) return err(404, "ENOENT", "no such key");
+        if (!t || (k.member && t.member !== k.member)) return err(404, "ENOENT", "no such key");
         this.revoke(t.id);
         return { status: 200, ...publicKey(this.keysById.get(t.id)) };
       }
     }
     return err(400, "EINVAL", "bad op");
   }
+  // Envelopes: the drive key encrypted to one device's or agent's X-Wing public key, stored under that key's
+  // fingerprint. Any key of the drive may read the envelopes (each opens only with its device's secret);
+  // adding or removing one needs a key for the whole drive that can write.
+  async e2eeOp(name, a, k) {
+    const FP = /^[0-9a-f]{32}$/;
+    const list = (t = "e2ee") => this.sql.exec(`SELECT fp,label,created,by,pk,key_id FROM ${t} ORDER BY created`).toArray();
+    const rk = this.e2eeRekey();
+    const pkBytes = (s) => { try { const b = Uint8Array.from(atob(String(s || "").replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)); return b.length === 1216 ? b : null; } catch { return null; } };
+    const fpOf = async (b) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", b))].slice(0, 16).map((x) => x.toString(16).padStart(2, "0")).join("");
+    // A recipient is {fp, pk, label, envelope}; the fingerprint must be the public key's, so a client sealing
+    // a new drive key for every recipient (a re-key) uses exactly the keys the envelopes were made for.
+    const recipientOk = async (e) => { const b = e && FP.test(String(e.fp)) && pkBytes(e.pk); return !!b && (await fpOf(b)) === e.fp && envOk(e.envelope); };
+    const envOk = (e) => e && e.v === 1 && typeof e.ct === "string" && typeof e.n === "string" && typeof e.w === "string" && JSON.stringify(e).length < 4096;
+    // A new device or agent asks for the drive key by posting its public key; a device that has the key
+    // approves it by a code the requester shows (from its key's fingerprint), so the drive can't swap keys.
+    const REQ_TTL = 86400_000;
+    if (name === "e2ee_request") {
+      if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");
+      const pk = pkBytes(a.pk);
+      if (!pk) return err(400, "EINVAL", "pk must be an X-Wing public key (1216 bytes, base64url)");
+      const fp = await fpOf(pk);
+      if (a.fp && a.fp !== fp) return err(400, "EINVAL", "fp is not this public key's fingerprint");
+      this.sql.exec("DELETE FROM e2ee_req WHERE created<?", Date.now() - REQ_TTL);
+      if (this.sql.exec("SELECT COUNT(*) AS n FROM e2ee_req").toArray()[0].n >= 50) return err(429, "ERATE", "too many open requests on this drive; approve or wait a day");
+      this.sql.exec("INSERT INTO e2ee_req(fp,pk,label,created,by) VALUES(?,?,?,?,?) ON CONFLICT(fp) DO UPDATE SET pk=excluded.pk, label=excluded.label, created=excluded.created, by=excluded.by",
+        fp, String(a.pk), String(a.label || "").slice(0, 100) || null, Date.now(), k.id || null);
+      return { status: 200, fp, expires: Date.now() + REQ_TTL };
+    }
+    if (name === "e2ee_srv") { // for the Worker: the server's envelope, to translate requests that don't encrypt
+      const sk = serverKey(this.env);
+      const row = sk && this.isE2EE() ? this.sql.exec("SELECT env FROM e2ee WHERE fp=?", sk.fp).toArray()[0] : null;
+      return { status: 200, e2ee: this.isE2EE(), epoch: this.e2eeEpoch(), envelope: row ? JSON.parse(row.env) : null };
+    }
+    if (name === "e2ee_get") {
+      const fp = String(a.fp || "");
+      const one = (t) => { const r = FP.test(fp) ? this.sql.exec(`SELECT env FROM ${t} WHERE fp=?`, fp).toArray()[0] : null; return r ? JSON.parse(r.env) : null; };
+      const sk = serverKey(this.env);
+      // server: the key a client seals the drive key to, so the server can serve clients that don't encrypt.
+      const server = sk ? { fp: sk.fp, pk: sk.pkB64, holds: this.isE2EE() && this.sql.exec("SELECT 1 FROM e2ee WHERE fp=?", sk.fp).toArray().length > 0 } : null;
+      return { status: 200, enabled: this.isE2EE(), epoch: this.isE2EE() ? this.e2eeEpoch() : null, envelope: one("e2ee"), recipients: list(), server,
+        rekey: rk ? { epoch: rk.epoch, phase: rk.phase, started: rk.started, mine: rk.by === k.id, envelope: one("e2ee_next") } : null };
+    }
+    if (k.ro || k.scope) return err(403, "EACCES", "managing a drive's encryption needs a key for the whole drive that can write");
+    const put = (t, fp, label, env, pk, keyId) => this.sql.exec(`INSERT INTO ${t}(fp,label,env,created,by,pk,key_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(fp) DO UPDATE SET label=excluded.label, env=excluded.env, pk=excluded.pk, key_id=excluded.key_id`,
+      fp, String(label || "").slice(0, 100) || null, JSON.stringify(env), Date.now(), k.id || null, pk, keyId || null);
+    switch (name) {
+      case "e2ee_requests":
+        return { status: 200, requests: this.sql.exec("SELECT fp,pk,label,created FROM e2ee_req WHERE created>? ORDER BY created", Date.now() - REQ_TTL).toArray() };
+      case "e2ee_enable": { // an empty drive becomes encrypted, with its first envelopes (this device and the recovery kit)
+        if (this.isE2EE()) return err(409, "EEXIST", "this drive is already encrypted");
+        if (this.sql.exec("SELECT 1 FROM files WHERE path != '/' LIMIT 1").toArray().length) return err(409, "ENOTEMPTY", "only an empty drive can be encrypted");
+        const envs = Array.isArray(a.envelopes) ? a.envelopes : [];
+        if (!envs.length || envs.length > 8) return err(400, "EINVAL", "envelopes: 1 to 8 of {fp, pk, label, envelope}");
+        for (const e of envs) if (!(await recipientOk(e))) return err(400, "EINVAL", "each envelope needs fp, pk (X-Wing public key, base64url) and envelope, and fp must be the key's fingerprint");
+        for (const e of envs) put("e2ee", e.fp, e.label, e.envelope, e.pk, e.self ? k.id : null);
+        this.setAcct("e2ee", "1");
+        this.setAcct("e2ee_epoch", "1");
+        return { status: 200, enabled: true, epoch: 1, recipients: list() };
+      }
+      // The server seals the drive key it holds for new recipients of the caller: a device's own key, and a
+      // recovery kit. The caller can already read every file through the Worker, so this gives it nothing more,
+      // which is why a key limited to a folder is refused.
+      case "e2ee_grant": {
+        if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");
+        if (rk) return err(423, "ELOCKED", "this drive is being re-encrypted; try again after that finishes");
+        if (k.scope) return err(403, "EACCES", "a key limited to a folder can't get the drive key");
+        const sk = serverKey(this.env), srv = this.srvEnvelope();
+        if (!sk || !srv) return err(409, "EE2EE", "remoteSSD doesn't hold this drive's key (end-to-end mode): approve this device from one that has the key");
+        const rs = Array.isArray(a.recipients) ? a.recipients : [];
+        if (!rs.length || rs.length > 4) return err(400, "EINVAL", "recipients: 1 to 4 of {fp, pk, label}");
+        for (const r of rs) { const b = r && FP.test(String(r.fp)) && pkBytes(r.pk); if (!b || (await fpOf(b)) !== r.fp) return err(400, "EINVAL", "each recipient needs fp and pk (X-Wing public key, base64url), and fp must be the key's fingerprint"); }
+        const drive = this.acct.drive || this.name, dk = openEnvelope(sk, srv, drive);
+        for (const r of rs) put("e2ee", r.fp, r.label, sealEnvelope(dk, pkBytes(r.pk), drive), r.pk, r.self ? k.id : null);
+        return { status: 200, epoch: this.e2eeEpoch(), recipients: list() };
+      }
+      case "e2ee_put": {
+        if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");
+        if (rk) return err(423, "ELOCKED", "this drive is being re-encrypted; add devices after that finishes");
+        if (!(await recipientOk(a))) return err(400, "EINVAL", "need fp, pk (X-Wing public key, base64url) and an envelope, with fp the key's fingerprint");
+        if (this.sql.exec("SELECT COUNT(*) AS n FROM e2ee").toArray()[0].n >= 1000) return err(400, "EINVAL", "too many envelopes; remove some first");
+        // The access key a device uses: the one that asked for access, or the caller's own (self: a recovery).
+        const req = this.sql.exec("SELECT by FROM e2ee_req WHERE fp=?", a.fp).toArray()[0];
+        put("e2ee", a.fp, a.label, a.envelope, a.pk, req ? req.by : a.self ? k.id : null);
+        this.sql.exec("DELETE FROM e2ee_req WHERE fp=?", a.fp);
+        return { status: 200, recipients: list() };
+      }
+      case "e2ee_del": { // removes a device: its envelope, and the access key it used is turned off
+        if (rk) return err(423, "ELOCKED", "this drive is being re-encrypted; remove devices after that finishes");
+        const row = this.sql.exec("DELETE FROM e2ee WHERE fp=? RETURNING fp,key_id", String(a.fp || "")).toArray()[0];
+        if (!row) return err(404, "ENOENT", "no envelope with that fingerprint");
+        let revoked = null;
+        if (row.key_id && row.key_id !== k.id && this.keysById.get(row.key_id)) { this.revoke(row.key_id); revoked = row.key_id; }
+        return { status: 200, revoked, recipients: list() };
+      }
+      // A re-key replaces the drive key: the device running it writes a re-encrypted copy of every file under
+      // REKEY_DIR with the new key (phase copy), then deletes the old files and moves the copy into place
+      // (phase swap), then finishes, which installs the new envelopes and the new key number.
+      case "e2ee_rekey": {
+        if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");
+        const save = (o) => this.setAcct("e2ee_rekey", o ? JSON.stringify(o) : "");
+        const stageExists = () => this.sql.exec("SELECT 1 FROM files WHERE path=?", REKEY_DIR).toArray().length > 0;
+        switch (a.action) {
+          case "begin": {
+            if (rk) return err(409, "EEXIST", "a re-key is already running; resume it", { rekey: { epoch: rk.epoch, phase: rk.phase } });
+            if (Number(a.epoch) !== this.e2eeEpoch() + 1) return err(400, "EINVAL", `epoch must be ${this.e2eeEpoch() + 1}`);
+            const cur = list(), envs = Array.isArray(a.envelopes) ? a.envelopes : [];
+            const byFp = new Map(envs.map((e) => [e && e.fp, e]));
+            // Every current recipient gets the new key, and nobody else: remove a device before re-keying.
+            if (envs.length !== cur.length || !cur.every((r) => byFp.has(r.fp) && envOk(byFp.get(r.fp).envelope))) return err(400, "EINVAL", "give one new envelope for every current recipient (recipients lists them)");
+            if (cur.some((r) => !r.pk)) return err(400, "EINVAL", "a recipient has no stored public key; remove it and add it again");
+            this.sql.exec("DELETE FROM e2ee_next");
+            for (const r of cur) put("e2ee_next", r.fp, r.label, byFp.get(r.fp).envelope, r.pk, r.key_id);
+            save({ epoch: this.e2eeEpoch() + 1, by: k.id, phase: "copy", started: Date.now() });
+            return { status: 200, epoch: this.e2eeEpoch() + 1, phase: "copy", dir: REKEY_DIR };
+          }
+          case "take": // another device of the owner continues a re-key whose device stopped
+            if (!rk) return err(404, "ENOENT", "no re-key is running");
+            save({ ...rk, by: k.id });
+            return { status: 200, epoch: rk.epoch, phase: rk.phase, dir: REKEY_DIR };
+          case "swap":
+            if (!rk || rk.by !== k.id) return err(409, "EINVAL", "no re-key of yours is running");
+            save({ ...rk, phase: "swap" });
+            return { status: 200, epoch: rk.epoch, phase: "swap" };
+          case "abort":
+            if (!rk || rk.by !== k.id) return err(409, "EINVAL", "no re-key of yours is running");
+            if (rk.phase !== "copy") return err(409, "EINVAL", "the old files are already being replaced; finish the re-key");
+            if (stageExists()) return err(409, "ENOTEMPTY", `delete ${REKEY_DIR} first`);
+            this.sql.exec("DELETE FROM e2ee_next");
+            save(null);
+            return { status: 200, aborted: true };
+          case "finish": {
+            if (!rk || rk.by !== k.id || rk.phase !== "swap") return err(409, "EINVAL", "no re-key of yours is in its last phase");
+            if (stageExists()) return err(409, "ENOTEMPTY", `move everything out of ${REKEY_DIR} and remove it first`);
+            this.sql.exec("DELETE FROM e2ee");
+            this.sql.exec("INSERT INTO e2ee(fp,label,env,created,by,pk,key_id) SELECT fp,label,env,created,by,pk,key_id FROM e2ee_next");
+            this.sql.exec("DELETE FROM e2ee_next");
+            this.setAcct("e2ee_epoch", String(rk.epoch));
+            this.setAcct("e2ee_rekeyed", String(Date.now()));
+            save(null);
+            this.emit({ type: "rekey", path: "/", epoch: rk.epoch });
+            return { status: 200, epoch: rk.epoch, recipients: list() };
+          }
+        }
+        return err(400, "EINVAL", "action: begin, take, swap, abort or finish");
+      }
+    }
+    return err(400, "EINVAL", "bad op");
+  }
   insertKey(r, replace) {
-    this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created) VALUES(?,?,?,?,?,?,?,?,?)`,
-      r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created);
+    r.member = r.member || null;
+    this.sql.exec(`INSERT ${replace ? "OR REPLACE " : ""}INTO keys(id,hash,kind,name,scope,ro,expires,revoked,created,member) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      r.id, r.hash, r.kind, r.name, r.scope, r.ro, r.expires, r.revoked, r.created, r.member);
     this.keys.set(r.hash, r); this.keysById.set(r.id, r);
   }
   // Deletes the rows of keys that were revoked or expired more than KEY_KEEP ago.

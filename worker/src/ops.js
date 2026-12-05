@@ -8,6 +8,7 @@
 // - scheduled()                   the alert check and the retention purge, on the cron in wrangler.jsonc
 // - structured logs and counters (src/obs.js) for every answer: errors, refusals, quota, webhooks, clones
 import app, { harden } from "./app.js";
+import { withDbRetry } from "./d1retry.js";
 import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
@@ -15,6 +16,7 @@ import { synthetic } from "./synthetic.js";
 import { chunkJobs } from "./chunkcheck.js";
 import { stripe } from "./billing.js";
 import { sendEmail, trustClientIp } from "./email.js";
+import { unforward } from "./forwarded.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { log, logLimited, count, maybeFlush, addHourly, emailId, hourOf, COUNTERS } from "./obs.js";
 
@@ -304,7 +306,7 @@ async function adminApi(req, env, u, ctx) {
     }
     case "session": { // a short session for support work on this account (for example a restore); audited
       const ttl = Math.min(Math.max(Number(b.ttl) || 900, 300), 3600);
-      const r = await signIn(env, acct.email, null, ttl);
+      const r = await signIn(env, acct.email, null, ttl, { drive: acct.drive });
       audit({ ttl });
       return r.status === 200 ? J({ session: r.session, drive: r.drive, expiresIn: ttl }) : out(r);
     }
@@ -338,8 +340,15 @@ export async function eraseAccount(env, acct) {
   const eid = await emailId(env, acct.email);
   await env.DB.prepare("INSERT INTO deletions(drive,account,email_id,requested) VALUES(?,?,?,?) ON CONFLICT(drive) DO NOTHING").bind(acct.drive, acct.id, eid, Date.now()).run();
   const w = await stubOf(env, acct.drive).op("admin_wipe", {}, { internal: true });
-  if (w.status !== 202) return w;
+  // 404: the drive's Durable Object was never set up (a sign-up that failed before its first sign-in reached
+  // the drive), so it holds no keys, files or R2 objects, and only the D1 rows below remain to delete.
+  if (w.status === 404) await env.DB.prepare("UPDATE deletions SET finished=? WHERE drive=?").bind(Date.now(), acct.drive).run();
+  else if (w.status !== 202) return w;
+  // Team drives this person was a member of: their sessions and keys there are turned off.
+  for (const m of (await env.DB.prepare("SELECT drive FROM members WHERE email=?").bind(acct.email).all()).results)
+    await stubOf(env, m.drive).op("member_revoke", { email: acct.email }, { internal: true });
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM members WHERE drive=? OR email=?").bind(acct.drive, acct.email),
     env.DB.prepare("DELETE FROM billing WHERE account=?").bind(acct.id),
     env.DB.prepare("DELETE FROM links WHERE email=?").bind(acct.email),
     env.DB.prepare("DELETE FROM joins WHERE email=? OR drive=?").bind(acct.email, acct.drive),
@@ -360,6 +369,7 @@ async function deleteOwnAccount(req, env) {
   const who = await stubOf(env, drive).op("whoami", {}, { h: await sha(tok[1]) });
   if (who.status !== 200) return out(who);
   if (who.key.kind !== "session") return J({ errno: "EACCES", error: "deleting the account needs a signed-in session, not an agent key" }, 403);
+  if (who.key.member) return J({ errno: "EACCES", error: "only the team's owner can delete this account; switch to your own drive to delete yours" }, 403);
   const acct = await env.DB.prepare("SELECT * FROM accounts WHERE drive=?").bind(drive).first();
   if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
   const b = await req.json().catch(() => ({}));
@@ -448,6 +458,7 @@ export async function purgeExpired(env, now = Date.now()) {
     db.prepare("DELETE FROM deletions WHERE COALESCE(finished, requested)<?").bind(now - DELETION_RETENTION_DAYS * 86400_000),
     db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000),
     db.prepare("DELETE FROM joins WHERE expires<?").bind(now - 86400_000),
+    db.prepare("DELETE FROM member_requests WHERE expires<?").bind(now - 86400_000),
   ]);
   const [deletions, links, joins] = r.map((x) => (x && x.meta && x.meta.changes) || 0);
   if (deletions) log("info", "deletions_purged", { n: deletions });
@@ -458,6 +469,8 @@ export async function purgeExpired(env, now = Date.now()) {
 
 const worker = {
   async fetch(req, env, ctx) {
+    env = withDbRetry(env); // retry D1 queries it refused as overloaded (src/d1retry.js)
+    req = await unforward(req, env);
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
     if (u.pathname === "/__synthetic") return synthetic(env, u.origin, (r) => app.fetch(r, env, ctx));
@@ -480,6 +493,7 @@ const worker = {
     return res;
   },
   async scheduled(event, env, ctx) {
+    env = withDbRetry(env);
     try { await maybeFlush(env, ctx, true); } catch {}
     try { await checkAlerts(env, { send: true }); } catch (e) { log("error", "alert_check_failed", { error: String(e && e.stack || e) }); }
     try { await purgeExpired(env); } catch (e) { log("error", "purge_failed", { error: String(e && e.stack || e) }); }

@@ -1,0 +1,23 @@
+// Types for e2ee.mjs, for the web app's TypeScript build.
+export declare const b64: any;
+export declare const decodeAnswer: any;
+export declare const driveCrypt: any;
+export declare const encodeQuery: any;
+export declare const ENV_ALG: any;
+export declare const fingerprint: any;
+export declare const hex: any;
+export declare const keyFileText: any;
+export declare const keyFromSeed: any;
+export declare const linkCode: any;
+export declare const newDriveKey: any;
+export declare const newSeed: any;
+export declare const openEnvelope: any;
+export declare const openLink: any;
+export declare const OVERHEAD: any;
+export declare const parseKeyFile: any;
+export declare const parseRecovery: any;
+export declare const plainSize: any;
+export declare const recoveryText: any;
+export declare const REKEY_DIR: any;
+export declare const sealEnvelope: any;
+export declare const sealLink: any;

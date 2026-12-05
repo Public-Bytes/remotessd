@@ -4,12 +4,31 @@
 //   "cloudflare" sends through Cloudflare Email Sending with the `send_email` binding named EMAIL,
 //                from EMAIL_FROM (for example "remoteSSD <signin@remotessd.com>"). The domain must have
 //                Email Sending enabled (wrangler email sending enable remotessd.com).
+//   "relay"      posts the message to EMAIL_RELAY_URL with the FORWARD_SECRET header, for a deployment whose
+//                sending domain's zone is in another Cloudflare account; the forwarder (forward/) in that
+//                account sends it with its own send_email binding.
+//   "nightmail"  posts the message to Nightmail's API (an Amazon SES based email API) with the NIGHTMAIL_API_KEY
+//                secret, from EMAIL_FROM. The sending domain must be verified in the Nightmail workspace.
+// EMAIL_FALLBACK (optional) names a second mode from the list above. When the first send fails for any reason
+// (a refusal, a sending limit, the service unreachable), the same message goes out through the fallback, and
+// only the fallback's error reaches the caller.
 import { log, count, emailId } from "./obs.js";
 import { sha } from "./account-drive.js";
+import { FORWARD_HEADER } from "./forwarded.js";
 
 export async function sendEmail(env, msg) {
   const mode = env.EMAIL_MODE || "log";
   count("emails");
+  const fallback = env.EMAIL_FALLBACK && env.EMAIL_FALLBACK !== mode ? env.EMAIL_FALLBACK : null;
+  if (!fallback) return sendWith(env, mode, msg);
+  try { return await sendWith(env, mode, msg); }
+  catch (e) {
+    log("warn", "email_fallback", { from: mode, to: fallback, code: (e && e.code) || null });
+    return sendWith(env, fallback, msg);
+  }
+}
+
+async function sendWith(env, mode, msg) {
   // Test deployments only: EMAIL_SIMULATE_ERROR="E_DAILY_LIMIT_EXCEEDED" makes every send fail with that
   // code, to check what people see when the sending quota is used up.
   if (env.EMAIL_SIMULATE_ERROR && env.ENV !== "production") {
@@ -34,6 +53,39 @@ export async function sendEmail(env, msg) {
       log("error", "email_failed", { to: await emailId(env, msg.to), code: e && e.code, message: String(e && e.message || e) });
       throw e;
     }
+  }
+  if (mode === "relay") {
+    if (!env.EMAIL_RELAY_URL || !env.FORWARD_SECRET || !env.EMAIL_FROM) throw new Error("EMAIL_RELAY_URL, FORWARD_SECRET or EMAIL_FROM missing");
+    const r = await fetch(env.EMAIL_RELAY_URL, { method: "POST", headers: { "content-type": "application/json", [FORWARD_HEADER]: env.FORWARD_SECRET },
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: msg.to, subject: msg.subject, text: msg.text, html: msg.html }) });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok || !b.ok) {
+      log("error", "email_failed", { to: await emailId(env, msg.to), code: b.code, message: String(b.error || r.status) });
+      const e = new Error(b.error || "email relay answered " + r.status); e.code = b.code; throw e;
+    }
+    log("info", "email_sent", { to: await emailId(env, msg.to), messageId: b.id });
+    return { ok: true, mode, id: b.id };
+  }
+  if (mode === "nightmail") {
+    if (!env.NIGHTMAIL_API_KEY || !env.EMAIL_FROM) throw new Error("NIGHTMAIL_API_KEY or EMAIL_FROM missing");
+    let r, b = {};
+    try {
+      r = await fetch(env.NIGHTMAIL_URL || "https://nightmail.dev/v1/emails/send", { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${env.NIGHTMAIL_API_KEY}` },
+        body: JSON.stringify({ from: env.EMAIL_FROM, to: msg.to, subject: msg.subject, text: msg.text, html: msg.html }) });
+      b = await r.json().catch(() => ({}));
+    } catch (e) {
+      log("error", "email_failed", { to: await emailId(env, msg.to), mode, message: String(e && e.message || e) });
+      throw e;
+    }
+    if (!r.ok) {
+      const code = (b.error && b.error.code) || String(r.status);
+      log("error", "email_failed", { to: await emailId(env, msg.to), mode, code, status: r.status });
+      const e = new Error((b.error && b.error.message) || "nightmail answered " + r.status); e.code = code; throw e;
+    }
+    const id = b.id || (b.data && b.data.id) || null;
+    log("info", "email_sent", { to: await emailId(env, msg.to), mode, messageId: id });
+    return { ok: true, mode, id };
   }
   throw new Error("unknown EMAIL_MODE " + mode);
 }
@@ -67,11 +119,11 @@ export function refusal(r) {
 // Addresses that have no account yet ("new" below) also have to pass:
 // 3. Per network: at most NEW_EMAIL_PER_IP_HOURLY (default 3) emails an hour to new addresses, sign-in
 //    links and agent sign-ups together, counted in D1 so it holds across every location.
-// 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) an hour of each kind.
+// 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) per clock hour of each kind (signup_counts).
 // 5. Sign-in links only, when TURNSTILE_SECRET is set: a Turnstile token (`captcha`) that siteverify accepts.
 //    Agent sign-ups (/api/join) can't solve a challenge, so they rely on 1-4.
-// People who already have an account never count toward 3 and 4, and never need 5, so a flood of made-up
-// addresses can't lock them out of signing in.
+// People who already have an account, or were added to a Team drive, never count toward 3 and 4, and never
+// need 5, so a flood of made-up addresses can't lock them out of signing in.
 // Returns { isNew, ipHash } when the email may be sent, or a refusal { status, errno, error, retry_after }.
 const PER_ADDRESS_DAILY = 5;
 export async function emailGuard(env, req, email, table, { captcha = null, needCaptcha = false } = {}) {
@@ -84,7 +136,7 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
   const db = env.DB, now = Date.now();
   const day = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE email=? AND created>?`).bind(email, now - 86400_000).first();
   if (day.n >= PER_ADDRESS_DAILY) return refuse(429, "ERATE", "too many emails for this address today; try again tomorrow", day.first + 86400_000 - now);
-  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?1 UNION ALL SELECT 1 FROM members WHERE email=?1 LIMIT 1").bind(email).first()) return { isNew: false, ipHash };
 
   const hour = now - 3600_000;
   const perIp = Number(env.NEW_EMAIL_PER_IP_HOURLY ?? 3);
@@ -94,20 +146,22 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
       UNION ALL SELECT created FROM joins WHERE new_addr=1 AND ip_hash=?1 AND created>?2)`).bind(ipHash, hour).first();
     if (r.n >= perIp) {
       const wait = r.first + 3600_000 - now;
-      return refuse(429, "ERATE", `too many new accounts requested from this network; try again in ${waitText(wait / 1000)}`, wait / 1000);
-    }
-  }
-  const max = Number(env.NEW_EMAIL_HOURLY ?? 500);
-  if (max) {
-    const r = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE new_addr=1 AND created>?`).bind(hour).first();
-    if (r.n >= max) {
-      const wait = r.first + 3600_000 - now;
-      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}`, wait / 1000);
+      return refuse(429, "ERATE", `too many new accounts requested from this network; try again in ${waitText(wait / 1000)}, or sign in with GitHub or Google`, wait / 1000);
     }
   }
   if (needCaptcha && env.TURNSTILE_SECRET) {
     const bad = await checkTurnstile(env, captcha, ip);
     if (bad) return bad;
+  }
+  // The deployment-wide cap counts per clock hour in signup_counts: one row read and incremented per new address.
+  const max = Number(env.NEW_EMAIL_HOURLY ?? 500);
+  if (max) {
+    const h = Math.floor(now / 3600_000);
+    const r = await db.prepare("INSERT INTO signup_counts(kind,hour,n) VALUES(?,?,1) ON CONFLICT(kind,hour) DO UPDATE SET n=n+1 RETURNING n").bind(table, h).first();
+    if (r.n > max) {
+      const wait = (h + 1) * 3600_000 - now;
+      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}, or sign in with GitHub or Google`, wait / 1000);
+    }
   }
   return { isNew: true, ipHash };
 }
@@ -168,3 +222,23 @@ export function brandEmail({ intro, button, link, foot, extra = "" }) {
 }
 
 export { esc as escapeHtml };
+
+// Google and GitHub sign-in (src/oauth.js) sends no email, so emailGuard doesn't apply, but it can still create
+// accounts, each with a free drive. Addresses that have no account yet are limited per network: at most
+// NEW_OAUTH_PER_IP_HOURLY (default 100) an hour, counted in D1 from links rows marked new_addr=2 (the email
+// limits count only new_addr=1, so the two never mix). People who already have an account are never limited.
+// Returns { isNew, ipHash } or a refusal { status, errno, error, retry_after }.
+export async function oauthGuard(env, req, email) {
+  const ipHash = await ipHashOf(clientIp(req));
+  const db = env.DB, now = Date.now();
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?1 UNION ALL SELECT 1 FROM members WHERE email=?1 LIMIT 1").bind(email).first()) return { isNew: false, ipHash };
+  const perIp = Number(env.NEW_OAUTH_PER_IP_HOURLY ?? 100);
+  if (perIp && ipHash) {
+    const r = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE new_addr=2 AND ip_hash=? AND created>?").bind(ipHash, now - 3600_000).first();
+    if (r.n >= perIp) {
+      const wait = r.first + 3600_000 - now;
+      return refuse(429, "ERATE", `too many new accounts from this network; try again in ${waitText(wait / 1000)}`, wait / 1000);
+    }
+  }
+  return { isNew: true, ipHash };
+}

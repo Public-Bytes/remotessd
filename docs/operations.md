@@ -195,6 +195,7 @@ Every sign-in or agent sign-up sends an email, and Cloudflare Email Sending has 
 | per address | every email | 5 an hour and 5 a day of each kind | 429 `ERATE` |
 | `NEW_EMAIL_PER_IP_HOURLY` | new addresses, per network, sign-in links and agent sign-ups together, counted in D1 (exact, every location) | 3 an hour | 429 `ERATE`, says how many minutes to wait |
 | `NEW_EMAIL_HOURLY` | new addresses, whole deployment, each kind | 500 an hour | 429 `ERATE`, says how many minutes to wait |
+| `NEW_OAUTH_PER_IP_HOURLY` | new accounts made through Google or GitHub sign-in (no email is sent), per network, counted in D1 (`links.new_addr=2`) | 100 an hour (a room of people on one network, such as a conference, can all sign up) | the sign-in page shows "too many new accounts from this network" |
 | Turnstile (`TURNSTILE_SECRET`) | new addresses, sign-in links only (web app and MCP sign-in page) | token must pass siteverify | 400 `ECAPTCHA`; 503 `EUNAVAIL` if siteverify can't be reached (fails closed) |
 
 "New" means the address had no account when the email was asked for; such rows are marked `new_addr=1` in `links` and `joins` (migration `0006_new_address_guard.sql`), and only they count toward the two new-address limits. People who already have an account need no Turnstile token, so they can sign in even if the widget doesn't load. Agent sign-ups (`POST /api/join`) are made by programs that can't solve a challenge, so they rely on the per-network cap. A value of `0` turns a limit off. Every refusal carries `retry_after` (seconds) and a `Retry-After` header.
@@ -430,3 +431,7 @@ npx wrangler d1 execute remotessd-db --remote --command "SELECT COUNT(*) AS n, M
 `scripts/deploy.sh` applies the D1 migrations, deploys with `src/ops.js` as the entry and the alert cron, sets `ALERT_EMAIL` from the environment, creates a random `LOG_SALT` on the first deploy (keeping it afterwards) unless one is given, and sets `TURNSTILE_SECRET` when it is in the environment (staging: Cloudflare's always-pass test pair, and `NEW_EMAIL_PER_IP_HOURLY` 50 so test runs from one machine aren't capped).
 
 D1 tables used by operations (migration `0004_ops.sql`): `ops_hourly`, `drive_usage`, `ops_alerts` and `deletions`. Apply it with `npx wrangler d1 migrations apply remotessd-db --remote` before deploying this version.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

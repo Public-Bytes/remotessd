@@ -44,3 +44,7 @@ environment variables and list them, with dummy values, in [`.env.example`](.env
 
 If you find a problem that could expose someone's files or keys, don't open an issue. Email
 support@remotessd.com with the details and the word "security" in the subject.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

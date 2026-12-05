@@ -1,5 +1,39 @@
 # Release notes
 
+## December 5, 2026: new drives start encrypted
+
+Every new drive is now encrypted from the start, with post-quantum encryption: AES-256 for your files, and
+ML-KEM with X25519 for every key exchange. remoteSSD holds the drive key, so the web app, AI connectors, the
+Python SDK, the mount, download links and search work as before, with nothing to set up. To keep a key on
+your own device as well, with a recovery kit, run `remotessd e2ee init` (CLI 0.2.8) or choose "Get a key"
+on the Encryption page. From there you can turn on end-to-end mode, which removes remoteSSD's copy. Drives
+created before today are unchanged.
+
+## December 5, 2026: fast search on encrypted drives
+
+Encrypted drives whose key remoteSSD holds (the default) now have the same search index as other drives, so
+keyword and regex search answer in under a second instead of reading every file: about 0.8 seconds for
+5,000 files, down from 30 to 54 seconds. Each file's index entry is stored encrypted with the drive key.
+The web app, AI connectors, the Python SDK and CLI 0.2.7 use it. In end-to-end mode the search still runs
+on your device, because the server can't read the files.
+
+## December 5, 2026: encrypted drives
+
+An empty drive can now be encrypted: post-quantum encryption, with AES-256 for your files and ML-KEM with
+X25519 for every key exchange. File names, contents and hashes are stored encrypted. Turn it on from the
+Encryption page in the web app, or with `remotessd e2ee init`, and keep the recovery kit it shows.
+
+- By default remoteSSD holds a copy of the drive key, so the web app, AI connectors (remote MCP), the
+  Python SDK, download links and server git clone keep working, including older CLI and mount versions.
+- End-to-end mode removes that copy, so only your devices can read the files: `remotessd e2ee end-to-end`,
+  or the switch on the Encryption page. In end-to-end mode AI connectors, the Python SDK and download links
+  can't read the drive, and each new device or browser needs your approval. `remotessd e2ee server-copy`
+  turns it off again.
+- Devices are added with `remotessd e2ee link` and `approve`, and removing one re-encrypts the drive with
+  a new key. Details: docs/e2ee.md.
+- CLI 0.2.6, mount 0.2.5 and desktop 0.1.6 encrypt on the device when they hold a key for the drive. The
+  desktop app keeps its key in the system key store.
+
 ## December 3, 2026 — server-side search
 
 All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0.2.5 and Python SDK 0.2.3 add regex and continuation cursors. Content matches include file paths and numbered lines within the key’s folder. [Examples and coverage](https://remotessd.com/docs#server-side-search)
@@ -139,7 +173,7 @@ version, writes can be conditional on it, and a WebSocket change feed reports ev
 can list versions, read an old one, restore it or undelete a file. Two saves of one text file that
 change different lines are merged; otherwise the last save wins and the other stays in history.
 
-**Server-side Git clone.** The drive can clone a Git repository on Cloudflare's side. The files and a
+**Server-side Git clone.** The drive can clone a Git repository on the server. The files and a
 real `.git` folder appear at once, and their contents download when something opens them. Clone jobs
 resume where they stopped and keep their memory bounded.
 
@@ -160,3 +194,7 @@ support history and clone.
 **Accounts and billing.** Sign-in by email link, session keys and agent keys that can be limited to one
 folder, made read-only and set to expire. Agents can sign a person up with `join.txt`. Plans meter
 operations by what they cost to serve, and paid plans use Stripe.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

@@ -13,5 +13,7 @@ const buildJson = (): Plugin => ({
 export default defineConfig({
   plugins: [react(), buildJson()],
   define: { __BUILD_ID__: JSON.stringify(BUILD) },
+  // The encryption code is shared with the CLI (../cli/e2ee*.mjs); its libraries come from this folder's packages.
+  resolve: { dedupe: ["@noble/ciphers", "@noble/hashes", "@noble/post-quantum", "@noble/curves"] },
   server: { proxy: { "/api": process.env.API || "http://localhost:8787", "/d": { target: process.env.API || "http://localhost:8787", ws: true } } },
 });

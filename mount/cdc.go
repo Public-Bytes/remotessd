@@ -35,7 +35,11 @@ const (
 
 // cdcCut returns the length of the next chunk at the start of b. b must hold cdcMax bytes, or
 // all the rest of the data.
-func cdcCut(b []byte) int {
+func cdcCut(b []byte) int { return cdcCutG(b, &gear) }
+
+// cdcCutG cuts with the gear table g. An end-to-end encrypted drive uses a table derived from its key
+// (driveCrypt.gear), so chunk lengths don't reveal which known files the drive holds.
+func cdcCutG(b []byte, g *[256]uint32) int {
 	n := len(b)
 	if n <= cdcMin {
 		return n
@@ -47,13 +51,13 @@ func cdcCut(b []byte) int {
 	var h uint32
 	i := cdcMin
 	for ; i < normal; i++ {
-		h = h<<1 + gear[b[i]]
+		h = h<<1 + g[b[i]]
 		if h&maskS == 0 {
 			return i + 1
 		}
 	}
 	for ; i < n; i++ {
-		h = h<<1 + gear[b[i]]
+		h = h<<1 + g[b[i]]
 		if h&maskL == 0 {
 			return i + 1
 		}
@@ -68,7 +72,9 @@ type cdcPiece struct {
 }
 
 // cdcSplit reads r (size bytes) once and returns its chunks with their hashes.
-func cdcSplit(r io.ReaderAt, size int64) ([]cdcPiece, error) {
+func cdcSplit(r io.ReaderAt, size int64) ([]cdcPiece, error) { return cdcSplitG(r, size, &gear) }
+
+func cdcSplitG(r io.ReaderAt, size int64, g *[256]uint32) ([]cdcPiece, error) {
 	var out []cdcPiece
 	buf := make([]byte, 2*cdcMax)
 	start, end := int64(0), int64(0) // buf[0:end-start] holds the file bytes start..end
@@ -81,7 +87,7 @@ func cdcSplit(r io.ReaderAt, size int64) ([]cdcPiece, error) {
 			}
 			end += int64(k)
 		}
-		n := cdcCut(buf[:end-start])
+		n := cdcCutG(buf[:end-start], g)
 		h := sha256.Sum256(buf[:n])
 		out = append(out, cdcPiece{start, int64(n), hex.EncodeToString(h[:])})
 		copy(buf, buf[n:end-start])

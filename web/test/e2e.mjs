@@ -47,7 +47,7 @@ const seatsFocused = () => document.activeElement?.closest("label")?.textContent
 
 async function run(combo) {
   const { name, width, height, scheme, mobileShell } = combo;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME, args: ["--no-sandbox"] } : {});
   const ctx = await browser.newContext({
     viewport: { width, height }, colorScheme: scheme, acceptDownloads: true, deviceScaleFactor: width < 500 ? 2 : 1,
     hasTouch: width < 500, isMobile: width < 500,
@@ -95,7 +95,7 @@ async function run(combo) {
   });
   const cfg = await (await fetch(APP + "/api/config")).json();
   await page.goto(APP + "/");
-  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  await page.getByLabel("Email").waitFor();
   const dark = await page.evaluate(() => document.documentElement.dataset.theme);
   check(t("theme follows system"), dark === (scheme === "dark" ? "dark" : "light"), dark);
   if (cfg.turnstileSiteKey) {
@@ -118,7 +118,7 @@ async function run(combo) {
   await shot("02-check-inbox");
   check(t("six-digit code issued"), /^[0-9]{6}$/.test(testCode));
   await page.getByLabel("Sign-in code").fill(testCode);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  // Six digits submit by themselves.
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   check(t("link lands signed in on Files"), new URL(page.url()).pathname === "/files");
   await page.getByTestId("get-started").waitFor();
@@ -493,7 +493,7 @@ async function run(combo) {
   await nav("Account");
   await shot("14-account");
   await page.getByRole("button", { name: "Sign out" }).click();
-  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  await page.getByLabel("Email").waitFor();
   const after = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + token } });
   check(t("sign out ends the session"), after.status() === 401);
 
@@ -506,7 +506,7 @@ async function run(combo) {
   await page.getByRole("button", { name: /Email me/ }).click();
   await page.getByTestId("check-inbox").waitFor();
   await page.getByLabel("Sign-in code").fill(testCode);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  // Six digits submit by themselves.
   await page.getByRole("heading", { level: 1, name: "Billing" }).waitFor({ timeout: 15000 }).catch(() => {});
   check(t("?plan=team survives the email code and lands on Billing"), new URL(page.url()).pathname === "/billing", page.url());
   if (billingOn) {

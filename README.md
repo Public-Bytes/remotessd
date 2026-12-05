@@ -5,7 +5,7 @@
 <h1 align="center">remoteSSD</h1>
 
 <p align="center">
-  <strong>A shared drive for people and AI agents.</strong><br>
+  <strong>A shared drive for people and AI agents, with post-quantum encryption.</strong><br>
   One set of files as a local folder, a web app, a CLI, a Python SDK, an MCP server and plain HTTPS.
 </p>
 
@@ -21,10 +21,11 @@
 
 ---
 
-remoteSSD is a shared drive built on Cloudflare Workers, Durable Objects, R2 and D1. The same files are
+remoteSSD is a shared drive for people and AI agents. The same files are
 reachable from a mounted folder on Linux and macOS, a web app, a CLI, a Python SDK, an MCP server and
 plain HTTPS. Versioned safe writes let several people and agents edit the same files without losing
-each other's changes. Search file names and UTF-8 text by keyword or regex directly on the drive. Results include the path and matching lines. [Search examples](https://remotessd.com/docs#server-side-search)
+each other's changes. Files are stored with post-quantum encryption: AES-256 for file contents, and
+ML-KEM-768 with X25519 for every key exchange (NIST level 3). Search file names and UTF-8 text by keyword or regex directly on the drive. Results include the path and matching lines. [Search examples](https://remotessd.com/docs#server-side-search)
 
 The hosted service runs at [remotessd.com](https://remotessd.com) (`app.remotessd.com` for the app and API,
 `mcp.remotessd.com` for MCP). This repository contains the service, every client, and everything needed
@@ -34,6 +35,10 @@ remoteSSD is open source under the Apache License 2.0. See [License](#license).
 
 ## Highlights
 
+- **Post-quantum encryption.** File contents are encrypted with AES-256-GCM; file names, paths and content
+  hashes are stored encrypted; each drive key is sealed with X-Wing (ML-KEM-768, NIST FIPS 203 level 3,
+  combined with X25519). Every client works unchanged, and optional end-to-end mode keeps the key on your
+  devices only. See [docs/e2ee.md](docs/e2ee.md).
 - **A real folder.** `remotessd-mount` shows the drive as a folder (FUSE on Linux, a local NFS server on
   macOS) with an on-disk cache and a write-back journal, so `git`, `npm` and editors work at local speed.
 - **Safe concurrent edits.** Every file has a version, and writes can be conditional on it. Two saves of
@@ -44,8 +49,10 @@ remoteSSD is open source under the Apache License 2.0. See [License](#license).
 - **Built for agents.** Agent keys can be limited to one folder, made read-only and set to expire. Agents
   connect over MCP with OAuth sign-in or an agent key, check their access with the `whoami` tool, and,
   with the person's go-ahead, sign them up through [`join.txt`](https://remotessd.com/join.txt).
-- **Server-side Git clone.** The drive clones a repository on Cloudflare's side; the files and a real
+- **Server-side Git clone.** The drive clones a repository on the server; the files and a real
   `.git` folder appear at once.
+- **Teams.** Sign in by email code or link, Google or GitHub. On the Team plan the owner adds members by
+  email, and agents can ask to add people for the owner to confirm.
 
 ## Quick start
 
@@ -101,7 +108,8 @@ flowchart LR
   the R2 chunks nothing uses any more.
 - **A WebSocket change feed** per drive tells clients about every change, so they can cache aggressively and
   drop exactly what changed.
-- **Accounts** (sign-in by email link, session and agent keys, plans, usage) live in D1 and in each drive's
+- **Accounts** (sign-in by email code or link, Google and GitHub, team members, session and agent keys,
+  plans, usage) live in D1 and in each drive's
   Durable Object. Agent keys can be limited to one folder, made read-only and set to expire.
 
 See [docs/api.md](docs/api.md) for the storage model and every operation, and [docs/mount.md](docs/mount.md)
@@ -181,7 +189,7 @@ The other tests run against a deployed drive (see below) and are configured with
 
 Each test file's header describes its variables in detail.
 
-## Deploy to your own Cloudflare account
+## Self-hosting
 
 `scripts/deploy.sh staging|production` does everything below in one idempotent run: it creates or finds
 the D1 database, R2 buckets (chunks, and release files in a bucket of their own) and KV namespace,
@@ -212,6 +220,7 @@ npx wrangler r2 bucket create remotessd-chunks
 npx wrangler d1 create remotessd-db                       # copy database_id into wrangler.jsonc
 npx wrangler d1 migrations apply remotessd-db --remote
 npx wrangler secret put ADMIN_KEY                         # admin endpoints and /__stats
+npx wrangler secret put E2EE_SERVER_SEED                  # 32 random bytes, base64url: the server key for encrypted drives
 (cd ../web && npm ci && npm run build)
 npx wrangler deploy
 ```
@@ -256,6 +265,7 @@ Every Worker variable, secret and binding, and the environment variables the cli
 ## Documentation
 
 - [HTTP API](docs/api.md): every operation, safe writes, history, the storage model, clone, the change feed, MCP, CLI and SDK.
+- [Encrypted drives](docs/e2ee.md): post-quantum encryption, keys, recovery kits, end-to-end mode and re-keying.
 - [The mounted folder](docs/mount.md): when a change is safe, when others see it, lock files, options and macOS.
 - [Releases and the desktop app](docs/desktop.md): the release host, `install.sh`, the desktop app, macOS signing and notarization.
 - [Benchmarks](docs/benchmarks.md): the Linux mount on everyday developer work, and how to repeat the runs.
@@ -269,3 +279,7 @@ Every Worker variable, secret and binding, and the environment variables the cli
 
 Apache License 2.0. You may use, modify and sell it; keep the [NOTICE](NOTICE) file, which credits remoteSSD by Public Bytes.
 The remoteSSD name and logo are not licensed for use by other products. See [LICENSE](LICENSE).
+
+---
+
+A program of [Public Bytes](https://github.com/Public-Bytes).

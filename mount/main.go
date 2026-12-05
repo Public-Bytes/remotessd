@@ -205,6 +205,11 @@ type API struct {
 	// Uploads a program is waiting for (a lock file's content). While there are any, background
 	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
 	urgent atomic.Int32
+	// Set for an end-to-end encrypted drive: requests and answers are translated (e2ee_api.go). Swapped for
+	// the new key when a re-key finishes; keyFile is kept to open the new envelope.
+	crypt   atomic.Pointer[driveCrypt]
+	keyFile []byte
+	reload  sync.Mutex
 }
 
 // chunkPrefix is the start of the drive's chunk keys: its own name. A key for one drive may name it "-"
@@ -293,6 +298,15 @@ func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.H
 // callOn sends one request, on the bulk connections when bulk is set (big transfers, so that small
 // requests don't wait behind their bytes in one connection's send buffer).
 func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
+	var post respFn
+	q0, body0 := q, body
+	cr := a.crypt.Load()
+	if cr != nil {
+		var err error
+		if q, body, post, err = cr.request(a.chunkPrefix, method, op, q, body); err != nil {
+			return nil, nil, err
+		}
+	}
 	a.sem <- struct{}{}
 	defer func() { <-a.sem }()
 	u := fmt.Sprintf("%s/d/%s/%s?%s", a.base, a.drive, op, q.Encode())
@@ -325,6 +339,9 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		req.Header.Set("x-client", a.cid)
 		if gz {
 			req.Header.Set("x-gz", "1")
+		}
+		if cr != nil {
+			req.Header.Set("x-e2ee", strconv.Itoa(cr.epoch))
 		}
 		t0 := time.Now()
 		hc := a.hc
@@ -369,7 +386,19 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 			if res.StatusCode == 429 {
 				log.Printf("drive refused request (429): cap reached")
 			}
+			// The drive key changed (a re-key finished): open the new envelope and send the request again.
+			if cr != nil && res.StatusCode == 409 && m.Errno == "EE2EEKEY" && a.reloadE2EE(cr) == nil {
+				<-a.sem
+				defer func() { a.sem <- struct{}{} }()
+				return a.callOn(bulk, method, op, q0, body0)
+			}
 			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno, retry: retryAfter(res.Header, &m.RetryAfter)}
+		}
+		if post != nil {
+			if b, err = post(b, res.Header); err != nil {
+				log.Printf("%s: %v", op, err)
+				return nil, nil, &apiErr{status: 200, errno: "EIO"}
+			}
 		}
 		return b, res.Header, nil
 	}
@@ -1173,6 +1202,9 @@ func (f *FS) watchOnce() error {
 	wsu := strings.Replace(f.api.base, "http", "ws", 1) + "/d/" + f.api.drive + "/watch?batch=1"
 	f.cnt.net("watch")
 	wh := http.Header{"x-client": {f.api.cid}}
+	if cr := f.api.crypt.Load(); cr != nil {
+		wh.Set("x-e2ee", strconv.Itoa(cr.epoch)) // this mount decrypts: it gets the events as stored
+	}
 	setAuth(wh, f.api.key)
 	c, _, err := websocket.Dial(ctx, wsu, &websocket.DialOptions{HTTPHeader: wh})
 	if err != nil {
@@ -1241,6 +1273,14 @@ func (f *FS) watchOnce() error {
 			evs = []event{ev}
 		}
 		for _, ev := range evs {
+			if c := f.api.crypt.Load(); c != nil {
+				if ev.Type == "rekey" {
+					go f.api.reloadE2EE(c)
+				}
+				if !c.decEvent(&ev) {
+					continue
+				}
+			}
 			f.cnt.misc("feedEvents", 1)
 			if ev.C == f.api.cid {
 				continue // our own change, already applied
@@ -3062,7 +3102,11 @@ func (f *FS) endUrgent() {
 // for it), each chunk waits while an urgent upload runs.
 func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64, urgent bool) (*Meta, error) {
 	t0 := time.Now()
-	pieces, err := cdcSplit(r, size)
+	g := &gear
+	if c := f.api.crypt.Load(); c != nil {
+		g = &c.gear
+	}
+	pieces, err := cdcSplitG(r, size, g)
 	if err != nil {
 		return nil, err
 	}
@@ -3422,6 +3466,26 @@ func main() {
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}}
 	api := &API{base: strings.TrimRight(base, "/"), key: key, drive: *drive, cid: randHex(8),
 		hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}, sem: make(chan struct{}, 64), cnt: cnt}
+	// An end-to-end encrypted drive needs this device's key file; a plain drive must not get one.
+	var keyFile []byte
+	// "-": the key file comes on stdin (the desktop app passes it from the system keychain that way).
+	if kf := os.Getenv("DRIVE_E2EE_KEY_FILE"); kf != "" {
+		var err error
+		if kf == "-" {
+			keyFile, err = io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		} else {
+			keyFile, err = os.ReadFile(kf)
+		}
+		if err != nil {
+			log.Fatalf("e2ee key file: %v", err)
+		}
+	}
+	if err := api.loadE2EE(keyFile); err != nil {
+		log.Fatal(err)
+	}
+	if api.crypt.Load() != nil {
+		log.Printf("encrypted drive: names and contents are encrypted on this device")
+	}
 	// One mount per cache directory: a second client would wipe the first one's staging files and
 	// keep its own idea of the cache size. The lock is released by the kernel when the process dies.
 	os.MkdirAll(*cacheDir, 0o700)

@@ -8,20 +8,24 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs && node worker/test/test-code-email.mjs && node worker/test/test-billing-offline.mjs && node worker/test/test-scale.mjs && node worker/test/test-synthetic.mjs",
+    "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs && node worker/test/test-code-email.mjs && node worker/test/test-oauth.mjs && node worker/test/test-oauth-guard.mjs && node worker/test/test-d1retry.mjs && node worker/test/test-email-send.mjs && node worker/test/test-mcp-icon.mjs && node worker/test/test-billing-offline.mjs && node worker/test/test-scale.mjs && node worker/test/test-synthetic.mjs && node worker/test/test-members.mjs && node worker/test/test-e2ee.mjs",
     "test:desktop": "node desktop/test/update-check.mjs && node desktop/test/updater.mjs",
     "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help'",
     "test:release": "bash release/test-release.sh",
     "test:uptime": "node uptime/test/test-check.mjs",
     "test:cdc": "node scripts/test-cdc-cross-client.mjs",
     "test:benchmarks": "node docs/benchmarks/2026-12/verify.mjs",
+    "test:forward": "node forward/test/test-forward.mjs",
     "test:python": "python3 -m pytest -q python/tests/test_offline.py",
     "test:mount": "cd mount && go vet ./... && go test ./...",
-    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime && npm run test:benchmarks",
+    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime && npm run test:benchmarks && npm run test:forward",
     "test:offline": "npm run test:js && npm run test:python && npm run test:mount",
     "build:web": "cd web && npm ci --no-audit --no-fund && npm run build"
   },
   "dependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "re2js": "2.10.0"
   }
 }

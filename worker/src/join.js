@@ -136,8 +136,10 @@ export async function joinApi(req, env, u, path, keyStub) {
     if (who.status !== 200) return { error: J(who, who.status) };
     if (who.key.kind !== "session") return { error: J({ errno: "EACCES", error: "approving an agent needs a signed-in session, not an agent key" }, 403) };
     const row = await db.prepare("SELECT * FROM joins WHERE id=?").bind(String(id || "")).first();
-    const acct = row && await db.prepare("SELECT drive FROM accounts WHERE email=?").bind(row.email).first();
-    if (!row || !acct || acct.drive !== k.drive) return { error: J({ errno: "ENOENT", error: "no such request for this account" }, 404) };
+    // The request's email must be this session's person: the drive's owner, or a team member signed in to it.
+    const ok = row && (who.key.member ? who.key.member === row.email && await db.prepare("SELECT 1 FROM members WHERE drive=? AND email=?").bind(k.drive, row.email).first()
+      : (await db.prepare("SELECT drive FROM accounts WHERE email=?").bind(row.email).first())?.drive === k.drive);
+    if (!ok) return { error: J({ errno: "ENOENT", error: "no such request for this account" }, 404) };
     return { row, drive: k.drive };
   };
   const view = (row) => ({ id: row.id, agent: row.agent, code: row.code, email: row.email, status: statusOf(row, now), expires: row.expires,
@@ -180,7 +182,10 @@ export async function joinApi(req, env, u, path, keyStub) {
     if (!claimed) return J({ status: "used", error: "the key was already handed out for this request" }, 410);
     const stub = env.DRIVE.get(env.DRIVE.idFromName(claimed.drive));
     let k;
-    try { k = await stub.op("join_key", { name: claimed.agent, folder: claimed.folder, readOnly: !!claimed.ro }, { internal: true }); } catch (e) { k = { status: 500 }; }
+    // Approved by a team member (the request's email isn't the drive owner's): the key is labeled as theirs.
+    const owner = await db.prepare("SELECT email FROM accounts WHERE drive=?").bind(claimed.drive).first();
+    const member = owner && owner.email !== claimed.email ? claimed.email : null;
+    try { k = await stub.op("join_key", { name: claimed.agent, folder: claimed.folder, readOnly: !!claimed.ro, member }, { internal: true }); } catch (e) { k = { status: 500 }; }
     if (k.status !== 200) { // let the agent poll again
       await db.prepare("UPDATE joins SET status='approved' WHERE id=?").bind(row.id).run();
       return J({ errno: "EIO", error: "couldn't create the key; poll again" }, 500);

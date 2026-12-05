@@ -15,7 +15,7 @@
 import { PLANS, limitsFor } from "./plans.js";
 
 const VERSION = "2025-03-31.basil"; // keep in step with billing/stripe-setup.mjs
-const LOOKUP = { personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
+const LOOKUP = { starter: "remotessd_starter_monthly", personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
 const PLAN_OF = Object.fromEntries(Object.entries(LOOKUP).map(([p, k]) => [k, p]));
 const PAID = new Set(["active", "trialing", "past_due"]);
 const MAX_SEATS = 1000;
@@ -64,7 +64,15 @@ export async function setPlan(env, by, plan, seats, keepReads = false) {
   const acct = await env.DB.prepare(`UPDATE accounts SET plan=?, seats=? WHERE ${where} RETURNING *`)
     .bind(plan, seats, by.id || String(by.email || "").toLowerCase()).first();
   if (!acct) return { status: 404, errno: "ENOENT", error: "no such account" };
-  return env.DRIVE.get(env.DRIVE.idFromName(acct.drive)).op("set_plan", { plan, seats, keepReads }, { internal: true });
+  const stub = env.DRIVE.get(env.DRIVE.idFromName(acct.drive));
+  const r = await stub.op("set_plan", { plan, seats, keepReads }, { internal: true });
+  // Team members past the seats (all of them off the Team plan) lose their sessions and keys. Their rows
+  // stay, so they get access back when seats are added or the Team plan returns.
+  const room = PLANS[plan]?.perSeat ? seats - 1 : 0;
+  if (room === 0) await stub.op("member_revoke", { all: true }, { internal: true });
+  else for (const m of (await env.DB.prepare("SELECT email FROM members WHERE drive=? ORDER BY added, email LIMIT -1 OFFSET ?").bind(acct.drive, room).all()).results)
+    await stub.op("member_revoke", { email: m.email }, { internal: true });
+  return r;
 }
 
 const priceCache = new Map();
@@ -155,7 +163,7 @@ async function webhook(req, env) {
 export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/webhook" && req.method === "POST") return webhook(req, env);
   if (path === "/api/billing/done" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title>
+    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
 <body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p>${u.searchParams.get("ok") ? "Thanks! Your plan is updated in a few seconds." : "No change was made."} You can close this tab.</p>`,
       { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }
@@ -178,7 +186,7 @@ export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/checkout" && req.method === "POST") {
     let b = {}; try { b = await req.json(); } catch {}
     const plan = String(b.plan || "");
-    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be personal or team" }, 400);
+    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be starter, personal or team" }, 400);
     const seats = PLANS[plan].perSeat ? Number(b.seats == null ? 1 : b.seats) : 1;
     if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS) return J({ errno: "EINVAL", error: `seats must be a whole number from 1 to ${MAX_SEATS}` }, 400);
     if (row && row.subscription && PAID.has(row.status)) {

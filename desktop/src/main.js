@@ -116,6 +116,27 @@ ipcMain.on("rssd:open-external", (e, url) => {
   if (sameOrigin(e.senderFrame?.url || "")) openExternal(url);
 });
 
+// ---------- end-to-end encrypted drives (docs/e2ee.md) ----------
+// This computer's device key for a drive (a 32-byte X-Wing seed) is kept with keyStore, in the system
+// keychain where there is one. The web app asks for it to open the drive key, and the mount gets it on stdin.
+const e2eeFile = (drive) => path.join(userData, `e2ee-${drive}.json`);
+const e2eeSeed = (drive) => keyStore.load(e2eeFile(drive))?.seed || null;
+ipcMain.handle("rssd:e2ee-seed", (e, drive, create) => {
+  if (!sameOrigin(e.senderFrame?.url || "") || !/^[0-9a-f]{20}$/.test(drive)) return null;
+  let seed = e2eeSeed(drive);
+  if (!seed && create === true) {
+    seed = require("node:crypto").randomBytes(32).toString("base64url");
+    keyStore.save(e2eeFile(drive), { seed });
+  }
+  return seed;
+});
+// The web app opened the drive key: (re)start the mount with the device key, unless it already has it.
+ipcMain.on("rssd:e2ee-ready", (e, drive) => {
+  if (!sameOrigin(e.senderFrame?.url || "") || !account || account.drive !== drive) return;
+  if (mount.ours && mount.cfg?.e2ee) return;
+  (async () => { if (mount.ours) await mount.stop(); doMount(); })();
+});
+
 // ---------- sign-in: the web app's session makes a key for this computer ----------
 const getSession = async () => {
   if (!win || offline || !sameOrigin(win.webContents.getURL())) return undefined;
@@ -179,7 +200,8 @@ async function signOut({ fromWeb = false } = {}) {
 // ---------- mount ----------
 async function doMount() {
   if (!account) return;
-  mount.configure({ origin: account.origin, key: account.key, drive: account.drive, dir: MOUNT_DIR });
+  const seed = e2eeSeed(account.drive);
+  mount.configure({ origin: account.origin, key: account.key, drive: account.drive, dir: MOUNT_DIR, e2ee: seed ? JSON.stringify({ v: 1, seed }) : null });
   busy = "Mounting…"; lastError = null; update();
   try { await mount.start(); } catch (e) { lastError = e.message; log("mount:", e.message); }
   busy = null; update();

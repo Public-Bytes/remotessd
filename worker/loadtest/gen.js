@@ -297,22 +297,27 @@ export default {
     const post = (path, b, h = {}) => T.fetch(`https://drive${path}`, { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify(b) }).then((r) => r.json());
 
     if (u.pathname === "/signup") {
-      const out = [], errs = [];
+      // body.conc: sign-ups at once (default 10); body.keep: return the accounts (else only counts and times);
+      // body.captcha: a Turnstile token for deployments that ask for one. ms: each sign-up's time, request + verify.
+      const out = [], errs = [], ms = [], msReq = [];
       const idx = Array.from({ length: body.n }, (_, i) => body.from + i);
-      await Promise.all(Array.from({ length: 10 }, async () => {
+      await Promise.all(Array.from({ length: body.conc || 10 }, async () => {
         for (let i; (i = idx.shift()) != null;) {
+          const t = Date.now();
           try {
             const email = `load-${body.seed || "x"}-${i}@example.com`;
-            const a = await post("/api/auth/request", { email }, { "x-test-key": env.TEST_KEY });
-            if (!a.testLink) { errs.push(a); continue; }
+            const a = await post("/api/auth/request", { email, captcha: body.captcha }, { "x-test-key": env.TEST_KEY });
+            if (!a.testLink) { errs.push({ step: "request", ...a }); continue; }
+            msReq.push(Date.now() - t);
             const token = new URL(a.testLink).searchParams.get("token");
             const v = await post("/api/auth/verify", { token });
-            if (!v.session) { errs.push(v); continue; }
+            if (!v.session) { errs.push({ step: "verify", ...v }); continue; }
+            ms.push(Date.now() - t);
             out.push({ i, email, drive: v.drive, key: v.session });
           } catch (e) { errs.push(String(e)); }
         }
       }));
-      return J({ accounts: out.sort((x, y) => x.i - y.i), errs: errs.slice(0, 5), nErr: errs.length });
+      return J({ ok: out.length, ms, msReq, accounts: body.keep === false ? undefined : out.sort((x, y) => x.i - y.i), errs: errs.slice(0, 5), nErr: errs.length });
     }
     if (u.pathname === "/plan") return J(await post("/api/admin/plan", body, { "x-admin-key": env.ADMIN_KEY }));
     if (u.pathname === "/keys") {

@@ -45,6 +45,7 @@ import { chunks as cdcChunks, CDC_MAX } from "./cdc.js";
 import { merge3, MERGE_MAX } from "./merge.js";
 
 const INLINE = 64 * 1024;
+const E2EE_OVERHEAD = 28; // an encrypted piece is its plaintext plus a 12-byte nonce and 16-byte tag (docs/e2ee.md)
 const CAP_DEFAULT = 1_500_000; // hard cap on requests served by all drives together, ever (split evenly between drives); env CAP_TOTAL or CAP overrides
 const LIST_FILE_MAX = 32 * 1024; // listing carries bytes of inline files up to this size
 const LIST_BYTES_MAX = 2 * 1024 * 1024; // and up to this many bytes in total per listing
@@ -328,6 +329,7 @@ export class RemotessdDrive extends DurableObject {
   }
 
   // One entry point for every request, so each one is counted exactly once.
+  isE2EE() { return false; } // AccountDrive: drives whose files are encrypted on the clients
   op(name, a = {}) {
     const w = PITR_OPS.has(name);
     if (w) this.changing(1);
@@ -780,6 +782,12 @@ export class RemotessdDrive extends DurableObject {
       path, Number(before) || Number.MAX_SAFE_INTEGER, n);
     const versions = rows.map(({ kind, inline, ...r }) => ({ ...r, inline: !!inline, deleted: kind === "x" }));
     const current = cur ? { version: cur.version, size: cur.size, hash: cur.hash, mtime: cur.mtime, saved: cur.saved || cur.mtime, by: cur.by, how: cur.how } : null;
+    // An end-to-end encrypted drive's clients open an old version chunk by chunk themselves, so they get its chunk list.
+    if (this.isE2EE()) {
+      const ch = new Map(this.q(`SELECT vid,chunks FROM versions WHERE path=? AND vid<? ORDER BY vid DESC LIMIT ?`, path, Number(before) || Number.MAX_SAFE_INTEGER, n).map((r) => [r.vid, r.chunks]));
+      for (const v of versions) v.chunks = JSON.parse(ch.get(v.vid) || "[]");
+      if (current) current.chunks = JSON.parse(this.q("SELECT chunks FROM files WHERE path=?", path)[0].chunks || "[]");
+    }
     if (!current && !versions.length) return err(404, "ENOENT");
     return { status: 200, path, current, versions, next: rows.length === n ? rows[rows.length - 1].vid : null };
   }
@@ -893,7 +901,8 @@ export class RemotessdDrive extends DurableObject {
       if (f.data ? cur.inline && cur.hash === f.hash : !cur.inline && JSON.stringify(cur.chunks) === JSON.stringify(f.chunks)) return { status: 200, ...cur };
       const base = this.verRow(path, null, o.ifVersion);
       let merged = null;
-      if (base && base.size <= MERGE_MAX && cur.size <= MERGE_MAX && f.size <= MERGE_MAX) {
+      // An encrypted drive holds ciphertext, which can't be merged: its saves go straight to last save wins.
+      if (!this.isE2EE() && base && base.size <= MERGE_MAX && cur.size <= MERGE_MAX && f.size <= MERGE_MAX) {
         const raw = this.q("SELECT data,chunks FROM files WHERE path=?", path)[0];
         const curFull = cur.inline ? { ...cur, data: raw.data, chunks: JSON.parse(raw.chunks) } : cur;
         const [b, t] = [await this.bytesOf(base), await this.bytesOf(curFull)];
@@ -1445,11 +1454,11 @@ export class RemotessdDrive extends DurableObject {
 // Returns [key, size].
 // The record is written with op("chunkstored", { uncounted }), a step of a request that was already
 // counted (and authorised), so it works the same through the accounts Worker's stub wrapper.
-async function putChunk(env, stub, drive, part, have) {
-  const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part));
+async function putChunk(env, stub, drive, part, have, clientKey = null) {
+  const key = clientKey || `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part));
   if (have) return [key, part.length];
   if (have == null) { // not asked yet: ask, which also waits for a cleanup deleting this chunk
-    const t = await stub.op("chunkhave", { key, size: part.length, uncounted: true });
+    const t = await stub.op("chunkhave", { key, size: part.length, uncounted: true, clientKey: clientKey ? true : undefined });
     if (t.status === 200 && t.have) return [key, part.length];
   }
   // Same content = same key. R2 limits concurrent writes to one key, so if a put fails because
@@ -1459,7 +1468,7 @@ async function putChunk(env, stub, drive, part, have) {
     for (let i = 0; i < 5 && !ok; i++) { const h = await env.CHUNKS.head(key); ok = h && h.size === part.length; if (!ok) await new Promise((r) => setTimeout(r, 200)); }
     if (!ok) throw new Error("chunk put failed: " + String(e).slice(0, 200));
   }
-  const r = await stub.op("chunkstored", { key, size: part.length, uncounted: true });
+  const r = await stub.op("chunkstored", { key, size: part.length, uncounted: true, clientKey: clientKey ? true : undefined });
   if (r.status !== 200) throw new Error("chunk record refused: " + (r.errno || r.status));
   return [key, part.length];
 }
@@ -1620,12 +1629,17 @@ export default {
       }
       case "chunk": {
         if (req.method === "PUT") {
-          const body = await bodyOf(req, CDC_MAX);
-          if (body.length > CDC_MAX || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
-          const key = `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", body));
-          const t = await stub.op("chunkhave", { key, size: body.length }); // counts the request
+          const max = CDC_MAX + (u.searchParams.get("k") ? E2EE_OVERHEAD : 0);
+          const body = await bodyOf(req, max);
+          if (body.length > max || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
+          // k: on an end-to-end encrypted drive the client names the chunk (an encrypted form of the plaintext's
+          // hash), since the hash of the ciphertext would differ for every key; the drive refuses k elsewhere.
+          const ck = u.searchParams.get("k");
+          if (ck && !(ck.startsWith(`${drive}/c/`) && /^[0-9a-f]{64}$/.test(ck.slice(drive.length + 3)))) return Response.json({ error: "bad key" }, { status: 400 });
+          const key = ck || `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", body));
+          const t = await stub.op("chunkhave", { key, size: body.length, clientKey: !!ck || undefined }); // counts the request
           if (t.status !== 200) return out(t);
-          await putChunk(env, stub, drive, body, t.have);
+          await putChunk(env, stub, drive, body, t.have, ck ? key : null);
           return Response.json({ key, size: body.length, stored: !t.have });
         }
         const k = u.searchParams.get("k") || "";
@@ -1657,8 +1671,10 @@ export default {
           it.cid = cid;
           if (it.op === "commit" && it.f && it.f.len != null) {
             const data = body.slice(off, off + it.f.len); off += it.f.len;
-            if (data.length > INLINE) return Response.json({ error: "inline item too big" }, { status: 413 });
-            it.f = { size: data.length, data, hash: hex(await crypto.subtle.digest("SHA-256", data)) };
+            // An encrypted drive's client sends the hash to store (f.hash, see the chunk PUT above).
+            const ch = /^[0-9a-f]{64}$/.test(String(it.f.hash || "")) ? it.f.hash : null;
+            if (data.length > INLINE + (ch ? E2EE_OVERHEAD : 0)) return Response.json({ error: "inline item too big" }, { status: 413 });
+            it.f = { size: data.length, data, hash: ch || hex(await crypto.subtle.digest("SHA-256", data)), clientHash: ch ? true : undefined };
           }
         }
         return out(await stub.op("batch", { items, drive }));
@@ -1680,9 +1696,10 @@ export default {
       }
       case "write": {
         const body = await bodyOf(req);
-        if (body.length <= INLINE) {
-          const hash = hex(await crypto.subtle.digest("SHA-256", body));
-          return out(await stub.op("commit", { ...a, f: { size: body.length, data: body, hash } }));
+        const ch = /^[0-9a-f]{64}$/.test(u.searchParams.get("hash") || "") ? u.searchParams.get("hash") : null;
+        if (body.length <= INLINE + (ch ? E2EE_OVERHEAD : 0)) {
+          const hash = ch || hex(await crypto.subtle.digest("SHA-256", body));
+          return out(await stub.op("commit", { ...a, f: { size: body.length, data: body, hash, clientHash: ch ? true : undefined } }));
         }
         // Big file: split it on the server with the same chunker as the clients, ask the drive to commit,
         // store only the chunks it reports missing, and commit again. One counted operation: the first
@@ -1693,7 +1710,7 @@ export default {
           parts.push({ part, key: `${drive}/c/` + hex(await crypto.subtle.digest("SHA-256", part)), n });
         }
         const f = { size: body.length, chunks: parts.map((p) => [p.key, p.n]) };
-        let r = await stub.op("commit", { ...a, f });
+        let r = await stub.op("commit", { ...a, f, serverSplit: true });
         if (r.status === 409 && r.errno === "EMISSING") {
           const miss = new Set(r.missing);
           for (const p of parts) if (miss.delete(p.key)) await putChunk(env, stub, drive, p.part, null);

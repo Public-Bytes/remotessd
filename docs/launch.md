@@ -348,3 +348,7 @@ sign-in links in the API answer instead of emailing them):
 | Request meter | `curl -H "x-admin-key: $ADMIN_KEY" $APP/__stats` |
 
 Each address gets at most 5 sign-in links an hour, so use a fresh test address for each run.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

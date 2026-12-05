@@ -1,6 +1,14 @@
 // A per-file Bloom filter of lowercase trigrams. A missing bit rules a file out;
 // possible hits are checked against the current bytes to return exact line numbers.
+//
+// Encrypted drives whose key the server holds (docs/e2ee.md) get the same index. The drive passes its
+// driveCrypt (searchCrypt()), which opens names and contents, and each filter is stored sealed with the
+// drive's content key, so the database holds no plaintext: a sealed filter's length follows the file's
+// size, which the stored ciphertext shows already. Writes are the same as on a plain drive, one row
+// update per indexed file. searchCrypt() returns false when the server can't read the drive (end-to-end
+// mode, or a re-key running): nothing is indexed then, and content search runs on the device.
 import { RE2JS } from "re2js";
+import { OVERHEAD } from "../../cli/e2ee.mjs";
 
 const FILE_BYTES = 8 * 1024 * 1024;
 const FILE_READS = 64;
@@ -31,6 +39,49 @@ function makeFilter(text) {
   return bits;
 }
 
+const cryptOf = (drive) => (drive.searchCrypt ? drive.searchCrypt() : null);
+const BINARY = 2; // sealed in place of an empty (binary) filter, so a sealed filter doesn't show which files are text
+function seal(crypt, bits) { return crypt.sealContent(bits.length ? bits : new Uint8Array([BINARY])); }
+function unseal(crypt, stored) {
+  try {
+    const bits = crypt.openContent(new Uint8Array(stored));
+    return bits.length === 1 && bits[0] === BINARY ? new Uint8Array(0) : bits;
+  } catch { return new Uint8Array([1]); } // unreadable: search the file directly
+}
+// A file's bytes, opened with the drive key on an encrypted drive. Each chunk (and an inline file's data, kept in
+// SQLite or packed into R2) is sealed on its own, so each piece is opened separately.
+async function bytesFor(drive, row, crypt) {
+  if (!crypt) return drive.bytesOf(row);
+  if (row.inline && (row.data || !row.chunks.length)) return row.data ? crypt.openContent(new Uint8Array(row.data)) : row.size ? null : new Uint8Array(0);
+  const parts = [];
+  let n = 0;
+  for (const [k, len, at] of row.chunks) {
+    const o = await drive.env.CHUNKS.get(k, at != null ? { range: { offset: at, length: len } } : undefined);
+    if (!o) return null;
+    const p = await crypt.openFast(new Uint8Array(await o.arrayBuffer()));
+    parts.push(p); n += p.length;
+  }
+  const out = new Uint8Array(n);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+// Filters sealed with an older drive key (or, on a drive indexed before this index existed, filters of its
+// ciphertext) are cleared once per key number, so the files are indexed again with the current key.
+function clearStale(drive) {
+  const epoch = drive.e2eeEpoch();
+  if (drive.meterOf("searchEpoch") === epoch) return;
+  drive.q("UPDATE files SET search_bits=NULL WHERE search_bits IS NOT NULL");
+  drive.setMeter("searchEpoch", epoch);
+}
+// The stored size, as the drive's encrypted answers carry it: the plaintext size plus one seal overhead,
+// which the Worker's translation (decodeAnswer) subtracts. A chunked file has one overhead per chunk.
+function storedSize(row, size) {
+  if (!row || !row.chunks || !row.chunks.length || row.inline && row.data) return size;
+  const plain = row.chunks.reduce((t, c) => t + Math.max(0, c[1] - OVERHEAD), 0);
+  return plain ? plain + OVERHEAD : 0;
+}
+
 function possible(bits, literal) {
   if (!bits) return true; // still pending
   if (!bits.length) return false;
@@ -54,6 +105,7 @@ export function prepareSearch(drive, columns) {
 const pending = `kind='f' AND search_bits IS NULL AND size<=${FILE_BYTES}`;
 
 export function needsIndex(drive) {
+  if (cryptOf(drive) === false) return false;
   return drive.q("SELECT 1 FROM files WHERE " + pending + " LIMIT 1").length > 0;
 }
 
@@ -66,6 +118,9 @@ function source(drive, file) {
 // Persist progress with the file. Moves carry the filter, deletes remove it, and
 // an edit invalidates it atomically with the write. A late R2 read cannot publish stale bytes.
 export async function indexBatch(drive) {
+  const crypt = cryptOf(drive);
+  if (crypt === false) return false;
+  if (crypt) clearStale(drive);
   const files = drive.q("SELECT id,path,size,version FROM files WHERE " + pending + " ORDER BY id LIMIT 32");
   if (!files.length) return false;
   const usage = drive.sqliteUse();
@@ -84,9 +139,11 @@ export async function indexBatch(drive) {
       reads += gets;
       bytes += file.size;
       indexed++;
-      const data = await drive.bytesOf(row);
+      let data = null;
+      try { data = await bytesFor(drive, row, crypt); } catch { data = null; }
       filter = data ? makeFilter(textOf(data)) : new Uint8Array([1]);
     }
+    if (crypt) filter = seal(crypt, filter);
     drive.q("UPDATE files SET search_bits=? WHERE id=? AND path=? AND version=? AND search_bits IS NULL",
       filter, file.id, file.path, file.version);
   }
@@ -142,6 +199,8 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
       [phase, after] = c;
     } catch { return invalid("invalid search cursor"); }
   }
+  const crypt = cryptOf(drive);
+  if (crypt === false) return { status: 403, errno: "EE2EE", error: "the server can't read this drive (end-to-end mode, or a re-key is running), so it searches on your device" };
   const results = [], reasons = new Set(), work = { lines: 0 };
   let indexing = false, searched = 0;
   let rowsLeft = PAGE_FILES, bytesLeft = FILE_BYTES, readsLeft = FILE_READS;
@@ -159,11 +218,13 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
       rowsLeft--; searched++;
       const { id, search_bits, ...meta } = file;
       if (phase === "name") {
-        if (indexOf(file.path.slice(file.path.lastIndexOf("/") + 1)) >= 0) results.push({ ...meta, match: "name" });
+        let name = file.path.slice(file.path.lastIndexOf("/") + 1);
+        if (crypt) { try { name = crypt.decName(name); } catch { name = null; } } // a re-key's copy isn't readable with this key
+        if (name !== null && indexOf(name) >= 0) results.push({ ...meta, size: crypt && file.kind === "f" ? storedSize(source(drive, file), meta.size) : meta.size, match: "name" });
       } else if (file.kind === "f") {
         if (file.size > FILE_BYTES) reasons.add("file_limit");
         else {
-          const bits = search_bits == null ? null : new Uint8Array(search_bits);
+          const bits = search_bits == null ? null : crypt ? unseal(crypt, search_bits) : new Uint8Array(search_bits);
           if (!bits) indexing = true;
           if (bits?.length === 1 && bits[0] === 0) reasons.add("file_limit");
           else if (bits?.length === 1 || possible(bits, literal)) {
@@ -175,12 +236,13 @@ export async function searchDrive(drive, { path = "/", q, mode = "both", limit, 
               if (gets > readsLeft) return answer(true);
               readsLeft -= gets;
               bytesLeft -= file.size;
-              const data = await drive.bytesOf(row);
+              let data = null;
+              try { data = await bytesFor(drive, row, crypt); } catch { data = null; }
               if (!data) reasons.add("unavailable");
               const text = data && textOf(data);
               const lines = text == null ? [] : matchingLines(text, indexOf, regex, work, reasons);
               if (lines.length && drive.q("SELECT 1 FROM files WHERE id=? AND path=? AND version=?", id, file.path, file.version).length)
-                results.push({ ...meta, match: "content", lines });
+                results.push({ ...meta, size: crypt ? storedSize(row, meta.size) : meta.size, match: "content", lines });
             }
           }
         }

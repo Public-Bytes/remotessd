@@ -6,6 +6,7 @@
 const GB = 1e9;
 export const PLANS = {
   free: { name: "Free", ops: 1_000_000, storage: 10 * GB, index: 0.5 * GB, perSeat: false },
+  starter: { name: "Starter", ops: 3_000_000, storage: 100 * GB, index: 0.5 * GB, perSeat: false },
   personal: { name: "Personal", ops: 10_000_000, storage: 500 * GB, index: 1 * GB, perSeat: false },
   team: { name: "Team", ops: 20_000_000, storage: 1000 * GB, index: 8 * GB, perSeat: true },
 };
