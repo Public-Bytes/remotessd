@@ -33,11 +33,14 @@ const run = (d, args, input) => {
   return { code: r.status, out: r.stdout, err: r.stderr.toString() };
 };
 const A = dev("a"), B = { ...dev("b"), key: keyB }, C = dev("c");
-const X1 = { "x-e2ee": "1" };
 
 let r = run(A, ["e2ee", "init", "--end-to-end", "--label", "laptop A"]); // end-to-end mode: remoteSSD keeps no copy
 const kit = (/\n {4}([A-Z2-7-]{60,})\n/.exec(r.out.toString()) || [])[1];
 ok(r.code === 0 && kit, "e2ee init turns encryption on and prints a recovery kit");
+// The key number the drive is on now: a drive that started encrypted with remoteSSD's copy is re-keyed when
+// end-to-end mode removes that copy, so its key number is one higher than a drive turned on here.
+const K0 = JSON.parse(run(A, ["e2ee", "status", "--json"]).out).epoch;
+const X1 = { "x-e2ee": String(K0) };
 const small = Buffer.from("tax return 2026: refund 4,212.55\n");
 const big = Buffer.concat([randomBytes(3 << 20), Buffer.alloc(3 << 20, "BIG-PLAINTEXT-MARKER ")]);
 const bigFile = join(A.dir, "big.bin"); writeFileSync(bigFile, big);
@@ -58,7 +61,7 @@ ok(JSON.parse(r.out).recipients.length === 2, "status lists this device and the 
 // The server's view: names, contents and hashes are ciphertext.
 ok((await j("GET", `/d/-/list?path=/&data=1`, key)).errno === "EE2EE", "a read without the key number is refused");
 const raw = await j("GET", `/d/-/list?path=/&data=1`, key, null, X1);
-ok(raw.entries.length === 1 && !/Taxes/.test(raw.entries[0].path), "the drive stores the folder name encrypted");
+ok(raw.entries?.length === 1 && !/Taxes/.test(raw.entries[0].path), "the drive stores the folder name encrypted" + (raw.entries ? "" : " " + JSON.stringify(raw)));
 const rawIn = await j("GET", `/d/-/list?path=${encodeURIComponent(raw.entries[0].path)}&data=1`, key, null, X1);
 ok(rawIn.entries.every((e) => !/return|scan/.test(e.path) && !Buffer.from(e.data || "", "base64").includes("refund")), "names and inline bytes in the drive are encrypted");
 const scan = rawIn.entries.find((e) => e.chunks && e.chunks.length);
@@ -111,13 +114,13 @@ const names1 = raw.entries.map((e) => e.path).join();
 r = run(A, ["e2ee", "status"]);
 const bCode = (new RegExp("([0-9A-F-]{24})  laptop B").exec(r.out) || [])[1];
 r = run(A, ["e2ee", "remove", bCode]);
-ok(r.code === 0 && /turned off its access key/.test(r.out) && /Done: the drive uses key 2/.test(r.out), "remove B re-keys the drive " + r.err.trim().split("\n").slice(-2).join(" | "));
+ok(r.code === 0 && /turned off its access key/.test(r.out) && new RegExp(`Done: the drive uses key ${K0 + 1}`).test(r.out), "remove B re-keys the drive " + r.err.trim().split("\n").slice(-2).join(" | "));
 r = run(B, ["cat", "/Taxes/2026 return.txt"]);
 ok(r.code === 5, "B is locked out after removal");
 ok(run(A, ["cat", "/Taxes/2026 return.txt"]).out.equals(small) && run(A, ["cat", "/Taxes/scan.bin"]).out.equals(big), "A reads every file after the re-key");
 ok(run(C, ["cat", "/Taxes/from-b.txt"]).out.toString() === "written by B", "C (recovered) reads after the re-key");
 ok(run(A, ["cat", "/code/demo/README.md"]).out.toString() === "readme\n" && (JSON.parse(run(A, ["stat", "--json", "/code/demo/run.sh"]).out).mode & 0o111) !== 0, "modes survive the re-key");
-const raw2 = await j("GET", `/d/-/list?path=/&data=1`, key, null, { "x-e2ee": "2" });
+const raw2 = await j("GET", `/d/-/list?path=/&data=1`, key, null, { "x-e2ee": String(K0 + 1) });
 ok(raw2.entries.length === 2 && !raw2.entries.some((e) => names1.includes(e.path)), "every name is encrypted with the new key");
 ok((await j("GET", `/d/-/list?path=/`, key, null, X1)).errno === "EE2EEKEY", "the old key number is refused");
 r = run(A, ["e2ee", "status", "--json"]);

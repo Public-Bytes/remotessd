@@ -1,5 +1,14 @@
 # Release notes
 
+## December 5, 2026: new drives start encrypted
+
+Every new drive is now encrypted from the start, with post-quantum encryption: AES-256 for your files, and
+ML-KEM with X25519 for every key exchange. remoteSSD holds the drive key, so the web app, AI connectors, the
+Python SDK, the mount, download links and search work as before, with nothing to set up. To keep a key on
+your own device as well, with a recovery kit, run `remotessd e2ee init` (CLI 0.2.8) or choose "Get a key"
+on the Encryption page. From there you can turn on end-to-end mode, which removes remoteSSD's copy. Drives
+created before today are unchanged.
+
 ## December 5, 2026: fast search on encrypted drives
 
 Encrypted drives whose key remoteSSD holds (the default) now have the same search index as other drives, so

@@ -54,9 +54,9 @@ try {
   const session = await win.evaluate(() => localStorage.getItem("remotessd_session"));
   const drive = /^rssd_([0-9a-f]{20})_/.exec(session)[1];
 
-  // Turn encryption on in the window.
+  // A new drive starts encrypted with remoteSSD holding the key; the window gets its own key.
   await win.goto(APP + "/encryption");
-  await win.getByTestId("e2ee-init").click();
+  await win.getByTestId("e2ee-grant").click();
   await win.getByTestId("e2ee-kit-text").waitFor({ timeout: 30000 });
   const kit = (await win.getByTestId("e2ee-kit-text").textContent()).trim();
   await win.getByRole("button", { name: "I saved it" }).click();

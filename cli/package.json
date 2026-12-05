@@ -1,6 +1,6 @@
 {
   "name": "remotessd",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Command-line client for remoteSSD, a shared drive for people and AI agents",
   "keywords": [
     "remotessd",

@@ -12,7 +12,7 @@ import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
 import { encClient, driveSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
-const VERSION = "0.2.7";
+const VERSION = "0.2.8";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
@@ -786,7 +786,7 @@ cmds.e2ee = async function (argv, c) {
     const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
     const st = await c.api("GET", `/api/e2ee?fp=${dev ? dev.fp : ""}`);
     const holds = !!(st.server && st.server.holds);
-    if (opts.json) return out(JSON.stringify({ enabled: st.enabled, endToEnd: st.enabled && !holds, serverHoldsKey: holds, thisDevice: dev ? { fp: dev.fp, approved: !!st.envelope } : null, recipients: st.recipients }, null, 2) + "\n");
+    if (opts.json) return out(JSON.stringify({ enabled: st.enabled, epoch: st.epoch, endToEnd: st.enabled && !holds, serverHoldsKey: holds, thisDevice: dev ? { fp: dev.fp, approved: !!st.envelope } : null, recipients: st.recipients }, null, 2) + "\n");
     if (!st.enabled) return out("This drive isn't encrypted.\n");
     out(`Encrypted (key ${st.epoch}), ${holds ? "remoteSSD holds a copy of the key (end-to-end mode is off; turn it on with remotessd e2ee end-to-end)" : "end-to-end mode: only your devices hold the key"}. This device: ${!dev ? "no key (run remotessd e2ee link)" : st.envelope ? "approved" : "waiting for approval"}\n`);
     if (st.rekey) out(`A re-key to key ${st.rekey.epoch} is running (${st.rekey.phase}); writes wait until it finishes. Continue it with remotessd e2ee rekey.\n`);
