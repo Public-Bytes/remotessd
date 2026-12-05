@@ -22,7 +22,8 @@ let failed = 0;
 const ok = (c, name) => { if (!c) failed++; console.log(`${c ? "PASS" : "FAIL"} ${name}`); };
 const j = async (m, p, a, b, x = {}) => (await fetch(APP + p, { method: m, headers: { "content-type": "application/json", ...(a ? { authorization: `Bearer ${a}` } : {}), ...x }, body: b ? JSON.stringify(b) : undefined })).json();
 const signIn = async (email) => {
-  const r = await j("POST", "/api/auth/request", null, { email }, { "x-test-key": TEST_KEY });
+  // captcha: Cloudflare's documented Turnstile test token, for a deployment whose Turnstile secret is a test secret.
+  const r = await j("POST", "/api/auth/request", null, { email, captcha: "XXXX.DUMMY.TOKEN.XXXX" }, { "x-test-key": TEST_KEY });
   return j("POST", "/api/auth/verify", null, { token: new URL(r.testLink).searchParams.get("token") }, { "x-test-key": TEST_KEY });
 };
 const poll = async (f, ms = 20000) => { for (const end = Date.now() + ms; ;) { if (await f().catch(() => false)) return true; if (Date.now() > end) return false; await new Promise((r) => setTimeout(r, 200)); } };
