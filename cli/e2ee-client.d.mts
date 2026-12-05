@@ -2,4 +2,5 @@
 export declare class DriveError extends Error { status: number; errno: string; body: any; }
 export declare const encClient: any;
 export declare const localSearch: any;
+export declare const driveSearch: any;
 export declare const rekey: any;
