@@ -119,7 +119,7 @@ export function refusal(r) {
 // Addresses that have no account yet ("new" below) also have to pass:
 // 3. Per network: at most NEW_EMAIL_PER_IP_HOURLY (default 3) emails an hour to new addresses, sign-in
 //    links and agent sign-ups together, counted in D1 so it holds across every location.
-// 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) an hour of each kind.
+// 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) per clock hour of each kind (signup_counts).
 // 5. Sign-in links only, when TURNSTILE_SECRET is set: a Turnstile token (`captcha`) that siteverify accepts.
 //    Agent sign-ups (/api/join) can't solve a challenge, so they rely on 1-4.
 // People who already have an account never count toward 3 and 4, and never need 5, so a flood of made-up
@@ -146,20 +146,22 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
       UNION ALL SELECT created FROM joins WHERE new_addr=1 AND ip_hash=?1 AND created>?2)`).bind(ipHash, hour).first();
     if (r.n >= perIp) {
       const wait = r.first + 3600_000 - now;
-      return refuse(429, "ERATE", `too many new accounts requested from this network; try again in ${waitText(wait / 1000)}`, wait / 1000);
-    }
-  }
-  const max = Number(env.NEW_EMAIL_HOURLY ?? 500);
-  if (max) {
-    const r = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE new_addr=1 AND created>?`).bind(hour).first();
-    if (r.n >= max) {
-      const wait = r.first + 3600_000 - now;
-      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}`, wait / 1000);
+      return refuse(429, "ERATE", `too many new accounts requested from this network; try again in ${waitText(wait / 1000)}, or sign in with GitHub or Google`, wait / 1000);
     }
   }
   if (needCaptcha && env.TURNSTILE_SECRET) {
     const bad = await checkTurnstile(env, captcha, ip);
     if (bad) return bad;
+  }
+  // The deployment-wide cap counts per clock hour in signup_counts: one row read and incremented per new address.
+  const max = Number(env.NEW_EMAIL_HOURLY ?? 500);
+  if (max) {
+    const h = Math.floor(now / 3600_000);
+    const r = await db.prepare("INSERT INTO signup_counts(kind,hour,n) VALUES(?,?,1) ON CONFLICT(kind,hour) DO UPDATE SET n=n+1 RETURNING n").bind(table, h).first();
+    if (r.n > max) {
+      const wait = (h + 1) * 3600_000 - now;
+      return refuse(429, "ERATE", `sign-ups are busy right now; try again in ${waitText(wait / 1000)}`, wait / 1000);
+    }
   }
   return { isNew: true, ipHash };
 }
@@ -223,14 +225,14 @@ export { esc as escapeHtml };
 
 // Google and GitHub sign-in (src/oauth.js) sends no email, so emailGuard doesn't apply, but it can still create
 // accounts, each with a free drive. Addresses that have no account yet are limited per network: at most
-// NEW_OAUTH_PER_IP_HOURLY (default 10) an hour, counted in D1 from links rows marked new_addr=2 (the email
+// NEW_OAUTH_PER_IP_HOURLY (default 100) an hour, counted in D1 from links rows marked new_addr=2 (the email
 // limits count only new_addr=1, so the two never mix). People who already have an account are never limited.
 // Returns { isNew, ipHash } or a refusal { status, errno, error, retry_after }.
 export async function oauthGuard(env, req, email) {
   const ipHash = await ipHashOf(clientIp(req));
   const db = env.DB, now = Date.now();
   if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
-  const perIp = Number(env.NEW_OAUTH_PER_IP_HOURLY ?? 10);
+  const perIp = Number(env.NEW_OAUTH_PER_IP_HOURLY ?? 100);
   if (perIp && ipHash) {
     const r = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE new_addr=2 AND ip_hash=? AND created>?").bind(ipHash, now - 3600_000).first();
     if (r.n >= perIp) {

@@ -8,6 +8,7 @@
 // - scheduled()                   the alert check and the retention purge, on the cron in wrangler.jsonc
 // - structured logs and counters (src/obs.js) for every answer: errors, refusals, quota, webhooks, clones
 import app, { harden } from "./app.js";
+import { withDbRetry } from "./d1retry.js";
 import { AccountDrive, sha, testKeyOk } from "./account-drive.js";
 import { CloneJob } from "./clone.js";
 import { signIn } from "./signin.js";
@@ -459,6 +460,7 @@ export async function purgeExpired(env, now = Date.now()) {
 
 const worker = {
   async fetch(req, env, ctx) {
+    env = withDbRetry(env); // retry D1 queries it refused as overloaded (src/d1retry.js)
     req = await unforward(req, env);
     const u = new URL(req.url);
     if (u.pathname === "/__health") return health(env);
@@ -482,6 +484,7 @@ const worker = {
     return res;
   },
   async scheduled(event, env, ctx) {
+    env = withDbRetry(env);
     try { await maybeFlush(env, ctx, true); } catch {}
     try { await checkAlerts(env, { send: true }); } catch (e) { log("error", "alert_check_failed", { error: String(e && e.stack || e) }); }
     try { await purgeExpired(env); } catch (e) { log("error", "purge_failed", { error: String(e && e.stack || e) }); }

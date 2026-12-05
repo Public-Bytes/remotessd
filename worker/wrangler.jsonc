@@ -58,7 +58,7 @@
     "NEW_EMAIL_HOURLY": "5000",
     "NEW_EMAIL_PER_IP_HOURLY": "3",
     // New accounts made through Google or GitHub sign-in (no email), per network an hour (src/email.js oauthGuard).
-    "NEW_OAUTH_PER_IP_HOURLY": "10",
+    "NEW_OAUTH_PER_IP_HOURLY": "100",
     // Turnstile widget sitekey (public). New addresses must pass the widget when TURNSTILE_SECRET is set.
     "TURNSTILE_SITEKEY": "0x4AAAAAAGdI7wUoeWcSabTR",
     "DRIVES": "",
