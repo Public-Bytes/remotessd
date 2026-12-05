@@ -19,7 +19,8 @@ const j = async (method, path, auth, body, extra = {}) => {
   const r = await fetch(base + path, { method, headers: { "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth}` } : {}), ...extra }, body: body ? JSON.stringify(body) : undefined });
   return { status: r.status, ...(await r.json().catch(() => ({}))) };
 };
-const r1 = await j("POST", "/api/auth/request", null, { email: `e2ee-cli-${randomBytes(4).toString("hex")}@example.com` }, { "x-test-key": tk });
+// Cloudflare's documented Turnstile test token: it passes on a deployment whose Turnstile secret is a test secret.
+const r1 = await j("POST", "/api/auth/request", null, { email: `e2ee-cli-${randomBytes(4).toString("hex")}@example.com`, captcha: "XXXX.DUMMY.TOKEN.XXXX" }, { "x-test-key": tk });
 const token = new URL(r1.testLink).searchParams.get("token");
 const v = await j("POST", "/api/auth/verify", null, { token }, { "x-test-key": tk });
 const key = (await j("POST", "/api/keys", v.session, { name: "Desktop: cli e2ee" })).key;
