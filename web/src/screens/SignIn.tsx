@@ -27,12 +27,19 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const [deleted] = useState(qs.get("deleted") === "1");
   const [step, setStep] = useState<"email" | "sent" | "verifying" | "failed">(token ? "verifying" : "email");
   const [email, setEmail] = useState(session.email || "");
-  const [err, setErr] = useState<string | null>(null);
+  // error=: a Google or GitHub sign-in that came back without signing in (src/oauth.js in the Worker).
+  const [err, setErr] = useState<string | null>(qs.get("error"));
+  const [providers, setProviders] = useState<{ google: string | null; github: string | null }>({ google: null, github: null });
   const [challenge, setChallenge] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const started = useRef(false);
   const ts = useTurnstile();
+
+  useEffect(() => {
+    if (qs.get("error")) history.replaceState(null, "", "/signin");
+    api.config().then((c) => c.signInWith && setProviders(c.signInWith), () => {});
+  }, []);
 
   useEffect(() => {
     if (!token || started.current) return;
@@ -79,6 +86,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
             </label>
             {err && <div className="notice err" role="alert">{err}</div>}
             <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in code"}</button>
+            {providers.google && <a className="btn" href={providers.google} data-testid="google-signin">Continue with Google</a>}
+            {providers.github && <a className="btn" href={providers.github} data-testid="github-signin">Continue with GitHub</a>}
           </form>
         )}
         {!token && <div ref={ts.el} className={ts.shown ? "turnstile shown" : "turnstile"} data-testid="turnstile" />}

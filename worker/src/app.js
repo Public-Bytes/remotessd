@@ -13,6 +13,7 @@ import { sendEmail, brandEmail, emailGuard, refusal, sendFailure, isBusyError, b
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
 import { signIn, hintFor } from "./signin.js";
+import { oauthSignIn, signInLinks } from "./oauth.js";
 import { joinApi, joinTxt } from "./join.js";
 import { releases } from "./releases.js";
 
@@ -116,7 +117,17 @@ async function api(req, env, u) {
   }
   if (path === "/api/version" && req.method === "GET") return J({ build: await buildId(env, u), apiVersion: API_VERSION });
   if (path === "/api/config" && req.method === "GET") return J({ apiVersion: API_VERSION, apiUrl: u.origin, mcpUrl: env.MCP_URL || null, billing: !!env.STRIPE_SECRET_KEY,
-    turnstileSiteKey: (env.TURNSTILE_SECRET && env.TURNSTILE_SITEKEY) || null });
+    turnstileSiteKey: (env.TURNSTILE_SECRET && env.TURNSTILE_SITEKEY) || null,
+    signInWith: signInLinks(env, u.origin) });
+
+  // Sign in with Google or GitHub (src/oauth.js). A verified address gets the same one-time link an email
+  // would carry; it isn't emailed, so it doesn't count toward the new-address email limits (new_addr=0).
+  const g = await oauthSignIn(req, env, u, path, { safeEq, mintLink: async (email) => {
+    const token = b64url(rand(32)), now = Date.now();
+    await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr) VALUES(?,?,?,0,?,0)").bind(await sha(token), email, now + LINK_TTL, now).run();
+    return token;
+  } });
+  if (g) return g;
 
   if (path === "/api/auth/request" && req.method === "POST") {
     const b = await body();

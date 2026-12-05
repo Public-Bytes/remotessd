@@ -54,7 +54,7 @@ export type Usage = { drive: string; plan: string; planName: string; seats: numb
 export type Billing = { plan: string; planName?: string; seats: number; status: string; renews: string | null; endsAt?: string | null;
   paymentFailed?: string | null; limits?: { ops: number; storage: number }; canManage?: boolean };
 export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
-export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null };
+export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null; signInWith?: { google: string | null; github: string | null } };
 
 export const api = {
   requestCode: (email: string, captcha?: string) => post<{ ok: boolean; expiresIn: number; challenge: string }>("/api/auth/request", { email, method: "code", captcha: captcha || undefined }, false),

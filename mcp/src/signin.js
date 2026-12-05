@@ -3,6 +3,7 @@
 //   GET  /authorize           the library checks the client's request; we keep it in KV for 30 minutes,
 //                             bind it to this browser with a cookie, and ask for an email address
 //   POST /authorize/email     the drive Worker emails a one-time sign-in link that opens /authorize/verify
+//   POST /authorize/oauth     or: Google or GitHub sign-in on the drive Worker, which returns to /authorize/verify
 //   GET  /authorize/verify    the link's page; it posts the token (a GET never uses up the link)
 //   POST /authorize/verify    signs in (a 15-minute session) and shows the consent page: whole drive or one
 //                             folder, read-only or read-write
@@ -67,12 +68,21 @@ const t=()=>f.querySelector("[name=cf-turnstile-response]");if(!window.turnstile
 f.querySelector("button").disabled=true;const end=Date.now()+5000;(function w(){if(t().value||Date.now()>end)f.submit();else setTimeout(w,150)})()});})()</script>`,
 } : { head: "", widget: "", script: "" };
 
-function signinForm(env, p, details, id, note = "") {
+// Start URLs of the drive Worker's Google and GitHub sign-in ({ google, github }, null when not set up).
+async function providerLinks(env) {
+  try { const c = await driveApi(env)("GET", "/api/config"); return c.signInWith || {}; } catch { return {}; }
+}
+
+function signinForm(env, p, details, id, note = "", links = {}) {
   const ts = turnstile(env);
+  const buttons = [["google", "Google"], ["github", "GitHub"]].filter(([k]) => links[k])
+    .map(([k, n]) => `<button name="provider" value="${k}">Continue with ${n}</button>`).join("");
+  const other = buttons ? `<form method="post" action="/authorize/oauth"><input type="hidden" name="p" value="${id}">${buttons}</form>` : "";
   return page("Connect to remoteSSD", `${ts.head}<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
 ${note}<form method="post" action="/authorize/email" id="signin"><input type="hidden" name="p" value="${id}">
 <p><label>Your email<br><input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}"></label></p>
 ${ts.widget}<button>Email me a sign-in code</button></form>${ts.script}
+${other}
 <p class="muted">You'll choose what it may access after you sign in. New to remoteSSD? Signing in creates your account and drive.</p>`);
 }
 
@@ -120,7 +130,7 @@ export async function signin(req, env) {
       const details = await oauth.describeConsent(authReq);
       const id = rid();
       await savePending(env, id, { req: authReq, created: Date.now() });
-      const res = signinForm(env, {}, details, id);
+      const res = signinForm(env, {}, details, id, "", await providerLinks(env));
       res.headers.append("set-cookie", `${COOKIE}=${id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL}`);
       return res;
     }
@@ -137,7 +147,7 @@ export async function signin(req, env) {
         body: { email, captcha, method: "code", next: `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}` } });
       if (!r.ok) {
         const msg = r.error ? r.error.charAt(0).toUpperCase() + r.error.slice(1) : "Could not send the code. Try again in a moment.";
-        return signinForm(env, { email }, await oauth.describeConsent(p.req), id, `<p class="warn" role="alert">${esc(msg)}</p>`);
+        return signinForm(env, { email }, await oauth.describeConsent(p.req), id, `<p class="warn" role="alert">${esc(msg)}</p>`, await providerLinks(env));
       }
       p.challenge = r.challenge;
       p.email = email.toLowerCase();
@@ -148,9 +158,29 @@ export async function signin(req, env) {
 <button>Continue</button></form>`);
     }
 
+    // Google or GitHub: the drive Worker's sign-in sends the browser back to /authorize/verify with a
+    // one-time token (or with ?error= when it didn't sign in), like an emailed link.
+    if (u.pathname === "/authorize/oauth" && req.method === "POST") {
+      const p = await loadPending(req, env, id);
+      if (!p) return errorPage(gone);
+      const start = (await providerLinks(env))[String(form.get("provider") || "")];
+      if (!start) return errorPage("That sign-in option isn't available. Go back and use an email code.");
+      delete p.challenge; // the token from the provider replaces any email code that was asked for
+      await savePending(env, id, p);
+      const to = new URL(start);
+      to.searchParams.set("next", `${env.PUBLIC_URL || u.origin}/authorize/verify?p=${id}`);
+      return new Response(null, { status: 302, headers: { location: to.toString(), "cache-control": "no-store" } });
+    }
+
     if (u.pathname === "/authorize/verify" && req.method === "GET") {
       const token = u.searchParams.get("token") || "";
       if (!cookieOf(req) || cookieOf(req) !== id) return errorPage(gone);
+      if (u.searchParams.get("error")) {
+        const p = await loadPending(req, env, id);
+        if (!p) return errorPage(gone);
+        return signinForm(env, p, await oauth.describeConsent(p.req), id,
+          `<p class="warn" role="alert">${esc(u.searchParams.get("error"))}</p>`, await providerLinks(env));
+      }
       // Posting needs a click or script, so a mail scanner that opens the link doesn't use it up.
       return page("Signing in", `<form method="post" action="/authorize/verify"><input type="hidden" name="p" value="${esc(id)}">
 <input type="hidden" name="token" value="${esc(token)}"><p>Signing in…</p><noscript><button>Continue</button></noscript></form>
