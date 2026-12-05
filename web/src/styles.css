@@ -65,7 +65,7 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .nav a:hover { background: var(--surface-2); color: var(--ink); }
 .nav a.on { background: var(--surface-2); color: var(--ink); }
 .nav a.on svg { color: var(--accent-ink); }
-.side .foot { margin-top: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.side .foot { margin-top: auto; padding: 10px 0; display: flex; flex-direction: column; gap: 8px; }
 .main { min-width: 0; padding: calc(22px + var(--sat)) calc(28px + var(--sar)) calc(40px + var(--sab)) 28px; }
 .page { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
 .page-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 34px; }
@@ -258,8 +258,9 @@ svg.i { width: 16px; height: 16px; flex: none; }
 @media (prefers-reduced-motion: reduce) { .nav a:hover .nav-i path { animation: none; } }
 
 /* sidebar plan badge (opens Billing), the limit banner, and the plan name on Billing */
-.plan-badge { align-self: flex-start; display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border: 1px solid var(--line); border-radius: 99px;
-  font: 500 11px/1 var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--ink-2); text-decoration: none; background: var(--surface); }
+.plan-badge { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
+  font: 500 11px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-2); text-decoration: none; background: var(--surface-2); }
+.plan-badge::after { content: "›"; font: 400 16px/1 var(--font); color: var(--ink-3); }
 .plan-badge:hover { color: var(--ink); border-color: var(--ink-3); }
 .limit-banner { max-width: 1080px; margin: 0 auto 16px; }
 .plan-name { font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
@@ -292,3 +293,4 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .when-time { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
 .when-time select { height: 32px; font-size: 13px; padding: 0 8px; }
 .when-foot { display: flex; justify-content: flex-end; }
+.side .foot > span { padding: 0 8px; }
