@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -163,5 +164,33 @@ func TestE2EEInteropWithJS(t *testing.T) {
 	got, err := k.openEnvelope(&out.Env, "drv")
 	if err != nil || !bytes.Equal(got, dk) {
 		t.Fatal("Go could not open the JavaScript envelope", err)
+	}
+}
+
+// TestXWingVectors checks key generation and decapsulation against the official X-Wing test vectors
+// (draft-connolly-cfrg-xwing-kem-11, Appendix C; testdata/xwing-vectors.json from the draft's repository).
+func TestXWingVectors(t *testing.T) {
+	b, err := os.ReadFile("testdata/xwing-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vs []struct{ Seed, Pk, Ct, Ss string }
+	if err := json.Unmarshal(b, &vs); err != nil || len(vs) == 0 {
+		t.Fatal("no vectors", err)
+	}
+	for i, v := range vs {
+		seed, _ := hex.DecodeString(v.Seed)
+		ct, _ := hex.DecodeString(v.Ct)
+		k, err := xwingFromSeed(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hex.EncodeToString(k.pk) != v.Pk {
+			t.Fatalf("vector %d: public key differs", i)
+		}
+		ss, err := k.decaps(ct)
+		if err != nil || hex.EncodeToString(ss) != v.Ss {
+			t.Fatalf("vector %d: shared secret differs (%v)", i, err)
+		}
 	}
 }
