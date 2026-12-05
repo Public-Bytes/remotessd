@@ -64,7 +64,15 @@ export async function setPlan(env, by, plan, seats, keepReads = false) {
   const acct = await env.DB.prepare(`UPDATE accounts SET plan=?, seats=? WHERE ${where} RETURNING *`)
     .bind(plan, seats, by.id || String(by.email || "").toLowerCase()).first();
   if (!acct) return { status: 404, errno: "ENOENT", error: "no such account" };
-  return env.DRIVE.get(env.DRIVE.idFromName(acct.drive)).op("set_plan", { plan, seats, keepReads }, { internal: true });
+  const stub = env.DRIVE.get(env.DRIVE.idFromName(acct.drive));
+  const r = await stub.op("set_plan", { plan, seats, keepReads }, { internal: true });
+  // Team members past the seats (all of them off the Team plan) lose their sessions and keys. Their rows
+  // stay, so they get access back when seats are added or the Team plan returns.
+  const room = PLANS[plan]?.perSeat ? seats - 1 : 0;
+  if (room === 0) await stub.op("member_revoke", { all: true }, { internal: true });
+  else for (const m of (await env.DB.prepare("SELECT email FROM members WHERE drive=? ORDER BY added, email LIMIT -1 OFFSET ?").bind(acct.drive, room).all()).results)
+    await stub.op("member_revoke", { email: m.email }, { internal: true });
+  return r;
 }
 
 const priceCache = new Map();

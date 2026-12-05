@@ -306,7 +306,7 @@ async function adminApi(req, env, u, ctx) {
     }
     case "session": { // a short session for support work on this account (for example a restore); audited
       const ttl = Math.min(Math.max(Number(b.ttl) || 900, 300), 3600);
-      const r = await signIn(env, acct.email, null, ttl);
+      const r = await signIn(env, acct.email, null, ttl, { drive: acct.drive });
       audit({ ttl });
       return r.status === 200 ? J({ session: r.session, drive: r.drive, expiresIn: ttl }) : out(r);
     }
@@ -341,7 +341,11 @@ export async function eraseAccount(env, acct) {
   await env.DB.prepare("INSERT INTO deletions(drive,account,email_id,requested) VALUES(?,?,?,?) ON CONFLICT(drive) DO NOTHING").bind(acct.drive, acct.id, eid, Date.now()).run();
   const w = await stubOf(env, acct.drive).op("admin_wipe", {}, { internal: true });
   if (w.status !== 202) return w;
+  // Team drives this person was a member of: their sessions and keys there are turned off.
+  for (const m of (await env.DB.prepare("SELECT drive FROM members WHERE email=?").bind(acct.email).all()).results)
+    await stubOf(env, m.drive).op("member_revoke", { email: acct.email }, { internal: true });
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM members WHERE drive=? OR email=?").bind(acct.drive, acct.email),
     env.DB.prepare("DELETE FROM billing WHERE account=?").bind(acct.id),
     env.DB.prepare("DELETE FROM links WHERE email=?").bind(acct.email),
     env.DB.prepare("DELETE FROM joins WHERE email=? OR drive=?").bind(acct.email, acct.drive),
@@ -362,6 +366,7 @@ async function deleteOwnAccount(req, env) {
   const who = await stubOf(env, drive).op("whoami", {}, { h: await sha(tok[1]) });
   if (who.status !== 200) return out(who);
   if (who.key.kind !== "session") return J({ errno: "EACCES", error: "deleting the account needs a signed-in session, not an agent key" }, 403);
+  if (who.key.member) return J({ errno: "EACCES", error: "only the team's owner can delete this account; switch to your own drive to delete yours" }, 403);
   const acct = await env.DB.prepare("SELECT * FROM accounts WHERE drive=?").bind(drive).first();
   if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
   const b = await req.json().catch(() => ({}));

@@ -122,8 +122,8 @@ export function refusal(r) {
 // 4. Over the whole deployment: at most NEW_EMAIL_HOURLY (default 500) per clock hour of each kind (signup_counts).
 // 5. Sign-in links only, when TURNSTILE_SECRET is set: a Turnstile token (`captcha`) that siteverify accepts.
 //    Agent sign-ups (/api/join) can't solve a challenge, so they rely on 1-4.
-// People who already have an account never count toward 3 and 4, and never need 5, so a flood of made-up
-// addresses can't lock them out of signing in.
+// People who already have an account, or were added to a Team drive, never count toward 3 and 4, and never
+// need 5, so a flood of made-up addresses can't lock them out of signing in.
 // Returns { isNew, ipHash } when the email may be sent, or a refusal { status, errno, error, retry_after }.
 const PER_ADDRESS_DAILY = 5;
 export async function emailGuard(env, req, email, table, { captcha = null, needCaptcha = false } = {}) {
@@ -136,7 +136,7 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
   const db = env.DB, now = Date.now();
   const day = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE email=? AND created>?`).bind(email, now - 86400_000).first();
   if (day.n >= PER_ADDRESS_DAILY) return refuse(429, "ERATE", "too many emails for this address today; try again tomorrow", day.first + 86400_000 - now);
-  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?1 UNION ALL SELECT 1 FROM members WHERE email=?1 LIMIT 1").bind(email).first()) return { isNew: false, ipHash };
 
   const hour = now - 3600_000;
   const perIp = Number(env.NEW_EMAIL_PER_IP_HOURLY ?? 3);
@@ -231,7 +231,7 @@ export { esc as escapeHtml };
 export async function oauthGuard(env, req, email) {
   const ipHash = await ipHashOf(clientIp(req));
   const db = env.DB, now = Date.now();
-  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?").bind(email).first()) return { isNew: false, ipHash };
+  if (await db.prepare("SELECT 1 FROM accounts WHERE email=?1 UNION ALL SELECT 1 FROM members WHERE email=?1 LIMIT 1").bind(email).first()) return { isNew: false, ipHash };
   const perIp = Number(env.NEW_OAUTH_PER_IP_HOURLY ?? 100);
   if (perIp && ipHash) {
     const r = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE new_addr=2 AND ip_hash=? AND created>?").bind(ipHash, now - 3600_000).first();

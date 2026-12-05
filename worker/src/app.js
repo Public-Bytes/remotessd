@@ -12,9 +12,10 @@ import { codeEmail } from "./code-email.js";
 import { sendEmail, brandEmail, emailGuard, oauthGuard, refusal, sendFailure, isBusyError, busyAnswer } from "./email.js";
 import { planFor } from "./plans.js";
 import { billingApi, setPlan } from "./billing.js";
-import { signIn, hintFor } from "./signin.js";
+import { signIn, hintFor, drivesOf } from "./signin.js";
 import { oauthSignIn, signInLinks } from "./oauth.js";
-import { joinApi, joinTxt } from "./join.js";
+import { joinApi, joinTxt, publicUrl } from "./join.js";
+import { PLANS } from "./plans.js";
 import { releases } from "./releases.js";
 
 export { hintFor };
@@ -215,6 +216,7 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
       const who = await k.stub.op("whoami", {}, k.auth);
       if (who.status !== 200) return { error: out(who) };
       if (who.key.kind !== "session") return { error: J({ errno: "EACCES", error: "billing needs a signed-in session, not an agent key" }, 403) };
+      if (who.key.member) return { error: J({ errno: "EACCES", error: "only the team's owner can see or change billing" }, 403) };
       const acct = await db.prepare("SELECT * FROM accounts WHERE drive=?").bind(k.drive).first();
       return acct ? { acct } : { error: J({ errno: "ENOENT", error: "no account for this drive" }, 404) };
     });
@@ -247,9 +249,74 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     const who = await k.stub.op("whoami", {}, k.auth);
     if (who.status !== 200) return out(who);
     if (who.key.kind !== "session") return J({ errno: "EACCES", error: "this needs a signed-in session, not an agent key" }, 403);
+    if (who.key.member) return J({ errno: "EACCES", error: "only the team's owner can delete this account; switch to your own drive to delete yours" }, 403);
     const acct = await db.prepare("SELECT email FROM accounts WHERE drive=?").bind(k.drive).first();
     if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
     return emailLink(env, req, u, acct.email, { then: "delete" });
+  }
+  // The person behind a session: { who, acct, email } (email is the member's for a team member's session).
+  const person = async () => {
+    const who = await k.stub.op("whoami", {}, k.auth);
+    if (who.status !== 200) return { error: out(who) };
+    if (who.key.kind !== "session") return { error: J({ errno: "EACCES", error: "this needs a signed-in session, not an agent key" }, 403) };
+    const acct = await db.prepare("SELECT * FROM accounts WHERE drive=?").bind(k.drive).first();
+    if (!acct) return { error: J({ errno: "ENOENT", error: "no account for this drive" }, 404) };
+    return { who, acct, email: who.key.member || acct.email };
+  };
+  // Drives this person can use (their own and Team drives they were added to), and switching between them:
+  // the switch signs in to the other drive and ends this session.
+  if (path === "/api/drives" && req.method === "GET") {
+    const p = await person();
+    return p.error || J({ current: k.drive, email: p.email, role: p.who.key.member ? "member" : "owner", drives: await drivesOf(env, p.email) });
+  }
+  if (path === "/api/drives/switch" && req.method === "POST") {
+    const p = await person();
+    if (p.error) return p.error;
+    const r = await signIn(env, p.email, req.cf && req.cf.continent ? req.cf : null, null, { drive: String((await body()).drive || "") });
+    if (r.status === 200) await k.stub.op("logout", {}, k.auth);
+    return out(r);
+  }
+  // Team members (Team plan): the owner adds people by email, up to seats - 1 (the owner has one seat).
+  // A member signs in with their own email and lands in this drive; removing them turns off their sessions
+  // and keys at once.
+  if (path === "/api/members" || path.startsWith("/api/members/")) {
+    const p = await person();
+    if (p.error) return p.error;
+    if (p.who.key.member) return J({ errno: "EACCES", error: "only the team's owner can manage members" }, 403);
+    const { acct } = p, room = PLANS[acct.plan]?.perSeat ? acct.seats - 1 : 0;
+    const list = async () => (await db.prepare("SELECT email, added FROM members WHERE drive=? ORDER BY added, email").bind(acct.drive).all()).results
+      .map((m, i) => ({ ...m, active: i < room }));
+    if (path === "/api/members" && req.method === "GET") return J({ plan: acct.plan, seats: acct.seats, room, owner: acct.email, members: await list() });
+    if (path === "/api/members" && req.method === "POST") {
+      const email = String((await body()).email || "").trim().toLowerCase();
+      if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
+      if (!PLANS[acct.plan]?.perSeat) return J({ errno: "EACCES", error: "team members need the Team plan" }, 403);
+      if (email === acct.email) return J({ errno: "EINVAL", error: "you're the owner of this drive already" }, 400);
+      const n = (await db.prepare("SELECT COUNT(*) AS n FROM members WHERE drive=?").bind(acct.drive).first()).n;
+      if (n >= room) return J({ errno: "ESEATS", error: `all ${acct.seats} seats are used (you count as one); add seats in Billing first` }, 409);
+      const r = await db.prepare("INSERT OR IGNORE INTO members(drive,email,added) VALUES(?,?,?)").bind(acct.drive, email, Date.now()).run();
+      if (!r.meta.changes) return J({ errno: "EEXIST", error: "that person is already a member" }, 409);
+      // Automated tests (TEST_KEY): no email is sent.
+      if (!(await testKeyOk(env, req))) {
+        const link = `${publicUrl(env, u)}/signin`;
+        try { await sendEmail(env, {
+          to: email, subject: `${acct.email} added you to a remoteSSD team drive`,
+          text: `${acct.email} added you to their remoteSSD team drive.\n\nSign in with this email address (${email}) to open it:\n${link}\n`,
+          html: brandEmail({ intro: `<b>${acct.email}</b> added you to their remoteSSD team drive. Sign in as <b>${email}</b> to open it.`,
+            button: "Open the drive", link, foot: "No password needed: you get a sign-in code by email, or sign in with Google or GitHub." }),
+        }); } catch (e) { if (!sendFailure(e)) throw e; } // the member is added either way; they can sign in without the email
+      }
+      return J({ ok: true, members: await list() });
+    }
+    const dm = path.match(/^\/api\/members\/([^/]+)$/);
+    if (dm && req.method === "DELETE") {
+      const email = decodeURIComponent(dm[1]).trim().toLowerCase();
+      const r = await db.prepare("DELETE FROM members WHERE drive=? AND email=?").bind(acct.drive, email).run();
+      if (!r.meta.changes) return J({ errno: "ENOENT", error: "no such member" }, 404);
+      const rv = await k.stub.op("member_revoke", { email }, { internal: true });
+      return J({ ok: true, revoked: rv.revoked || 0, members: await list() });
+    }
+    return J({ errno: "ENOENT", error: "no such API" }, 404);
   }
   // A one-time ticket, valid 60 s, for opening the change feed (watch?ticket=) without putting the key in a URL.
   if (path === "/api/watch-ticket" && req.method === "POST") return call("watch_ticket");
