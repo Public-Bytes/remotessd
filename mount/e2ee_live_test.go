@@ -60,7 +60,7 @@ func TestE2EELive(t *testing.T) {
 	th := map[string]string{"x-test-key": tk}
 	// Sign in a fresh test account and make a whole-drive key for this "device".
 	email := "e2ee-live-" + randHex(4) + "@example.com"
-	r := liveJSON(t, "POST", base+"/api/auth/request", "", th, map[string]any{"email": email})
+	r := liveJSON(t, "POST", base+"/api/auth/request", "", th, map[string]any{"email": email, "captcha": "XXXX.DUMMY.TOKEN.XXXX"})
 	link, _ := r["testLink"].(string)
 	lu, err := url.Parse(link)
 	if err != nil || link == "" {
