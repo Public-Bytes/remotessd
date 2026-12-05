@@ -1,5 +1,13 @@
 # Release notes
 
+## December 5, 2026: fast search on encrypted drives
+
+Encrypted drives whose key remoteSSD holds (the default) now have the same search index as other drives, so
+keyword and regex search answer in under a second instead of reading every file: about 0.8 seconds for
+5,000 files, down from 30 to 54 seconds. Each file's index entry is stored encrypted with the drive key.
+The web app, AI connectors, the Python SDK and CLI 0.2.7 use it. In end-to-end mode the search still runs
+on your device, because the server can't read the files.
+
 ## December 5, 2026: encrypted drives
 
 An empty drive can now be encrypted: post-quantum encryption, with AES-256 for your files and ML-KEM with
