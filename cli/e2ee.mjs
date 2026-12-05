@@ -146,20 +146,37 @@ export const sealLink = (c, target) => b64.enc(c.sealContent(te.encode(target)))
 
 // Turns every entry in a JSON answer (anything with a path) back into plaintext: paths, sizes, hashes,
 // chunk keys and inline bytes. `next`, `cursor` and `after` are position markers and stay as they came.
-export function decodeAnswer(c, v) {
-  if (Array.isArray(v)) { for (const x of v) decodeAnswer(c, x); return v; }
+// An entry in a list whose name this key can't decrypt (a re-key's copy in REKEY_DIR, or a file already
+// re-encrypted with a newer key) is left out of the list. prefix: paths start with it before the encrypted part.
+export const REKEY_DIR = "/.rssd-rekey";
+export function decodeAnswer(c, v, prefix = "") {
+  if (Array.isArray(v)) {
+    for (let i = v.length - 1; i >= 0; i--) {
+      const x = v[i];
+      if (x && typeof x === "object" && !Array.isArray(x) && "path" in x) {
+        try { decodeAnswer(c, x, prefix); } catch (e) { if (e.skip) v.splice(i, 1); else throw e; }
+      } else decodeAnswer(c, x, prefix);
+    }
+    return v;
+  }
   if (!v || typeof v !== "object") return v;
   const entry = "path" in v;
-  if (entry) decodeEntry(c, v);
+  if (entry) decodeEntry(c, v, prefix);
   if (Array.isArray(v.missing)) v.missing = v.missing.map((k) => (typeof k === "string" ? c.decChunkKey(k) : k));
   for (const [k, x] of Object.entries(v)) {
     if ((entry && (k === "chunks" || k === "data")) || k === "next" || k === "cursor" || k === "after") continue;
-    if (x && typeof x === "object") decodeAnswer(c, x);
+    if (x && typeof x === "object") decodeAnswer(c, x, prefix);
   }
   return v;
 }
-function decodeEntry(c, m) {
-  for (const k of ["path", "parent", "to"]) if (typeof m[k] === "string" && m[k]) m[k] = c.decPath(m[k]);
+const unprefix = (p, prefix) => (!prefix ? p : p === prefix ? "/" : p.startsWith(prefix + "/") ? p.slice(prefix.length) : null);
+function decodeEntry(c, m, prefix) {
+  for (const k of ["path", "parent", "to"]) {
+    if (typeof m[k] !== "string" || !m[k]) continue;
+    const p = unprefix(m[k], prefix);
+    try { if (p === null) throw new Error("outside"); m[k] = c.decPath(p); }
+    catch { const e = new Error(`can't decrypt the name ${m[k]}`); e.skip = true; throw e; }
+  }
   if (typeof m.hash === "string") m.hash = c.decHash(m.hash);
   let chunked = false;
   if (Array.isArray(m.chunks) && m.chunks.length) {
@@ -181,12 +198,11 @@ function decodeEntry(c, m) {
   }
 }
 // Encrypts the paths in a request's query.
-export function encodeQuery(c, q) {
+export function encodeQuery(c, q, prefix = "") {
   const o = { ...q };
-  for (const k of ["path", "to"]) if (typeof o[k] === "string" && o[k]) o[k] = c.encPath(o[k]);
+  for (const k of ["path", "to"]) if (typeof o[k] === "string" && o[k]) o[k] = prefix + (prefix && o[k] === "/" ? "" : c.encPath(o[k]));
   if (typeof o.target === "string" && o.target) o.target = sealLink(c, o.target);
   if (typeof o.k === "string" && o.k) o.k = c.encChunkKey(o.k);
-  if (o.kRaw) { o.k = o.kRaw; delete o.kRaw; } // a chunk key that is already in its encrypted form
   return o;
 }
 // The code a new device shows and the approving device types: 80 bits of the new key's fingerprint, so a

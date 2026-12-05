@@ -23,14 +23,16 @@ const r1 = await j("POST", "/api/auth/request", null, { email: `e2ee-cli-${rando
 const token = new URL(r1.testLink).searchParams.get("token");
 const v = await j("POST", "/api/auth/verify", null, { token }, { "x-test-key": tk });
 const key = (await j("POST", "/api/keys", v.session, { name: "Desktop: cli e2ee" })).key;
+const keyB = (await j("POST", "/api/keys", v.session, { name: "Desktop: laptop B" })).key;
 const drive = v.drive;
 
 const dev = (name) => ({ dir: mkdtempSync(join(tmpdir(), `rssd-${name}-`)) });
 const run = (d, args, input) => {
-  const r = spawnSync(process.execPath, [cli, ...args], { input, env: { ...process.env, REMOTESSD_URL: base, REMOTESSD_KEY: key, REMOTESSD_CONFIG_DIR: d.dir, REMOTESSD_E2EE_KEY_FILE: "" }, maxBuffer: 1 << 28 });
+  const r = spawnSync(process.execPath, [cli, ...args], { input, env: { ...process.env, REMOTESSD_URL: base, REMOTESSD_KEY: d.key || key, REMOTESSD_CONFIG_DIR: d.dir, REMOTESSD_E2EE_KEY_FILE: "" }, maxBuffer: 1 << 28 });
   return { code: r.status, out: r.stdout, err: r.stderr.toString() };
 };
-const A = dev("a"), B = dev("b"), C = dev("c");
+const A = dev("a"), B = { ...dev("b"), key: keyB }, C = dev("c");
+const X1 = { "x-e2ee": "1" };
 
 let r = run(A, ["e2ee", "init", "--label", "laptop A"]);
 const kit = (/\n {4}([A-Z2-7-]{60,})\n/.exec(r.out.toString()) || [])[1];
@@ -53,9 +55,10 @@ r = run(A, ["e2ee", "status", "--json"]);
 ok(JSON.parse(r.out).recipients.length === 2, "status lists this device and the recovery kit");
 
 // The server's view: names, contents and hashes are ciphertext.
-const raw = await j("GET", `/d/-/list?path=/&data=1`, key);
+ok((await j("GET", `/d/-/list?path=/&data=1`, key)).errno === "EE2EE", "a read without the key number is refused");
+const raw = await j("GET", `/d/-/list?path=/&data=1`, key, null, X1);
 ok(raw.entries.length === 1 && !/Taxes/.test(raw.entries[0].path), "the drive stores the folder name encrypted");
-const rawIn = await j("GET", `/d/-/list?path=${encodeURIComponent(raw.entries[0].path)}&data=1`, key);
+const rawIn = await j("GET", `/d/-/list?path=${encodeURIComponent(raw.entries[0].path)}&data=1`, key, null, X1);
 ok(rawIn.entries.every((e) => !/return|scan/.test(e.path) && !Buffer.from(e.data || "", "base64").includes("refund")), "names and inline bytes in the drive are encrypted");
 const scan = rawIn.entries.find((e) => e.chunks && e.chunks.length);
 let leaked = false;
@@ -82,6 +85,43 @@ ok(run(B, ["put", "/Taxes/from-b.txt", "-"], Buffer.from("written by B")).code =
 r = run(C, ["e2ee", "recover"], Buffer.from(kit.toLowerCase() + "\n"));
 ok(r.code === 0, "e2ee recover with the kit " + r.err.trim());
 ok(run(C, ["cat", "/Taxes/scan.bin"]).out.equals(big), "the recovered device reads the big file");
+
+// Search and clone run on this device.
+r = run(A, ["search", "refund"]);
+ok(r.code === 0 && /2026 return\.txt:1:tax return/.test(r.out), "search finds text inside a file " + r.err.trim());
+r = run(A, ["search", "--in", "name", "scan"]);
+ok(r.code === 0 && /\/Taxes\/scan\.bin/.test(r.out), "search finds a file by name");
+const repo = join(A.dir, "src-repo");
+const sh = (cmd) => spawnSync("bash", ["-c", cmd], { cwd: A.dir, encoding: "utf8" });
+sh(`git init -q ${repo} && cd ${repo} && printf 'echo hi\n' > run.sh && chmod +x run.sh && echo readme > README.md && ln -s README.md link && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm one`);
+r = run(A, ["clone", `file://${repo}`, "/code/demo"]);
+ok(r.code === 0 && /uploaded \d+ files encrypted/.test(r.out), "clone into an encrypted drive runs git here and uploads encrypted " + r.err.trim());
+ok(run(A, ["cat", "/code/demo/README.md"]).out.toString() === "readme\n", "the cloned file reads back");
+r = run(A, ["stat", "--json", "/code/demo/run.sh"]);
+ok(r.code === 0 && (JSON.parse(r.out).mode & 0o111) !== 0, "the executable bit is kept");
+ok(/link/.test(run(A, ["ls", "-l", "/code/demo"]).out), "the link is cloned");
+
+// A device without a key file gets a clear message, not ciphertext.
+r = run(dev("d"), ["ls", "/"]);
+ok(r.code === 5 && /e2ee link/.test(r.err), "a device without a key is told to link");
+
+// Removing B turns off its access key and re-keys the drive; A and C keep working.
+const names1 = raw.entries.map((e) => e.path).join();
+r = run(A, ["e2ee", "status"]);
+const bCode = (new RegExp("([0-9A-F-]{24})  laptop B").exec(r.out) || [])[1];
+r = run(A, ["e2ee", "remove", bCode]);
+ok(r.code === 0 && /turned off its access key/.test(r.out) && /Done: the drive uses key 2/.test(r.out), "remove B re-keys the drive " + r.err.trim().split("\n").slice(-2).join(" | "));
+r = run(B, ["cat", "/Taxes/2026 return.txt"]);
+ok(r.code === 5, "B is locked out after removal");
+ok(run(A, ["cat", "/Taxes/2026 return.txt"]).out.equals(small) && run(A, ["cat", "/Taxes/scan.bin"]).out.equals(big), "A reads every file after the re-key");
+ok(run(C, ["cat", "/Taxes/from-b.txt"]).out.toString() === "written by B", "C (recovered) reads after the re-key");
+ok(run(A, ["cat", "/code/demo/README.md"]).out.toString() === "readme\n" && (JSON.parse(run(A, ["stat", "--json", "/code/demo/run.sh"]).out).mode & 0o111) !== 0, "modes survive the re-key");
+const raw2 = await j("GET", `/d/-/list?path=/&data=1`, key, null, { "x-e2ee": "2" });
+ok(raw2.entries.length === 2 && !raw2.entries.some((e) => names1.includes(e.path)), "every name is encrypted with the new key");
+ok((await j("GET", `/d/-/list?path=/`, key, null, X1)).errno === "EE2EEKEY", "the old key number is refused");
+r = run(A, ["e2ee", "status", "--json"]);
+ok(JSON.parse(r.out).recipients.length === 3, "A, C and the recovery kit hold the new key");
+ok(run(A, ["put", "/after-rekey.txt", "-"], Buffer.from("new")).code === 0 && run(C, ["cat", "/after-rekey.txt"]).out.toString() === "new", "writes work after the re-key");
 
 // Hand off to the Go mount code.
 writeFileSync("/workspace/tmp-shots/rssd-e2ee/cross.json", JSON.stringify({ url: base, key, keyFile: join(A.dir, `e2ee-${drive}.json`), path: "/Taxes/scan.bin", sha: createHash("sha256").update(big).digest("hex"), size: big.length }));

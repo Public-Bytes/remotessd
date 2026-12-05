@@ -8,8 +8,9 @@ import { join, dirname, basename, resolve, delimiter } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { split } from "./cdc.mjs";
+import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
+import { encClient, localSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
 const VERSION = "0.2.5";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
@@ -65,6 +66,10 @@ Usage: remotessd <command> [options]
                                                 ML-KEM-768 with X25519 for every key exchange); prints the recovery kit
   e2ee link [--label L]                         ask for the drive key on a new device or agent; prints a code
   e2ee approve CODE                             on a device that has the key: give it to the device showing CODE
+  e2ee remove CODE|LABEL [--no-rekey]           remove a device or agent: turns off its access key, then re-encrypts
+                                                every file with a new drive key (see rekey)
+  e2ee rekey                                    re-encrypt the whole drive with a new drive key; other devices can
+                                                read but not write meanwhile; run it again to continue after a stop
   e2ee recover                                  get the drive key back on this device with the recovery kit (stdin)
   e2ee status [--json]                          show whether the drive is encrypted and which keys can open it
   mount [DIR] [--foreground]                    show the drive as a folder (Linux; default ~/remoteSSD). Installs
@@ -109,25 +114,21 @@ function client(cfg) {
   if (!cfg.url || !cfg.key) throw new Fail(EXIT.USAGE, "not logged in: run `remotessd login` or set REMOTESSD_KEY");
   // An end-to-end encrypted drive (docs/e2ee.md): its key is opened on this device from the envelope stored
   // for this device's key file, and every request and answer is translated (cli/e2ee.mjs).
+  // A device with a key file for the drive treats the drive as encrypted; one without sends plain requests,
+  // and an encrypted drive refuses them (EE2EE), so a plain drive costs no extra request.
   let cryptP = null;
   const crypt = () => (cryptP ||= (async () => {
-    const get = (fp) => fetch(`${cfg.url}/api/e2ee?fp=${fp}`, { headers: { authorization: `Bearer ${cfg.key}` } }).catch(() => null);
-    let r = await get("");
-    // No answer, an old server, or a refused key: the command's own request reports the problem.
-    if (!r || r.status === 404 || r.status === 401 || r.status === 403) return null;
-    let j = await (await check(r, "e2ee")).json();
-    if (!j.enabled) return null;
     const drive = await chunkPrefix(), f = e2eeFile(drive);
-    const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
-    if (dev) j = await (await check(await get(dev.fp), "e2ee")).json();
-    if (!dev) throw new Fail(EXIT.AUTH, "this drive is end-to-end encrypted and this device has no key for it: run `remotessd e2ee link`, or `remotessd e2ee recover` with the recovery kit");
+    if (!existsSync(f)) return null;
+    const dev = E2.parseKeyFile(readFileSync(f, "utf8"));
+    const j = await api("GET", `/api/e2ee?fp=${dev.fp}`);
+    if (!j.enabled) throw new Fail(EXIT.ERROR, `this device has a key file for the drive (${f}), but the drive isn't end-to-end encrypted`);
     if (!j.envelope) throw new Fail(EXIT.AUTH, `this device isn't approved for the drive yet: on a device that has the key, run \`remotessd e2ee approve ${E2.linkCode(dev.fp)}\``);
     const dk = E2.openEnvelope(dev, j.envelope, drive);
-    return { c: E2.driveCrypt(dk), dk, drive, dev, recipients: j.recipients };
+    return { c: E2.driveCrypt(dk), dk, drive, dev, epoch: j.epoch, recipients: j.recipients, rekey: j.rekey };
   })());
-  const call = async (op, q = {}, init = {}) => {
-    const cr = await crypt();
-    if (cr) { q = E2.encodeQuery(cr.c, q); init = { ...init, headers: { ...(init.headers || {}), "x-e2ee": "1" } }; }
+  // A drive request without translation.
+  const raw = async (op, q = {}, init = {}) => {
     const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)]));
     let r;
     for (let attempt = 0; ; attempt++) {
@@ -142,12 +143,27 @@ function client(cfg) {
       return r;
     }
   };
+  // A drive request, translated on an encrypted drive. When the drive key changed (a re-key finished), the
+  // new envelope is fetched and the request is sent again.
+  const call = async (op, q = {}, init = {}) => {
+    for (let tries = 0; ; tries++) {
+      const cr = await crypt();
+      let qq = q, ii = init;
+      if (cr) { qq = E2.encodeQuery(cr.c, q); ii = { ...init, headers: { ...(init.headers || {}), "x-e2ee": String(cr.epoch) } }; }
+      const r = await raw(op, qq, ii);
+      if (cr && r.status === 409 && tries === 0 && (await r.clone().json().catch(() => ({}))).errno === "EE2EEKEY") { cryptP = null; continue; }
+      return r;
+    }
+  };
   const check = async (r, what) => {
     if (r.ok) return r;
     let b = {};
     const t = await r.text();
     try { b = JSON.parse(t); } catch { b = { error: t.slice(0, 200) }; }
     const e = b.errno || "";
+    if (e === "EE2EE" && r.status === 403) throw new Fail(EXIT.AUTH, "this drive is end-to-end encrypted and this device has no key for it: run `remotessd e2ee link` (then approve it on a device that has the key), or `remotessd e2ee recover` with the recovery kit");
+    if (e === "EE2EE") throw new Fail(EXIT.ERROR, `${what}: ${b.error}`);
+    if (r.status === 423) throw new Fail(EXIT.CONFLICT, `${what}: ${b.error || "the drive is locked"}`);
     if (r.status === 401 || r.status === 403) throw new Fail(EXIT.AUTH, "key refused");
     if (r.status === 429) throw new Fail(EXIT.QUOTA, "request limit reached");
     if (r.status === 404) throw new Fail(EXIT.NOTFOUND, `${what}: not found`);
@@ -173,7 +189,9 @@ function client(cfg) {
     catch (e) { throw new Fail(EXIT.NETWORK, `network error: ${e.cause?.code || e.message}`); }
     return (await check(r, path)).json();
   };
-  return { call, check, json, chunkPrefix, crypt, api };
+  // What cli/e2ee-client.mjs needs for re-keys and local search.
+  const io = { fetch: raw, api, cut, log: (t) => process.stderr.write(t + "\n") };
+  return { call, raw, check, json, chunkPrefix, crypt, api, io };
 }
 
 async function pool(n, total, fn) {
@@ -210,10 +228,10 @@ async function readStdin() { const parts = []; for await (const c of process.std
 // into content-defined chunks (cdc.mjs, the same cuts as the mount); one commit lists them as [key, size],
 // the drive answers with the ones it lacks, only those go up (PAR at a time), and a second commit finishes.
 // ifVersion makes it a safe write.
-async function upload(c, path, src, ifVersion) {
-  const q = { path, ifVersion };
+async function upload(c, path, src, ifVersion, mode) {
+  const q = { path, ifVersion, mode };
   const cr = await c.crypt();
-  if (cr) return uploadE2EE(c, cr.c, q, src);
+  if (cr) return uploadE2EE(c, cr, q, src);
   if (Buffer.isBuffer(src) && src.length <= SMALL) return c.json("write", q, { method: "POST", body: src });
   const size = Buffer.isBuffer(src) ? src.length : statSync(src).size;
   if (size <= SMALL) return c.json("write", q, { method: "POST", body: readFileSync(src) });
@@ -238,28 +256,19 @@ async function upload(c, path, src, ifVersion) {
   } finally { await fh?.close(); }
 }
 
-// Upload to an end-to-end encrypted drive: a small file is sealed whole (with the encrypted form of its
-// hash); a bigger one is cut into the same content-defined chunks, each sealed and named by the encrypted
-// form of its plaintext hash, so unchanged chunks are still not uploaded again.
-async function uploadE2EE(c, k, q, src) {
-  const data = Buffer.isBuffer(src) ? src : readFileSync(src);
-  const hash = (b) => createHash("sha256").update(b).digest("hex");
-  if (data.length <= INLINE) return c.json("write", { ...q, hash: k.encHash(hash(data)) }, { method: "POST", body: k.sealContent(data) });
-  const prefix = await c.chunkPrefix(), byKey = new Map();
-  const pieces = await split(async (off, len) => data.subarray(off, off + len), data.length, k.gear);
-  const chunks = pieces.map((p) => { const key = k.encChunkKey(`${prefix}/c/${p.hash}`); byKey.set(key, p); return [key, p.len + E2.OVERHEAD]; });
-  const size = chunks.reduce((t, x) => t + x[1], 0);
-  // Chunk keys are already encrypted here; the commit is sent with call() so only the path is translated.
-  const commit = async () => { const r = await c.check(await c.call("commit", q, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ size, chunks }) }), q.path); return E2.decodeAnswer(k, await r.json()); };
-  let missing;
-  try { return await commit(); } catch (e) { if (e.errno !== "EMISSING") throw e; missing = e.missing; }
-  await pool(PAR, missing.length, async (i) => {
-    const p = byKey.get(missing[i]);
-    if (!p) throw new Fail(EXIT.ERROR, "the drive asked for an unknown chunk");
-    // k is already the encrypted chunk key; it goes in the query as is (encodeQuery would encrypt it again).
-    await c.check(await c.call("chunk", { kRaw: missing[i] }, { method: "PUT", body: k.sealContent(data.subarray(p.off, p.off + p.len)) }), q.path);
-  });
-  return commit();
+// Upload to an end-to-end encrypted drive (cli/e2ee-client.mjs): a small file is sealed whole; a bigger one
+// is cut with the drive's own chunking table, read from the file again only for the chunks the drive lacks.
+async function uploadE2EE(c, cr, q, src) {
+  const cl = encClient(c.io, cr, { drive: cr.drive });
+  if (Buffer.isBuffer(src)) return cl.write(q.path, src, q);
+  const size = statSync(src).size;
+  if (size <= INLINE) return cl.write(q.path, readFileSync(src), q);
+  const fh = await open(src, "r");
+  try {
+    const read = async (off, len) => { const b = Buffer.alloc(len); await fh.read(b, 0, len, off); return b; };
+    const list = await split(read, size, cr.c.gear);
+    return await cl.commitList(q, list, (p) => read(p.off, p.len));
+  } finally { await fh.close(); }
 }
 
 // Downloads PATH to a local file (or stdout with "-"). Big files come down as 4 MB ranges, PAR at a
@@ -269,10 +278,24 @@ async function download(c, path, dest, sel = {}, st = null) {
   const cr = await c.crypt();
   if (cr) {
     if (sel.version || sel.vid) throw new Fail(EXIT.USAGE, "reading an old version of an encrypted file: revert to it first (remotessd revert)");
-    const { st: s, data } = await readE2EE(c, cr.c, path);
+    // Chunk by chunk, in order, so a big file never has to fit in memory.
+    const cl = encClient(c.io, cr, { drive: cr.drive });
+    const s = await c.json("stat", { path });
     if (s.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
-    if (dest === "-") out(data);
-    else { const tmp = join(dirname(dest), `.${basename(dest)}.remotessd-${randomBytes(8).toString("hex")}`); writeFileSync(tmp, data, { flag: "wx" }); renameSync(tmp, dest); }
+    const tmp = dest === "-" ? null : join(dirname(dest), `.${basename(dest)}.remotessd-${randomBytes(8).toString("hex")}`);
+    const fh = tmp ? await open(tmp, "wx") : null;
+    const put = async (b) => { if (fh) await fh.write(b); else await new Promise((res) => (process.stdout.write(b) ? res() : process.stdout.once("drain", res))); };
+    try {
+      if (!s.chunks || !s.chunks.length) await put(Buffer.from(await cl.read(path, s)));
+      else {
+        let ahead = [];
+        for (let i = 0; i < s.chunks.length; i++) {
+          while (ahead.length < PAR && i + ahead.length < s.chunks.length) ahead.push(cl.readChunk(s.chunks[i + ahead.length][0]));
+          await put(Buffer.from(await ahead.shift()));
+        }
+      }
+      if (fh) { await fh.close(); renameSync(tmp, dest); }
+    } catch (e) { if (fh) { await fh.close().catch(() => {}); try { unlinkSync(tmp); } catch {} } throw e; }
     return s;
   }
   st ||= await c.json("stat", { path });
@@ -301,24 +324,12 @@ async function download(c, path, dest, sel = {}, st = null) {
   return st;
 }
 
-// Reads a whole file of an end-to-end encrypted drive: inline bytes, or each chunk (fetched PAR at a time)
-// opened on this device. GCM checks every piece, so a changed or swapped byte fails the read.
-async function readE2EE(c, k, path) {
+// Reads a whole file of an end-to-end encrypted drive, opened and checked on this device.
+async function readE2EE(c, cr, path) {
+  const cl = encClient(c.io, cr, { drive: cr.drive });
   const st = await c.json("stat", { path });
   if (st.kind === "d") return { st, data: Buffer.alloc(0) };
-  if (!st.chunks || !st.chunks.length) {
-    const r = await c.check(await c.call("read", { path, inlineOnly: 1 }), path);
-    const raw = new Uint8Array(await r.arrayBuffer());
-    return { st, data: Buffer.from(st.kind === "l" ? E2.openLink(k, raw) : k.openContent(raw)) };
-  }
-  const parts = new Array(st.chunks.length);
-  await pool(PAR, st.chunks.length, async (i) => {
-    const r = await c.check(await c.call("chunk", { k: st.chunks[i][0] }), path);
-    parts[i] = k.openContent(new Uint8Array(await r.arrayBuffer()));
-  });
-  const data = Buffer.concat(parts);
-  if (data.length !== st.size) throw new Fail(EXIT.CONFLICT, `${path}: changed while reading; try again`);
-  return { st, data };
+  return { st, data: Buffer.from(await cl.read(path, st)) };
 }
 
 // ---------- commands ----------
@@ -330,6 +341,7 @@ const cmds = {
     const name = (url.replace(/\/+$/, "").split("/").pop() || "repo").replace(/\.git$/, "");
     const body = { url, path: rpath(pos[1] || "/" + name), ref: opts.ref, depth: opts.depth != null ? Number(opts.depth) : undefined };
     if (opts["token-stdin"]) body.token = (await readStdin()).toString().trim();
+    if (await c.crypt()) return cloneLocal(c, body, opts);
     let j = await c.json("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, body.path);
     const t0 = Date.now();
     if (!opts["no-wait"]) {
@@ -400,10 +412,10 @@ const cmds = {
     const cr = await c.crypt();
     if (cr) {
       if (opts.version || opts.vid) throw new Fail(EXIT.USAGE, "reading an old version of an encrypted file: revert to it first (remotessd revert)");
-      const { st, data } = await readE2EE(c, cr.c, path);
+      if (!opts.range) { const st = await download(c, path, "-"); if (opts.v) process.stderr.write(`version ${st.version}\n`); return; }
+      const { st, data } = await readE2EE(c, cr, path);
       if (st.kind === "d") throw new Fail(EXIT.ERROR, `${path}: is a folder`);
       if (opts.v) process.stderr.write(`version ${st.version}\n`);
-      if (!opts.range) return out(data);
       if (!/^\d*-\d*$/.test(opts.range)) throw new Fail(EXIT.USAGE, "--range is A-B, A- or -N (bytes, B included)");
       const [a, b] = opts.range.split("-");
       const from = a === "" ? Math.max(0, data.length - Number(b)) : Number(a), to = a === "" || b === "" ? data.length : Number(b) + 1;
@@ -494,10 +506,14 @@ const cmds = {
     }
   },
   async search(argv, c) {
-    const { opts, pos } = parseArgs(argv, { path: "value", in: "value", regex: "bool", cursor: "value", limit: "value", json: "bool" });
+    const { opts, pos } = parseArgs(argv, { path: "value", in: "value", regex: "bool", cursor: "value", limit: "value", json: "bool", deep: "bool" });
     need(pos, 1, "search [--regex] [--cursor CURSOR] [--path DIR] [--in name|content] [--limit N] QUERY");
     if (opts.in && !["name", "content", "both"].includes(opts.in)) throw new Fail(EXIT.USAGE, "--in is name, content or both");
-    const b = await c.json("search", { q: pos.join(" "), path: rpath(opts.path), cursor: opts.cursor, regex: opts.regex ? "1" : undefined, in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
+    const cr = await c.crypt();
+    // The server can't read an encrypted drive, so the search runs here: names, and the content of small
+    // files (every file with --deep, which downloads them).
+    const b = cr ? await localSearch(encClient(c.io, cr, { drive: cr.drive }), pos.join(" "), { path: rpath(opts.path), regex: !!opts.regex, inWhat: opts.in === "both" ? undefined : opts.in, deep: !!opts.deep, limit: opts.limit ? Number(opts.limit) : 100 })
+      : await c.json("search", { q: pos.join(" "), path: rpath(opts.path), cursor: opts.cursor, regex: opts.regex ? "1" : undefined, in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
     if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
     for (const x of b.results) {
       if (x.match === "name") out(`${x.path}${x.kind === "d" ? "/" : ""}\n`);
@@ -592,7 +608,10 @@ const cmds = {
       ws.onmessage = (m) => {
         if (m.data === "pong") return;
         const ev = JSON.parse(m.data);
-        if (cr) { for (const k of ["path", "to"]) if (ev[k]) try { ev[k] = cr.c.decPath(ev[k]); } catch {} }
+        if (cr) {
+          if (String(ev.path || "").startsWith(E2.REKEY_DIR)) return; // a re-key's copy in progress
+          for (const k of ["path", "to"]) if (ev[k]) try { ev[k] = cr.c.decPath(ev[k]); } catch {}
+        }
         out(opts.json ? JSON.stringify(ev) + "\n" : `${new Date(ev.t).toISOString()} ${ev.type} ${ev.path}${ev.to ? " -> " + ev.to : ""}${ev.version ? " v" + ev.version : ""}\n`);
       };
       ws.onerror = () => { clearInterval(ping); rej(new Fail(EXIT.NETWORK, "change feed connection failed")); };
@@ -601,12 +620,50 @@ const cmds = {
   },
 };
 
+// The server can't clone into an encrypted drive, so git clones on this device into a temporary folder
+// and every file goes up encrypted, with its mode and links kept; the temporary folder is then deleted.
+async function cloneLocal(c, body, opts) {
+  const { mkdtempSync, readdirSync, lstatSync, readlinkSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const tmp = mkdtempSync(join(tmpdir(), "remotessd-clone-"));
+  try {
+    let url = body.url;
+    if (body.token) { const u = new URL(url); u.username = "x-access-token"; u.password = body.token; url = u.toString(); }
+    const args = ["clone", "--quiet", ...(body.depth === 0 ? [] : ["--depth", String(body.depth ?? 1)]), ...(body.ref ? ["--branch", body.ref] : []), url, join(tmp, "repo")];
+    const g = spawnSync("git", args, { stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    if (g.error) throw new Fail(EXIT.ERROR, "clone into an encrypted drive needs git on this computer");
+    if (g.status !== 0) throw new Fail(EXIT.ERROR, `git clone failed: ${(g.stderr || "").toString().replaceAll(body.token || "\0", "***").trim()}`);
+    const t0 = Date.now(), dirs = [], files = [];
+    const walk = (local, remote) => {
+      for (const n of readdirSync(local)) {
+        const lp = join(local, n), rp = `${remote}/${n}`, s = lstatSync(lp);
+        if (s.isDirectory()) { dirs.push(rp); walk(lp, rp); } else files.push({ lp, rp, s });
+      }
+    };
+    const parts = body.path.split("/").filter(Boolean);
+    for (let i = 1; i <= parts.length; i++) dirs.push("/" + parts.slice(0, i).join("/")); // the folder and its parents
+    walk(join(tmp, "repo"), body.path);
+    for (const d of dirs) { try { await c.json("mkdir", { path: d }, { method: "POST" }); } catch (e) { if (e.errno !== "EEXIST" && e.code !== EXIT.CONFLICT) throw e; } }
+    let done = 0;
+    await pool(PAR, files.length, async (i) => {
+      const f = files[i];
+      if (f.s.isSymbolicLink()) await c.json("symlink", { path: f.rp, target: readlinkSync(f.lp) }, { method: "POST" });
+      else if (f.s.isFile()) await upload(c, f.rp, f.lp, undefined, f.s.mode & 0o777);
+      if (process.stderr.isTTY) process.stderr.write(`\r\x1b[K${++done}/${files.length} files`);
+    });
+    if (process.stderr.isTTY) process.stderr.write("\r\x1b[K");
+    const j = { state: "done", path: body.path, files: files.length, ms: Date.now() - t0, local: true };
+    if (opts.json) out(JSON.stringify(j, null, 2) + "\n");
+    else out(`cloned ${body.url} into ${body.path} on this computer and uploaded ${files.length} files encrypted in ${(j.ms / 1000).toFixed(1)}s\n`);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
 // ---------- end-to-end encryption ----------
 const writeKeyFile = (f, seed) => { mkdirSync(dirname(f), { recursive: true, mode: 0o700 }); writeFileSync(f, E2.keyFileText(seed), { mode: 0o600, flag: "wx" }); chmodSync(f, 0o600); };
 const hostLabel = () => `${process.env.USER || "user"} on ${process.env.HOSTNAME || (spawnSync("hostname").stdout || "").toString().trim() || "this computer"}`;
 cmds.e2ee = async function (argv, c) {
-  const { opts, pos } = parseArgs(argv, { label: "value", json: "bool", "recovery-stdin": "bool" });
-  const sub = pos[0];
+  const { opts, pos } = parseArgs(argv, { label: "value", json: "bool", "recovery-stdin": "bool", "no-rekey": "bool" });
+  let sub = pos[0];
   const drive = await c.chunkPrefix(), f = e2eeFile(drive);
   const label = opts.label || hostLabel();
   if (sub === "init") {
@@ -614,8 +671,8 @@ cmds.e2ee = async function (argv, c) {
     const seed = E2.newSeed(), rseed = E2.newSeed(), dk = E2.newDriveKey();
     const dev = E2.keyFromSeed(seed), rec = E2.keyFromSeed(rseed);
     await c.api("POST", "/api/e2ee/enable", { envelopes: [
-      { fp: dev.fp, label, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
-      { fp: rec.fp, label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }] });
+      { fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
+      { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }] });
     writeKeyFile(f, seed);
     out(`This drive is now end-to-end encrypted (AES-256 for files, ML-KEM-768 with X25519 for key exchange).\n` +
       `This device's key: ${f}\n\nRecovery kit (write it down and keep it offline; it is the only way back in if every device is lost):\n\n    ${E2.recoveryText(rseed)}\n\n` +
@@ -641,7 +698,7 @@ cmds.e2ee = async function (argv, c) {
     const m = requests.filter((r) => { const pk = E2.b64.dec(r.pk); return E2.fingerprint(pk) === r.fp && r.fp.toUpperCase().startsWith(want) && want.length >= 20; });
     if (m.length !== 1) throw new Fail(EXIT.NOTFOUND, "no request matches that code (check it on the new device, or ask it to run `remotessd e2ee link` again)");
     const pk = E2.b64.dec(m[0].pk);
-    await c.api("PUT", "/api/e2ee/envelopes", { fp: m[0].fp, label: m[0].label || "device", envelope: E2.sealEnvelope(cr.dk, pk, cr.drive) });
+    await c.api("PUT", "/api/e2ee/envelopes", { fp: m[0].fp, pk: m[0].pk, label: m[0].label || "device", envelope: E2.sealEnvelope(cr.dk, pk, cr.drive) });
     out(`Approved "${m[0].label || m[0].fp}". It can open the drive now.\n`);
     return;
   }
@@ -653,21 +710,44 @@ cmds.e2ee = async function (argv, c) {
     if (!st.envelope) throw new Fail(EXIT.AUTH, "that recovery kit doesn't belong to this drive");
     const dk = E2.openEnvelope(rec, st.envelope, drive);
     const seed = E2.newSeed(), dev = E2.keyFromSeed(seed);
-    await c.api("PUT", "/api/e2ee/envelopes", { fp: dev.fp, label, envelope: E2.sealEnvelope(dk, dev.pk, drive) });
+    await c.api("PUT", "/api/e2ee/envelopes", { fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) });
     writeKeyFile(f, seed);
     out(`This device has the drive key again (${f}).\n`);
     return;
+  }
+  if (sub === "remove") {
+    need(pos, 2, "e2ee remove CODE|LABEL [--no-rekey]");
+    const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
+    if (!dev) throw new Fail(EXIT.AUTH, "this device has no key for the drive");
+    const st = await c.api("GET", `/api/e2ee?fp=${dev.fp}`);
+    const want = pos.slice(1).join(" "), hexWant = want.toUpperCase().replace(/[^0-9A-F]/g, "");
+    const m = (st.recipients || []).filter((r) => r.label === want || (hexWant.length >= 8 && r.fp.toUpperCase().startsWith(hexWant)));
+    if (m.length !== 1) throw new Fail(EXIT.NOTFOUND, m.length ? "that matches more than one key; give more of its code" : "no key matches; see remotessd e2ee status");
+    if (m[0].fp === dev.fp) throw new Fail(EXIT.USAGE, "that is this device; remove it from another device");
+    const r = await c.api("DELETE", `/api/e2ee/envelopes/${m[0].fp}`);
+    out(`Removed "${m[0].label || m[0].fp}"${r.revoked ? " and turned off its access key" : ""}.\n`);
+    if (opts["no-rekey"]) return out("The drive key is unchanged: run `remotessd e2ee rekey` so that key can't read anything it gets hold of later.\n");
+    sub = "rekey";
+  }
+  if (sub === "rekey") {
+    const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
+    if (!dev) throw new Fail(EXIT.AUTH, "this device has no key for the drive");
+    out("Re-encrypting every file with a new drive key. Other devices can read but not write until this finishes; if it stops, run `remotessd e2ee rekey` again to continue.\n");
+    const fin = await rekeyDrive(c.io, { dev, drive, log: (t) => process.stderr.write(t + "\n") });
+    return out(`Done: the drive uses key ${fin.epoch}, and ${fin.recipients.length} keys can open it.\n`);
   }
   if (sub === "status" || !sub) {
     const dev = existsSync(f) ? E2.parseKeyFile(readFileSync(f, "utf8")) : null;
     const st = await c.api("GET", `/api/e2ee?fp=${dev ? dev.fp : ""}`);
     if (opts.json) return out(JSON.stringify({ enabled: st.enabled, thisDevice: dev ? { fp: dev.fp, approved: !!st.envelope } : null, recipients: st.recipients }, null, 2) + "\n");
     if (!st.enabled) return out("This drive isn't end-to-end encrypted.\n");
-    out(`End-to-end encrypted. This device: ${!dev ? "no key (run remotessd e2ee link)" : st.envelope ? "approved" : "waiting for approval"}\nKeys that can open the drive:\n`);
-    for (const r of st.recipients || []) out(`  ${r.fp.slice(0, 20)}  ${r.label || ""}\n`);
+    out(`End-to-end encrypted (key ${st.epoch}). This device: ${!dev ? "no key (run remotessd e2ee link)" : st.envelope ? "approved" : "waiting for approval"}\n`);
+    if (st.rekey) out(`A re-key to key ${st.rekey.epoch} is running (${st.rekey.phase}); writes wait until it finishes. Continue it with remotessd e2ee rekey.\n`);
+    out("Keys that can open the drive (remove one with remotessd e2ee remove CODE):\n");
+    for (const r of st.recipients || []) out(`  ${E2.linkCode(r.fp)}  ${r.label || ""}${dev && r.fp === dev.fp ? "  (this device)" : ""}\n`);
     return;
   }
-  throw new Fail(EXIT.USAGE, "usage: remotessd e2ee init | link | approve CODE | recover | status");
+  throw new Fail(EXIT.USAGE, "usage: remotessd e2ee init | link | approve CODE | remove CODE | rekey | recover | status");
 };
 
 async function rmTree(c, dir) {
