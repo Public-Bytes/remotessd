@@ -43,6 +43,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
   const [err, setErr] = useState<string | null>(qs.get("error"));
   const [via, setVia] = useState<string | null>(null); // "Google" or "GitHub" while waiting for the browser's code
   const [providers, setProviders] = useState<{ google: string | null; github: string | null }>({ google: null, github: null });
+  const hasProviders = !!(providers.google || providers.github);
   const [challenge, setChallenge] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -85,27 +86,29 @@ export function SignIn({ onSignedIn }: { onSignedIn: (to?: string) => void }) {
 
   return (
     <div className="auth">
-      <div className="card">
+      <div className="card bare">
         <div className="logo"><Logo height={30} /></div>
         {step === "email" && (
           <form className="stack" onSubmit={send}>
             {deleted && <div className="notice ok" role="status" data-testid="account-deleted">Your account was deleted. Your files are being erased now.</div>}
-            <div className="stack" style={{ gap: 6 }}>
-              <h1 style={{ fontSize: 20 }}>Sign in or create an account</h1>
-              <p className="muted small">We'll email you a six-digit code. No password needed.</p>
-            </div>
+            {hasProviders && (
+              <div className="stack" style={{ gap: 10 }}>
+                {([["github", "GitHub", true], ["google", "Google", false]] as const).map(([k, name, dark]) => providers[k] && (IN_APP
+                  ? <button key={k} type="button" className={dark ? "primary" : ""} data-testid={k + "-signin"} onClick={() => {
+                      const c = randomChallenge();
+                      window.open(`${providers[k]}?app=${c}`, "_blank");
+                      setChallenge(c); setCode(""); setErr(null); setVia(name); setStep("sent");
+                    }}>{MARKS[k]}Continue with {name}</button>
+                  : <a key={k} className={dark ? "btn primary" : "btn"} href={providers[k]!} data-testid={k + "-signin"}>{MARKS[k]}Continue with {name}</a>))}
+              </div>
+            )}
+            {hasProviders && <div className="or" aria-hidden>or</div>}
             <label className="field">Email
-              <input type="email" required autoFocus autoComplete="email" inputMode="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+              <input type="email" required autoComplete="email" inputMode="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             </label>
             {err && <div className="notice err" role="alert">{err}</div>}
-            <button className="primary" disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in code"}</button>
-            {([["google", "Google"], ["github", "GitHub"]] as const).map(([k, name]) => providers[k] && (IN_APP
-              ? <button key={k} type="button" data-testid={k + "-signin"} onClick={() => {
-                  const c = randomChallenge();
-                  window.open(`${providers[k]}?app=${c}`, "_blank");
-                  setChallenge(c); setCode(""); setErr(null); setVia(name); setStep("sent");
-                }}>{MARKS[k]}Continue with {name}</button>
-              : <a key={k} className="btn" href={providers[k]!} data-testid={k + "-signin"}>{MARKS[k]}Continue with {name}</a>))}
+            <button className={hasProviders ? "" : "primary"} disabled={busy || !email.trim()} type="submit">{busy ? "Sending…" : "Email me a sign-in code"}</button>
+            <p className="tiny" style={{ textAlign: "center" }}>No password needed. Signing in creates your account if you don't have one.</p>
           </form>
         )}
         {!token && <div ref={ts.el} className={ts.shown ? "turnstile shown" : "turnstile"} data-testid="turnstile" />}

@@ -96,6 +96,11 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .auth .card { width: 100%; max-width: 420px; padding: 32px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 18px; }
 .auth .logo { display: flex; justify-content: center; padding-bottom: 6px; }
 @media (max-width: 480px) { .auth .card { padding: 24px 20px; } }
+/* Sign-in: no card around the form, a narrow column, and an "or" rule between provider buttons and email. */
+.auth .card.bare { background: transparent; border: 0; box-shadow: none; max-width: 340px; padding: 0; }
+.auth .card.bare .logo { padding-bottom: 14px; }
+.auth .or { display: flex; align-items: center; gap: 12px; color: var(--ink-3); font-size: 13px; }
+.auth .or::before, .auth .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
 /* files */
 .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; font-size: 14px; }
