@@ -58,7 +58,7 @@ const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
 const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
-  "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del"]);
+  "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
@@ -156,7 +156,8 @@ export class AccountDrive extends BaseDrive {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT,
       scope TEXT, ro INTEGER NOT NULL DEFAULT 0, expires INTEGER, revoked INTEGER, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS acct(k TEXT PRIMARY KEY, v TEXT);
-      CREATE TABLE IF NOT EXISTS e2ee(fp TEXT PRIMARY KEY, label TEXT, env TEXT NOT NULL, created INTEGER NOT NULL, by TEXT);`);
+      CREATE TABLE IF NOT EXISTS e2ee(fp TEXT PRIMARY KEY, label TEXT, env TEXT NOT NULL, created INTEGER NOT NULL, by TEXT);
+      CREATE TABLE IF NOT EXISTS e2ee_req(fp TEXT PRIMARY KEY, pk TEXT NOT NULL, label TEXT, created INTEGER NOT NULL, by TEXT);`);
     // Drives created before team members existed have no member column.
     if (!this.sql.exec("PRAGMA table_info(keys)").toArray().some((c) => c.name === "member")) this.sql.exec("ALTER TABLE keys ADD COLUMN member TEXT");
     this.load();
@@ -706,6 +707,22 @@ export class AccountDrive extends BaseDrive {
   e2eeOp(name, a, k) {
     const FP = /^[0-9a-f]{32}$/;
     const list = () => this.sql.exec("SELECT fp,label,created,by FROM e2ee ORDER BY created").toArray();
+    // A new device or agent asks for the drive key by posting its public key; a device that has the key
+    // approves it by a code the requester shows (from its key's fingerprint), so the drive can't swap keys.
+    const REQ_TTL = 86400_000;
+    if (name === "e2ee_request") {
+      if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't end-to-end encrypted");
+      let pk;
+      try { pk = Uint8Array.from(atob(String(a.pk || "").replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)); } catch { pk = null; }
+      if (!pk || pk.length !== 1216) return err(400, "EINVAL", "pk must be an X-Wing public key (1216 bytes, base64url)");
+      const fp = String(a.fp || "");
+      if (!FP.test(fp)) return err(400, "EINVAL", "need fp (32 hex)");
+      this.sql.exec("DELETE FROM e2ee_req WHERE created<?", Date.now() - REQ_TTL);
+      if (this.sql.exec("SELECT COUNT(*) AS n FROM e2ee_req").toArray()[0].n >= 50) return err(429, "ERATE", "too many open requests on this drive; approve or wait a day");
+      this.sql.exec("INSERT INTO e2ee_req(fp,pk,label,created,by) VALUES(?,?,?,?,?) ON CONFLICT(fp) DO UPDATE SET pk=excluded.pk, label=excluded.label, created=excluded.created",
+        fp, String(a.pk), String(a.label || "").slice(0, 100) || null, Date.now(), k.id || null);
+      return { status: 200, fp, expires: Date.now() + REQ_TTL };
+    }
     if (name === "e2ee_get") {
       const fp = String(a.fp || "");
       const row = FP.test(fp) ? this.sql.exec("SELECT env FROM e2ee WHERE fp=?", fp).toArray()[0] : null;
@@ -716,6 +733,8 @@ export class AccountDrive extends BaseDrive {
     const put = (fp, label, env) => this.sql.exec("INSERT INTO e2ee(fp,label,env,created,by) VALUES(?,?,?,?,?) ON CONFLICT(fp) DO UPDATE SET label=excluded.label, env=excluded.env",
       fp, String(label || "").slice(0, 100) || null, JSON.stringify(env), Date.now(), k.id || null);
     switch (name) {
+      case "e2ee_requests":
+        return { status: 200, requests: this.sql.exec("SELECT fp,pk,label,created FROM e2ee_req WHERE created>? ORDER BY created", Date.now() - REQ_TTL).toArray() };
       case "e2ee_enable": { // an empty drive becomes encrypted, with its first envelopes (this device and the recovery kit)
         if (this.isE2EE()) return err(409, "EEXIST", "this drive is already end-to-end encrypted");
         if (this.sql.exec("SELECT 1 FROM files WHERE path != '/' LIMIT 1").toArray().length) return err(409, "ENOTEMPTY", "only an empty drive can be made end-to-end encrypted");
@@ -730,6 +749,7 @@ export class AccountDrive extends BaseDrive {
         if (!FP.test(String(a.fp)) || !envOk(a.envelope)) return err(400, "EINVAL", "need fp (32 hex) and an envelope");
         if (this.sql.exec("SELECT COUNT(*) AS n FROM e2ee").toArray()[0].n >= 1000) return err(400, "EINVAL", "too many envelopes; remove some first");
         put(a.fp, a.label, a.envelope);
+        this.sql.exec("DELETE FROM e2ee_req WHERE fp=?", a.fp);
         return { status: 200, recipients: list() };
       }
       case "e2ee_del": {

@@ -176,4 +176,20 @@ ok(r.status === 200 && !r.merged && r.overwrote > 0, "an encrypted drive never m
 r = await raw("GET", "/d/-/versions?path=/enc/t.txt", { key: A });
 ok(r.versions && r.versions.length >= 2, "the replaced save stays in the file's history");
 
+// linking a device or agent: it posts its public key, a whole-drive key lists requests and answers with an envelope
+const pk = Buffer.alloc(1216, 5).toString("base64url"), fpq = "4".repeat(32);
+r = await call("POST", "/api/e2ee/requests", { key: F, body: { fp: fpq, pk: "short", label: "agent" } });
+ok(r.status === 400, "a request needs a full X-Wing public key");
+r = await call("POST", "/api/e2ee/requests", { key: F, body: { fp: fpq, pk, label: "folder agent" } });
+ok(r.status === 200, "any key of the drive, even one limited to a folder, can ask for the drive key");
+r = await call("GET", "/api/e2ee/requests", { key: F });
+ok(r.status === 403, "a folder key can't list requests");
+r = await call("GET", "/api/e2ee/requests", { key: A });
+ok(r.status === 200 && r.requests.length === 1 && r.requests[0].pk === pk && r.requests[0].label === "folder agent", "a whole-drive key lists the request with its public key");
+await call("PUT", "/api/e2ee/envelopes", { key: A, body: { fp: fpq, label: "folder agent", envelope: env1 } });
+r = await call("GET", "/api/e2ee/requests", { key: A });
+ok(r.requests.length === 0, "answering with an envelope closes the request");
+r = await call("POST", "/api/e2ee/requests", { key: P, body: { fp: fpq, pk } });
+ok(r.status === 400, "a plain drive takes no requests");
+
 if (fails) { print(fails + " failed"); process.exit(1); }

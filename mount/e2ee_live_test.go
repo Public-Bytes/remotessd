@@ -243,3 +243,44 @@ func TestE2EELive(t *testing.T) {
 
 // cryptKeyForTest returns the drive key the test made (the API keeps only derived keys).
 func (a *API) cryptKeyForTest(dk []byte) []byte { return dk }
+
+// TestE2EECrossClient reads, with the mount's code, a file the CLI wrote (cli/test/e2ee-live.mjs writes the
+// handoff file named by E2EE_CROSS).
+func TestE2EECrossClient(t *testing.T) {
+	hf := os.Getenv("E2EE_CROSS")
+	if hf == "" {
+		t.Skip("E2EE_CROSS not set")
+	}
+	var h struct {
+		URL, Key, KeyFile, Path, Sha string
+		Size                         int64
+	}
+	b, err := os.ReadFile(hf)
+	if err != nil || json.Unmarshal(b, &h) != nil {
+		t.Fatal(err)
+	}
+	kf, err := os.ReadFile(h.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnt := &Counters{Net: map[string]int64{}, Hit: map[string]int64{}, Misc: map[string]int64{}, Lat: map[string]*latStat{}}
+	api := &API{base: h.URL, key: h.Key, drive: "-", cid: randHex(8), hc: &http.Client{Timeout: 60 * time.Second}, sem: make(chan struct{}, 16), cnt: cnt}
+	if err := api.loadE2EE(kf); err != nil {
+		t.Fatal(err)
+	}
+	st, err := api.meta("GET", "stat", url.Values{"path": {h.Path}}, nil)
+	if err != nil || st.Size != h.Size {
+		t.Fatalf("stat: %+v %v", st, err)
+	}
+	var all []byte
+	for _, c := range st.Chunks {
+		cb, _, err := api.call("GET", "chunk", url.Values{"k": {c.Key}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, cb...)
+	}
+	if sha256hex(all) != h.Sha {
+		t.Fatal("the mount read different bytes than the CLI wrote")
+	}
+}

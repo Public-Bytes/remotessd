@@ -244,6 +244,8 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   // End-to-end encryption (docs/e2ee.md): the drive key's envelopes, one per device or agent public key.
   if (path === "/api/e2ee" && req.method === "GET") return call("e2ee_get", { fp: u.searchParams.get("fp") });
   if (path === "/api/e2ee/enable" && req.method === "POST") return call("e2ee_enable", { envelopes: (await body()).envelopes });
+  if (path === "/api/e2ee/requests" && req.method === "POST") { const b = await body(); return call("e2ee_request", { fp: b.fp, pk: b.pk, label: b.label }); }
+  if (path === "/api/e2ee/requests" && req.method === "GET") return call("e2ee_requests");
   if (path === "/api/e2ee/envelopes" && req.method === "PUT") { const b = await body(); return call("e2ee_put", { fp: b.fp, label: b.label, envelope: b.envelope }); }
   const em = path.match(/^\/api\/e2ee\/envelopes\/([0-9a-f]{32})$/);
   if (em && req.method === "DELETE") return call("e2ee_del", { fp: em[1] });

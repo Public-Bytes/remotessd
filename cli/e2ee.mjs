@@ -132,3 +132,59 @@ export function parseRecovery(text) {
   if (b.length !== 32) throw new Error("a recovery kit has 52 letters and digits");
   return keyFromSeed(b);
 }
+
+// ---------- translating drive answers (the same as mount/e2ee_api.go) ----------
+
+const fromB64std = (s) => Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0));
+const toB64std = (b) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
+export function openLink(c, bytes) { return c.openContent(b64.dec(td.decode(bytes))); }
+export const sealLink = (c, target) => b64.enc(c.sealContent(te.encode(target)));
+
+// Turns every entry in a JSON answer (anything with a path) back into plaintext: paths, sizes, hashes,
+// chunk keys and inline bytes. `next`, `cursor` and `after` are position markers and stay as they came.
+export function decodeAnswer(c, v) {
+  if (Array.isArray(v)) { for (const x of v) decodeAnswer(c, x); return v; }
+  if (!v || typeof v !== "object") return v;
+  const entry = "path" in v;
+  if (entry) decodeEntry(c, v);
+  if (Array.isArray(v.missing)) v.missing = v.missing.map((k) => (typeof k === "string" ? c.decChunkKey(k) : k));
+  for (const [k, x] of Object.entries(v)) {
+    if ((entry && (k === "chunks" || k === "data")) || k === "next" || k === "cursor" || k === "after") continue;
+    if (x && typeof x === "object") decodeAnswer(c, x);
+  }
+  return v;
+}
+function decodeEntry(c, m) {
+  for (const k of ["path", "parent", "to"]) if (typeof m[k] === "string" && m[k]) m[k] = c.decPath(m[k]);
+  if (typeof m.hash === "string") m.hash = c.decHash(m.hash);
+  let chunked = false;
+  if (Array.isArray(m.chunks) && m.chunks.length) {
+    chunked = true;
+    let total = 0;
+    for (const p of m.chunks) { if (!Array.isArray(p)) continue; if (typeof p[0] === "string") p[0] = c.decChunkKey(p[0]); p[1] = plainSize(Number(p[1])); total += p[1]; }
+    if (m.kind === "f" || !m.kind) m.size = total;
+  }
+  if (typeof m.data === "string" && m.data) {
+    const raw = fromB64std(m.data);
+    const pt = m.kind === "l" ? openLink(c, raw) : c.openContent(raw);
+    m.data = toB64std(pt);
+    if ("size" in m) m.size = pt.length;
+    return;
+  }
+  if ("size" in m && !chunked) {
+    if (m.kind === "f") m.size = plainSize(Number(m.size));
+    else if (m.kind === "l") m.size = plainSize(Math.floor(Number(m.size) * 3 / 4));
+  }
+}
+// Encrypts the paths in a request's query.
+export function encodeQuery(c, q) {
+  const o = { ...q };
+  for (const k of ["path", "to"]) if (typeof o[k] === "string" && o[k]) o[k] = c.encPath(o[k]);
+  if (typeof o.target === "string" && o.target) o.target = sealLink(c, o.target);
+  if (typeof o.k === "string" && o.k) o.k = c.encChunkKey(o.k);
+  if (o.kRaw) { o.k = o.kRaw; delete o.kRaw; } // a chunk key that is already in its encrypted form
+  return o;
+}
+// The code a new device shows and the approving device types: 80 bits of the new key's fingerprint, so a
+// drive that swapped in its own public key would need a matching fingerprint prefix.
+export const linkCode = (fp) => fp.slice(0, 20).toUpperCase().match(/.{4}/g).join("-");

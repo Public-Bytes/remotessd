@@ -364,6 +364,16 @@ func (c *driveCrypt) entry(m map[string]any) error {
 	return nil
 }
 
+// linkCode is the code `remotessd e2ee link` shows for a key (cli/e2ee.mjs linkCode).
+func linkCode(fp string) string {
+	c := strings.ToUpper(fp[:min(20, len(fp))])
+	var parts []string
+	for i := 0; i < len(c); i += 4 {
+		parts = append(parts, c[i:min(i+4, len(c))])
+	}
+	return strings.Join(parts, "-")
+}
+
 // decEvent turns a change feed event's paths back into plaintext.
 func (c *driveCrypt) decEvent(ev *event) {
 	if p, err := c.decPath(ev.Path); err == nil {
@@ -416,9 +426,9 @@ func (a *API) loadE2EE(keyFile []byte) error {
 	case !r.Enabled:
 		return errors.New("e2ee: a key file was given, but this drive isn't end-to-end encrypted")
 	case dev == nil:
-		return errors.New("this drive is end-to-end encrypted: give this device's key file (DRIVE_E2EE_KEY_FILE); set one up with `remotessd e2ee device`")
+		return errors.New("this drive is end-to-end encrypted: give this device's key file (DRIVE_E2EE_KEY_FILE); get one with `remotessd e2ee link`")
 	case r.Envelope == nil:
-		return fmt.Errorf("e2ee: this device (key %s) has no envelope on the drive; add it from a device that has the drive key (`remotessd e2ee add %s`)", fp, fp)
+		return fmt.Errorf("e2ee: this device isn't approved for the drive yet; on a device that has the key, run `remotessd e2ee approve %s`", linkCode(fp))
 	}
 	dk, err := dev.openEnvelope(r.Envelope, a.chunkPrefix())
 	if err != nil {
