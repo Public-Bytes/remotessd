@@ -45,6 +45,7 @@ import { chunks as cdcChunks, CDC_MAX } from "./cdc.js";
 import { merge3, MERGE_MAX } from "./merge.js";
 
 const INLINE = 64 * 1024;
+const E2EE_OVERHEAD = 28; // an encrypted piece is its plaintext plus a 12-byte nonce and 16-byte tag (docs/e2ee.md)
 const CAP_DEFAULT = 1_500_000; // hard cap on requests served by all drives together, ever (split evenly between drives); env CAP_TOTAL or CAP overrides
 const LIST_FILE_MAX = 32 * 1024; // listing carries bytes of inline files up to this size
 const LIST_BYTES_MAX = 2 * 1024 * 1024; // and up to this many bytes in total per listing
@@ -1622,8 +1623,9 @@ export default {
       }
       case "chunk": {
         if (req.method === "PUT") {
-          const body = await bodyOf(req, CDC_MAX);
-          if (body.length > CDC_MAX || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
+          const max = CDC_MAX + (u.searchParams.get("k") ? E2EE_OVERHEAD : 0);
+          const body = await bodyOf(req, max);
+          if (body.length > max || body.length === 0) return Response.json({ error: "chunk size" }, { status: 413 });
           // k: on an end-to-end encrypted drive the client names the chunk (an encrypted form of the plaintext's
           // hash), since the hash of the ciphertext would differ for every key; the drive refuses k elsewhere.
           const ck = u.searchParams.get("k");
@@ -1663,9 +1665,9 @@ export default {
           it.cid = cid;
           if (it.op === "commit" && it.f && it.f.len != null) {
             const data = body.slice(off, off + it.f.len); off += it.f.len;
-            if (data.length > INLINE) return Response.json({ error: "inline item too big" }, { status: 413 });
             // An encrypted drive's client sends the hash to store (f.hash, see the chunk PUT above).
             const ch = /^[0-9a-f]{64}$/.test(String(it.f.hash || "")) ? it.f.hash : null;
+            if (data.length > INLINE + (ch ? E2EE_OVERHEAD : 0)) return Response.json({ error: "inline item too big" }, { status: 413 });
             it.f = { size: data.length, data, hash: ch || hex(await crypto.subtle.digest("SHA-256", data)), clientHash: ch ? true : undefined };
           }
         }
@@ -1688,8 +1690,8 @@ export default {
       }
       case "write": {
         const body = await bodyOf(req);
-        if (body.length <= INLINE) {
-          const ch = /^[0-9a-f]{64}$/.test(u.searchParams.get("hash") || "") ? u.searchParams.get("hash") : null;
+        const ch = /^[0-9a-f]{64}$/.test(u.searchParams.get("hash") || "") ? u.searchParams.get("hash") : null;
+        if (body.length <= INLINE + (ch ? E2EE_OVERHEAD : 0)) {
           const hash = ch || hex(await crypto.subtle.digest("SHA-256", body));
           return out(await stub.op("commit", { ...a, f: { size: body.length, data: body, hash, clientHash: ch ? true : undefined } }));
         }

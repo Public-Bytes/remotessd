@@ -205,6 +205,8 @@ type API struct {
 	// Uploads a program is waiting for (a lock file's content). While there are any, background
 	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
 	urgent atomic.Int32
+	// Set for an end-to-end encrypted drive: requests and answers are translated (e2ee_api.go).
+	crypt *driveCrypt
 }
 
 // chunkPrefix is the start of the drive's chunk keys: its own name. A key for one drive may name it "-"
@@ -293,6 +295,13 @@ func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.H
 // callOn sends one request, on the bulk connections when bulk is set (big transfers, so that small
 // requests don't wait behind their bytes in one connection's send buffer).
 func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
+	var post respFn
+	if a.crypt != nil {
+		var err error
+		if q, body, post, err = a.crypt.request(a.chunkPrefix, method, op, q, body); err != nil {
+			return nil, nil, err
+		}
+	}
 	a.sem <- struct{}{}
 	defer func() { <-a.sem }()
 	u := fmt.Sprintf("%s/d/%s/%s?%s", a.base, a.drive, op, q.Encode())
@@ -325,6 +334,9 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		req.Header.Set("x-client", a.cid)
 		if gz {
 			req.Header.Set("x-gz", "1")
+		}
+		if a.crypt != nil {
+			req.Header.Set("x-e2ee", "1")
 		}
 		t0 := time.Now()
 		hc := a.hc
@@ -370,6 +382,12 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 				log.Printf("drive refused request (429): cap reached")
 			}
 			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno, retry: retryAfter(res.Header, &m.RetryAfter)}
+		}
+		if post != nil {
+			if b, err = post(b, res.Header); err != nil {
+				log.Printf("%s: %v", op, err)
+				return nil, nil, &apiErr{status: 200, errno: "EIO"}
+			}
 		}
 		return b, res.Header, nil
 	}
@@ -1241,6 +1259,9 @@ func (f *FS) watchOnce() error {
 			evs = []event{ev}
 		}
 		for _, ev := range evs {
+			if f.api.crypt != nil {
+				f.api.crypt.decEvent(&ev)
+			}
 			f.cnt.misc("feedEvents", 1)
 			if ev.C == f.api.cid {
 				continue // our own change, already applied
@@ -3422,6 +3443,20 @@ func main() {
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}}
 	api := &API{base: strings.TrimRight(base, "/"), key: key, drive: *drive, cid: randHex(8),
 		hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}, sem: make(chan struct{}, 64), cnt: cnt}
+	// An end-to-end encrypted drive needs this device's key file; a plain drive must not get one.
+	var keyFile []byte
+	if kf := os.Getenv("DRIVE_E2EE_KEY_FILE"); kf != "" {
+		var err error
+		if keyFile, err = os.ReadFile(kf); err != nil {
+			log.Fatalf("e2ee key file: %v", err)
+		}
+	}
+	if err := api.loadE2EE(keyFile); err != nil {
+		log.Fatal(err)
+	}
+	if api.crypt != nil {
+		log.Printf("end-to-end encrypted drive: names and contents are encrypted on this device")
+	}
 	// One mount per cache directory: a second client would wipe the first one's staging files and
 	// keep its own idea of the cache size. The lock is released by the kernel when the process dies.
 	os.MkdirAll(*cacheDir, 0o700)
