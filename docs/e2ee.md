@@ -4,6 +4,10 @@ An encrypted drive stores every file name, file content and content hash encrypt
 
 Post-quantum encryption: AES-256 for your files, and ML-KEM with X25519 for every key exchange.
 
+Every new drive starts encrypted, in the default mode below: when the account is created, the server makes a drive key and seals it only to its own key. A device gets its own copy, with a recovery kit, from that copy (`remotessd e2ee init`, or "Get a key" on the web app's Encryption page); the server opens the drive key and seals it to the device's public key (`POST /api/e2ee/grant`). The caller can already read every file through the Worker, so this gives it nothing more; a key limited to a folder is refused. A deployment without `E2EE_SERVER_SEED` creates unencrypted drives, and an empty unencrypted drive can still be encrypted with `remotessd e2ee init`.
+
+Every encrypted drive in the default mode depends on `E2EE_SERVER_SEED`: without it, a drive with no device or recovery kit holding the key can't be opened. Keep an offline copy of the seed.
+
 An encrypted drive runs in one of two modes:
 
 - By default, remoteSSD holds a copy of the drive key, sealed to a server key the same way it is sealed to each device. Clients that don't encrypt (the web app in a browser without a device key, the remote MCP server for AI connectors, the Python SDK, download links, and a CLI or mount without a key file) send plain requests, and the Worker encrypts and decrypts for them. Because the server can open the drive key, this mode is not end-to-end encryption.

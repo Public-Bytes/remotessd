@@ -15,6 +15,7 @@ import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
 import { cloneOp, cloneInternal } from "./clone.js";
 import { serverKey, serverCrypt } from "./e2ee-server.js";
+import { sealEnvelope, openEnvelope, newDriveKey } from "../../cli/e2ee.mjs";
 
 const err = (status, errno, error, extra) => ({ status, errno, error, ...extra });
 const month = () => new Date().toISOString().slice(0, 7);
@@ -60,8 +61,10 @@ export const REKEY_DIR = "/.rssd-rekey";
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
+// The label of the server's own envelope, as the CLI and web app write it.
+const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
 const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
-  "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv"]);
+  "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv", "e2ee_grant"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
@@ -330,6 +333,17 @@ export class AccountDrive extends BaseDrive {
     const sk = serverKey(this.env);
     const row = sk && this.sql.exec("SELECT env FROM e2ee WHERE fp=?", sk.fp).toArray()[0];
     return row ? JSON.parse(row.env) : null;
+  }
+  // A new drive starts encrypted (docs/e2ee.md): a new drive key, sealed only to the server key, so every
+  // client works through the Worker's translation. A device gets its own copy later with e2ee_grant.
+  // Without E2EE_SERVER_SEED a new drive starts unencrypted.
+  encryptAtStart() {
+    const sk = serverKey(this.env);
+    if (!sk || this.isE2EE()) return;
+    const env = sealEnvelope(newDriveKey(), sk.pk, this.acct.drive || this.name);
+    this.sql.exec("INSERT INTO e2ee(fp,label,env,created,by,pk,key_id) VALUES(?,?,?,?,NULL,?,NULL)", sk.fp, SERVER_LABEL, JSON.stringify(env), Date.now(), sk.pkB64);
+    this.setAcct("e2ee", "1");
+    this.setAcct("e2ee_epoch", "1");
   }
   // The drive key for the search index (src/search.js): null on an unencrypted drive, false when the server
   // can't read the drive (end-to-end mode, or a re-key running, whose new copies the current key can't open).
@@ -659,6 +673,7 @@ export class AccountDrive extends BaseDrive {
           this.setAcct("drive", a.drive); this.setAcct("account", a.account);
           this.setAcct("plan", a.plan || "free"); this.setAcct("seats", a.seats || 1);
           this.setAcct("created", Date.now()); if (a.hint) this.setAcct("hint", a.hint);
+          this.encryptAtStart();
         }
         const id = hex(crypto.getRandomValues(new Uint8Array(6)));
         const row = { id, hash: a.h, kind: "session", name: "session", scope: null, ro: 0, expires: Date.now() + (a.ttl ? a.ttl * 1000 : SESSION_TTL), revoked: null, created: Date.now(),
@@ -836,6 +851,22 @@ export class AccountDrive extends BaseDrive {
         this.setAcct("e2ee", "1");
         this.setAcct("e2ee_epoch", "1");
         return { status: 200, enabled: true, epoch: 1, recipients: list() };
+      }
+      // The server seals the drive key it holds for new recipients of the caller: a device's own key, and a
+      // recovery kit. The caller can already read every file through the Worker, so this gives it nothing more,
+      // which is why a key limited to a folder is refused.
+      case "e2ee_grant": {
+        if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");
+        if (rk) return err(423, "ELOCKED", "this drive is being re-encrypted; try again after that finishes");
+        if (k.scope) return err(403, "EACCES", "a key limited to a folder can't get the drive key");
+        const sk = serverKey(this.env), srv = this.srvEnvelope();
+        if (!sk || !srv) return err(409, "EE2EE", "remoteSSD doesn't hold this drive's key (end-to-end mode): approve this device from one that has the key");
+        const rs = Array.isArray(a.recipients) ? a.recipients : [];
+        if (!rs.length || rs.length > 4) return err(400, "EINVAL", "recipients: 1 to 4 of {fp, pk, label}");
+        for (const r of rs) { const b = r && FP.test(String(r.fp)) && pkBytes(r.pk); if (!b || (await fpOf(b)) !== r.fp) return err(400, "EINVAL", "each recipient needs fp and pk (X-Wing public key, base64url), and fp must be the key's fingerprint"); }
+        const drive = this.acct.drive || this.name, dk = openEnvelope(sk, srv, drive);
+        for (const r of rs) put("e2ee", r.fp, r.label, sealEnvelope(dk, pkBytes(r.pk), drive), r.pk, r.self ? k.id : null);
+        return { status: 200, epoch: this.e2eeEpoch(), recipients: list() };
       }
       case "e2ee_put": {
         if (!this.isE2EE()) return err(400, "EINVAL", "this drive isn't encrypted");

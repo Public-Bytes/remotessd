@@ -58,16 +58,22 @@ async function open(s, passkey) {
 const shot = (p, n) => SHOTS && p.screenshot({ path: join(SHOTS, n + ".png") });
 const row = (p, name) => p.locator("tr[data-path]", { hasText: name });
 
-// ---- A turns encryption on
+// ---- a new drive starts encrypted with remoteSSD's copy of the key; A gets a key and turns on end-to-end mode
+const st0 = await j("GET", "/api/e2ee", sA.session);
+ok(st0.enabled && st0.server && st0.server.holds && st0.recipients.length === 1, "a new drive starts encrypted, and remoteSSD holds its key");
 const A = await open(sA, false);
 await A.goto(APP + "/encryption");
-await A.getByTestId("e2ee-e2e").check();
-await A.getByTestId("e2ee-init").click();
+await A.getByTestId("e2ee-grant").click();
 await A.getByTestId("e2ee-kit-text").waitFor({ timeout: 20000 });
 const kit = await A.getByTestId("e2ee-kit-text").textContent();
-ok(/^[A-Z2-7 -]{52,}$/.test(kit.trim()), "turning encryption on shows the recovery kit");
+ok(/^[A-Z2-7 -]{52,}$/.test(kit.trim()), "getting a key for this browser shows the recovery kit");
 await shot(A, "e2ee-01-kit");
 await A.getByRole("button", { name: "I saved it" }).click();
+ok(await poll(async () => (await A.getByTestId("e2ee-recipient").count()) === 3), "this browser, the recovery kit and remoteSSD hold the key");
+await A.getByRole("button", { name: "Turn on end-to-end mode" }).click();
+await A.getByRole("dialog").getByRole("button", { name: "Turn on end-to-end mode" }).click();
+ok(await poll(async () => (await A.getByTestId("e2ee-log").textContent()).includes("Done."), 60000), "turning on end-to-end mode re-keys the drive");
+await A.getByRole("dialog", { name: "Re-key" }).getByRole("button", { name: "Close" }).last().click();
 ok(await poll(async () => (await A.getByTestId("e2ee-recipient").count()) === 2), "this browser and the recovery kit hold the key");
 
 // ---- A uploads; the drive holds only ciphertext
@@ -154,10 +160,10 @@ ok(run(["cat", "/big model.bin"]).out.equals(BIG) && run(["cat", "/from cli.txt"
   const ctxOf = async (s) => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } }); await ctx.addInitScript(([t, e]) => { localStorage.setItem("remotessd_session", t); localStorage.setItem("remotessd_email", e); }, [s.session, email2]); return ctx.newPage(); };
   const C = await ctxOf(s1);
   await C.goto(APP + "/encryption");
-  await C.getByTestId("e2ee-init").click();
+  await C.getByTestId("e2ee-grant").click();
   await C.getByTestId("e2ee-kit-text").waitFor({ timeout: 20000 });
   await C.getByRole("button", { name: "I saved it" }).click();
-  ok(await poll(async () => (await C.getByTestId("e2ee-recipient").count()) === 3), "the default adds remoteSSD's copy of the key (3 keys)");
+  ok(await poll(async () => (await C.getByTestId("e2ee-recipient").count()) === 3), "remoteSSD keeps its copy of the key (3 keys)");
   ok(await poll(async () => (await C.getByTestId("e2ee-mode").textContent()).includes("End-to-end mode is off")), "the page says end-to-end mode is off");
   await shot(C, "e2ee-05-server-copy");
   const D = await ctxOf(s2); // the same account in a browser with no device key

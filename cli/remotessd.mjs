@@ -674,21 +674,36 @@ cmds.e2ee = async function (argv, c) {
     if (existsSync(f)) throw new Fail(EXIT.CONFLICT, `${f} already exists; this device already has a key for the drive`);
     const seed = E2.newSeed(), rseed = E2.newSeed(), dk = E2.newDriveKey();
     const dev = E2.keyFromSeed(seed), rec = E2.keyFromSeed(rseed);
-    const envelopes = [
-      { fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
-      { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }];
-    // By default remoteSSD also holds a copy of the drive key, so the web app, AI connectors (the remote MCP
-    // server), the Python SDK and download links work. --end-to-end leaves it out.
-    const srv = opts["end-to-end"] ? null : await serverRecipient(c);
-    if (srv) envelopes.push({ fp: srv.fp, pk: srv.pk, label: SERVER_LABEL, envelope: E2.sealEnvelope(dk, E2.b64.dec(srv.pk), drive) });
-    await c.api("POST", "/api/e2ee/enable", { envelopes });
-    writeKeyFile(f, seed);
-    out(`This drive is now encrypted with post-quantum encryption (AES-256 for files, ML-KEM-768 with X25519 for every key exchange).\n` +
-      `This device's key: ${f}\n\nRecovery kit (write it down and keep it offline; it is the only way back in if every device is lost):\n\n    ${E2.recoveryText(rseed)}\n\n` +
-      (srv ? `remoteSSD holds a copy of the key, so the web app, AI connectors and the Python SDK work without a key of their own.\n` +
-        `For end-to-end mode, where only your devices can read the files, run: remotessd e2ee end-to-end\n`
-        : `End-to-end mode: only your devices can read the files; remoteSSD can't read or reset this. The web app needs a device key, and AI connectors can't read the drive.\n`));
-    return;
+    // New drives start encrypted, with remoteSSD holding the key. Then this device and a recovery kit get
+    // their own copies from it, and --end-to-end goes on to remove remoteSSD's copy.
+    const st0 = await c.api("GET", "/api/e2ee");
+    if (st0.enabled) {
+      if (!st0.server || !st0.server.holds) throw new Fail(EXIT.CONFLICT, "this drive is in end-to-end mode; ask for access with `remotessd e2ee link` and approve it on a device that has the key");
+      await c.api("POST", "/api/e2ee/grant", { recipients: [{ fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true }, { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit" }] });
+      writeKeyFile(f, seed);
+      out(`This drive is encrypted with post-quantum encryption (AES-256 for files, ML-KEM-768 with X25519 for every key exchange).\n` +
+        `This device now has its own key: ${f}\n\nRecovery kit (write it down and keep it offline; it is the only way back in if every device is lost):\n\n    ${E2.recoveryText(rseed)}\n\n` +
+        (opts["end-to-end"] ? "" : `remoteSSD holds a copy of the key, so the web app, AI connectors and the Python SDK work without a key of their own.\n` +
+          `For end-to-end mode, where only your devices can read the files, run: remotessd e2ee end-to-end\n`));
+      if (!opts["end-to-end"]) return;
+      sub = "end-to-end";
+    } else {
+      const envelopes = [
+        { fp: dev.fp, pk: E2.b64.enc(dev.pk), label, self: true, envelope: E2.sealEnvelope(dk, dev.pk, drive) },
+        { fp: rec.fp, pk: E2.b64.enc(rec.pk), label: "recovery kit", envelope: E2.sealEnvelope(dk, rec.pk, drive) }];
+      // By default remoteSSD also holds a copy of the drive key, so the web app, AI connectors (the remote MCP
+      // server), the Python SDK and download links work. --end-to-end leaves it out.
+      const srv = opts["end-to-end"] ? null : await serverRecipient(c);
+      if (srv) envelopes.push({ fp: srv.fp, pk: srv.pk, label: SERVER_LABEL, envelope: E2.sealEnvelope(dk, E2.b64.dec(srv.pk), drive) });
+      await c.api("POST", "/api/e2ee/enable", { envelopes });
+      writeKeyFile(f, seed);
+      out(`This drive is now encrypted with post-quantum encryption (AES-256 for files, ML-KEM-768 with X25519 for every key exchange).\n` +
+        `This device's key: ${f}\n\nRecovery kit (write it down and keep it offline; it is the only way back in if every device is lost):\n\n    ${E2.recoveryText(rseed)}\n\n` +
+        (srv ? `remoteSSD holds a copy of the key, so the web app, AI connectors and the Python SDK work without a key of their own.\n` +
+          `For end-to-end mode, where only your devices can read the files, run: remotessd e2ee end-to-end\n`
+          : `End-to-end mode: only your devices can read the files; remoteSSD can't read or reset this. The web app needs a device key, and AI connectors can't read the drive.\n`));
+      return;
+    }
   }
   if (sub === "link") {
     if (!existsSync(f)) writeKeyFile(f, E2.newSeed());

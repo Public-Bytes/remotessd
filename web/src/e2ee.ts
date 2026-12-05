@@ -173,6 +173,19 @@ export async function init(drive: string, label: string, endToEnd = false): Prom
   return { kit: E2.recoveryText(rseed), where };
 }
 
+// On a drive whose key remoteSSD holds (every new drive starts that way), this browser and a recovery kit get
+// their own copies of the key from it.
+export async function grant(drive: string, label: string): Promise<{ kit: string; where: string }> {
+  if (await hasDeviceKey(drive)) await forgetDeviceKey(drive);
+  const seed = shell?.e2eeSeed ? E2.b64.dec((await shell.e2eeSeed(drive, true))!) : E2.newSeed();
+  const where = shell?.e2eeSeed ? "the system keychain" : await saveSeed(drive, seed);
+  const rseed = E2.newSeed();
+  const dev = E2.keyFromSeed(seed), rec = E2.keyFromSeed(rseed);
+  await io.api("POST", "/api/e2ee/grant", { recipients: [{ fp: dev.fp, pk: pkB64(dev), label, self: true }, { fp: rec.fp, pk: pkB64(rec), label: "recovery kit" }] });
+  await unlock(drive);
+  return { kit: E2.recoveryText(rseed), where };
+}
+
 // Asks for access from this device; returns the code to approve on a device that has the key.
 export async function link(drive: string, label: string): Promise<string> {
   const seed = (await loadSeed(drive, true))!;

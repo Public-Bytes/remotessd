@@ -123,7 +123,20 @@ export function Encryption() {
             try { const r = await enc.init(session.drive!, deviceLabel(), e2e); setKit(r.kit); toast(`Encryption is on. This device's key is kept in ${r.where}.`); load(); } catch (e) { setErr(say(e)); }
           }}>Turn on encryption</button></div>
         </section>
-      ) : !cr ? <Unlock onOpen={load} {...(holds ? { title: "Open the drive key in this browser", note: "Your files work here without it. Approving devices, re-keying and end-to-end mode need a key on this device." } : {})} /> : (
+      ) : !cr ? (
+        <>
+          {holds && (
+            <section className="card stack" data-testid="e2ee-grant-card">
+              <h2>Get a key for this browser</h2>
+              <p className="muted">Your files already work here without one. A key in this browser is needed to approve devices, re-key the drive or turn on end-to-end mode. You also get a recovery kit to keep somewhere safe.</p>
+              <div className="acts"><button className="primary" data-testid="e2ee-grant" onClick={async () => {
+                try { const r = await enc.grant(session.drive!, deviceLabel()); setKit(r.kit); toast(`This browser's key is kept in ${r.where}.`); load(); } catch (e) { setErr(say(e)); }
+              }}>Get a key</button></div>
+            </section>
+          )}
+          <Unlock onOpen={load} {...(holds ? { title: "Or open a key you already have", note: "With a recovery kit, or by approval from a device that has the key." } : {})} />
+        </>
+      ) : (
         <>
           {st.rekey && (
             <div className="notice">A re-key to key {st.rekey.epoch} started {fmtWhen(st.rekey.started)} and hasn't finished. Saves wait until it does.
