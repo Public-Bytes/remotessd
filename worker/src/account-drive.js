@@ -650,6 +650,8 @@ export class AccountDrive extends BaseDrive {
         const row = { id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "agent", name: String(a.name || "agent").slice(0, 100),
           scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: ttl ? now + ttl * 1000 : null, revoked: null, created: now };
         this.insertKey(row);
+        if (a.replaceSame) for (const x of [...this.keys.values()])
+          if (x.id !== row.id && x.kind === "agent" && x.name === row.name && !x.scope && !x.ro && isActive(x)) this.revoke(x.id);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
       }
       case "keys_revoke": {

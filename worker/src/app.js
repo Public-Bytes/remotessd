@@ -233,7 +233,11 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   if (path === "/api/keys" && req.method === "GET") return call("keys_list", { limit: u.searchParams.get("limit"), offset: u.searchParams.get("offset") });
   if (path === "/api/keys" && req.method === "POST") {
     const b = await body();
-    return call("keys_create", { name: b.name, folder: b.folder, readOnly: !!b.readOnly, ttl: b.ttl });
+    // The desktop app (x-client: desktop) makes a key each time someone signs in on it. A sign-out in the web
+    // app leaves it no session to revoke the old one with, so its new key replaces earlier whole-drive keys
+    // with the same "Desktop: <hostname>" name.
+    const replaceSame = req.headers.get("x-client") === "desktop" && /^Desktop: /.test(String(b.name || ""));
+    return call("keys_create", { name: b.name, folder: b.folder, readOnly: !!b.readOnly, ttl: b.ttl, replaceSame });
   }
   const rm = path.match(/^\/api\/keys\/([0-9a-f]{12})(\/revoke)?$/);
   if (rm && (req.method === "DELETE" || (req.method === "POST" && rm[2]))) return call("keys_revoke", { id: rm[1] });

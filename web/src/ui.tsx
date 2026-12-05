@@ -43,6 +43,26 @@ export function Icon({ n, className = "" }: { n: string; className?: string }) {
   );
 }
 
+// ---- sidebar icons: the same drawings split into parts, so hovering a sidebar item can move one part
+// (styles.css "sidebar icon motion"). Icons not listed here fall back to the plain Icon.
+const NAV_PARTS: Record<string, [string, string][]> = {
+  files: [["page", "M7 10V6.5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1V10"], ["", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]],
+  key: [["turn", P.key]],
+  plug: [["prongs", "M9 3v5M15 3v5"], ["", "M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"]],
+  chart: [["bar b1", "M4 20V10"], ["bar b2", "M10 20V4"], ["bar b3", "M16 20v-7"], ["", "M22 20H2"]],
+  card: [["", "M3 6h18v12H3zM3 10h18"], ["swipe", "M7 15h3"]],
+  user: [["head", "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"], ["", "M4 21a8 8 0 0 1 16 0"]],
+};
+export function NavIcon({ n }: { n: string }) {
+  const parts = NAV_PARTS[n];
+  if (!parts) return <Icon n={n} />;
+  return (
+    <svg className={"i nav-i nav-" + n} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {parts.map(([cls, d], i) => <path key={i} className={cls || undefined} d={d} />)}
+    </svg>
+  );
+}
+
 // ---- the remoteSSD lockup, drawn inline so the Lexend wordmark uses the bundled font
 export function Logo({ height = 26 }: { height?: number }) {
   return (

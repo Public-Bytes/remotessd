@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode, Fragment } from "react";
 import { api, session, setSignedOutHandler } from "./api";
-import { Icon, Logo, Toaster } from "./ui";
+import { Icon, Logo, Toaster, NavIcon } from "./ui";
 import { SignIn } from "./screens/SignIn";
 import { Join } from "./screens/Join";
 import { Files } from "./screens/Files";
@@ -107,7 +107,7 @@ export function App() {
           {NAV.map((n) => (
             <Fragment key={n.to}>
               {n.group && <div className="nav-label">{n.group}</div>}
-              <Link to={n.to} className={top === n.to ? "on" : ""} onClick={() => setDrawer(false)}><Icon n={n.icon} />{n.label}</Link>
+              <Link to={n.to} className={top === n.to ? "on" : ""} onClick={() => setDrawer(false)}><NavIcon n={n.icon} />{n.label}</Link>
             </Fragment>
           ))}
         </nav>

@@ -238,3 +238,21 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .otp i.cur { border-color: var(--ink); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 12%, transparent); }
 .otp.bad i { border-color: var(--danger); }
 .otp input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: .011; background: transparent; color: transparent; caret-color: transparent; font-size: 16px; letter-spacing: 40px; outline: 0; }
+
+/* sidebar icon motion: hovering a sidebar item plays a short animation of one part of its icon
+   (src/ui.tsx NavIcon), once per hover. Turned off for people who ask for reduced motion. */
+.nav-i path { transform-box: fill-box; }
+.nav a:hover .nav-files .page { animation: nav-peek .5s ease; }
+.nav a:hover .nav-key .turn { transform-origin: 30% 70%; animation: nav-turn .6s ease; }
+.nav a:hover .nav-plug .prongs { animation: nav-plug .5s ease; }
+.nav a:hover .nav-chart .bar { transform-origin: 50% 100%; animation: nav-grow .45s ease both; }
+.nav a:hover .nav-chart .b2 { animation-delay: .08s; } .nav a:hover .nav-chart .b3 { animation-delay: .16s; }
+.nav a:hover .nav-card .swipe { transform-origin: 0 50%; animation: nav-swipe .55s ease; }
+.nav a:hover .nav-user .head { animation: nav-nod .5s ease; }
+@keyframes nav-peek { 0%, 100% { transform: none; } 45% { transform: translateY(-3px); } }
+@keyframes nav-turn { 0%, 100% { transform: none; } 45% { transform: rotate(-35deg); } }
+@keyframes nav-plug { 0%, 100% { transform: none; } 30% { transform: translateY(-2px); } 60% { transform: translateY(1px); } }
+@keyframes nav-grow { from { transform: scaleY(.15); } to { transform: scaleY(1); } }
+@keyframes nav-swipe { 0%, 100% { transform: none; } 50% { transform: scaleX(3.3); } }
+@keyframes nav-nod { 0%, 100% { transform: none; } 35% { transform: translateY(-1.5px); } 70% { transform: translateY(.5px); } }
+@media (prefers-reduced-motion: reduce) { .nav a:hover .nav-i path { animation: none; } }
