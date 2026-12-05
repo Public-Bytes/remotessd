@@ -989,7 +989,9 @@ const mountCmds = {
     mkdirSync(p.cache, { recursive: true, mode: 0o700 });
     const args = ["-drive", driveOf(cfg), "-mount", p.dir, "-cache", p.cache];
     const env = { ...process.env, DRIVE_URL: cfg.url, DRIVE_KEY: cfg.key };
-    if ((await c.crypt())) env.DRIVE_E2EE_KEY_FILE = e2eeFile(await c.chunkPrefix());
+    // This device's key file, when it has one. A failed lookup mounts without it: a drive whose key
+    // remoteSSD holds works either way, and the mount itself reports an end-to-end drive it can't open.
+    try { if (await c.crypt()) env.DRIVE_E2EE_KEY_FILE = e2eeFile(await c.chunkPrefix()); } catch {}
     if (opts.foreground) {
       const child = spawn(bin, args, { env, stdio: "inherit" });
       for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => child.kill("SIGTERM"));

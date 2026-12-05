@@ -91,6 +91,9 @@ jobs:
           go-version-file: mount/go.mod
           cache-dependency-path: mount/go.sum
 
+      # The interop test runs cli/e2ee.mjs in Node, which needs the root packages.
+      - run: npm ci
+
       - name: Vet and unit tests
         run: npm run test:mount
 
