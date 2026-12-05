@@ -241,6 +241,12 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     const replaceSame = req.headers.get("x-client") === "desktop" && /^Desktop: /.test(String(b.name || ""));
     return call("keys_create", { name: b.name, folder: b.folder, readOnly: !!b.readOnly, ttl: b.ttl, replaceSame });
   }
+  // End-to-end encryption (docs/e2ee.md): the drive key's envelopes, one per device or agent public key.
+  if (path === "/api/e2ee" && req.method === "GET") return call("e2ee_get", { fp: u.searchParams.get("fp") });
+  if (path === "/api/e2ee/enable" && req.method === "POST") return call("e2ee_enable", { envelopes: (await body()).envelopes });
+  if (path === "/api/e2ee/envelopes" && req.method === "PUT") { const b = await body(); return call("e2ee_put", { fp: b.fp, label: b.label, envelope: b.envelope }); }
+  const em = path.match(/^\/api\/e2ee\/envelopes\/([0-9a-f]{32})$/);
+  if (em && req.method === "DELETE") return call("e2ee_del", { fp: em[1] });
   const rm = path.match(/^\/api\/keys\/([0-9a-f]{12})(\/revoke)?$/);
   if (rm && (req.method === "DELETE" || (req.method === "POST" && rm[2]))) return call("keys_revoke", { id: rm[1] });
   if (path === "/api/auth/logout" && req.method === "POST") return call("logout");
@@ -502,6 +508,7 @@ export default {
     const over = m && OVER_LIMIT.get(drive);
     if (over && over.n >= 20 && over.until > Date.now() && (over.all || !(READ_OPS.has(m[2]) || (m[2] === "chunk" && req.method === "GET")))) return J(over.body, 429);
     if (m) { auth.op = m[2]; auth.method = req.method; }
+    if (req.headers.get("x-e2ee") === "1") auth.e2ee = true; // the client encrypts (end-to-end encrypted drives refuse writes without it)
     if (m && m[2] === "read" && !bearer(req) && qt && tok === qt) auth.dl = true; // a download ticket may be redeemed
     // A big-file read is charged per R2 object it streams, so the drive needs the range asked for.
     if (m && m[2] === "read") auth.rng = { range: req.headers.get("range"), off: u.searchParams.get("off"), len: u.searchParams.get("len") };
