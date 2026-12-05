@@ -57,3 +57,7 @@ Bindings: `DRIVE` (Durable Object), `CHUNKS` (R2), `RELEASES` (R2, optional: rel
 
 Keys and secrets belong in `wrangler secret put`, your shell environment or a git-ignored `.env`; never in
 config files.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

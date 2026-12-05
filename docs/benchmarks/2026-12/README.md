@@ -213,3 +213,7 @@ each service. Each run creates a scratch folder on each drive and removes it at 
   (it asks for your keys at hidden prompts) and summarize with `audit.py summarize`.
 - Cursor Cloud Agent (`reproduction`): use `reproduction.minimalCurlSketch` and the request sequences
   in `methodology.operations`, with the same sizes and round counts.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

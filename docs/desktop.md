@@ -348,3 +348,7 @@ uploads, the menu, Login Items and quitting with an upload pending. `desktop/tes
 runs the packaged app against a local release host (`APP_PATH`, `FEED`: a `latest-mac.yml` with a
 newer version, signed with the release key) and checks that it downloads the update only when the
 feed's signature is good.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

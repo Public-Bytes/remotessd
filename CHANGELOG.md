@@ -173,7 +173,7 @@ version, writes can be conditional on it, and a WebSocket change feed reports ev
 can list versions, read an old one, restore it or undelete a file. Two saves of one text file that
 change different lines are merged; otherwise the last save wins and the other stays in history.
 
-**Server-side Git clone.** The drive can clone a Git repository on Cloudflare's side. The files and a
+**Server-side Git clone.** The drive can clone a Git repository on the server. The files and a
 real `.git` folder appear at once, and their contents download when something opens them. Clone jobs
 resume where they stopped and keep their memory bounded.
 
@@ -194,3 +194,7 @@ support history and clone.
 **Accounts and billing.** Sign-in by email link, session keys and agent keys that can be limited to one
 folder, made read-only and set to expire. Agents can sign a person up with `join.txt`. Plans meter
 operations by what they cost to serve, and paid plans use Stripe.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

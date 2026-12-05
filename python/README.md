@@ -161,3 +161,7 @@ example `ECONFLICT`, `EEXIST`, `ENOTEMPTY`) and `.body` (the JSON response).
 - Website: https://remotessd.com
 - Agent setup: https://remotessd.com/join.txt
 - Command-line client: `npm install -g remotessd`
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

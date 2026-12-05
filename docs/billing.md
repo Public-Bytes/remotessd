@@ -398,3 +398,7 @@ How it works without a browser:
 - It reaches period ends by putting customers on test clocks.
 
 See the header of that file for how to run it.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).
