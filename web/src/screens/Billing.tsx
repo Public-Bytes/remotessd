@@ -22,7 +22,7 @@ export function BillingPage() {
   const routesMissing = unavailable(b.error);
   const cantPay = routesMissing || payDown || cfg.data?.billing === false;
   const current = b.data?.plan || usage.data?.plan || "free";
-  // ?plan=personal|team, from the website's pricing: start that checkout, or point at the plan.
+  // ?plan=starter|personal|team, from the website's pricing: start that checkout, or point at the plan.
   const [wanted, setWanted] = useState(() => paidPlan(new URLSearchParams(location.search).get("plan")));
   const seatsRef = useRef<HTMLInputElement>(null);
 

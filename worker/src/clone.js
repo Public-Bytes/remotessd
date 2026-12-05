@@ -49,7 +49,7 @@ const STALE = 3600_000; // a job not finished after this long no longer counts a
 // and folder + path). Used only to refuse a clone that can't fit the month before it writes.
 const ROWS_PER_ENTRY = 3;
 // Clone jobs per drive: at once, and started per calendar month.
-const LIMITS = { free: { running: 1, month: 20 }, personal: { running: 2, month: 200 }, team: { running: 3, month: 200 } };
+const LIMITS = { free: { running: 1, month: 20 }, starter: { running: 1, month: 100 }, personal: { running: 2, month: 200 }, team: { running: 3, month: 200 } };
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 const blankUse = () => ({ rowsRead: 0, rowsWritten: 0, r2Write: 0, r2Read: 0, alarms: 0, doSec: 0 });

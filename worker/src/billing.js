@@ -15,7 +15,7 @@
 import { PLANS, limitsFor } from "./plans.js";
 
 const VERSION = "2025-03-31.basil"; // keep in step with billing/stripe-setup.mjs
-const LOOKUP = { personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
+const LOOKUP = { starter: "remotessd_starter_monthly", personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
 const PLAN_OF = Object.fromEntries(Object.entries(LOOKUP).map(([p, k]) => [k, p]));
 const PAID = new Set(["active", "trialing", "past_due"]);
 const MAX_SEATS = 1000;
@@ -178,7 +178,7 @@ export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/checkout" && req.method === "POST") {
     let b = {}; try { b = await req.json(); } catch {}
     const plan = String(b.plan || "");
-    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be personal or team" }, 400);
+    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be starter, personal or team" }, 400);
     const seats = PLANS[plan].perSeat ? Number(b.seats == null ? 1 : b.seats) : 1;
     if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS) return J({ errno: "EINVAL", error: `seats must be a whole number from 1 to ${MAX_SEATS}` }, 400);
     if (row && row.subscription && PAID.has(row.status)) {

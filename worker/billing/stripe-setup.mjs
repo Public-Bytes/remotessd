@@ -8,7 +8,7 @@
 //       also registers the webhook endpoint. Prints its signing secret once, when it is created.
 //   STRIPE_SECRET_KEY=sk_... node stripe-setup.mjs --delete-webhook https://<worker>/api/billing/webhook
 //
-// Plans (src/plans.js has the limits): Personal $15/month; Team $40 per seat per month, seats = quantity.
+// Plans (src/plans.js has the limits): Starter $5/month; Personal $15/month; Team $40 per seat per month, seats = quantity.
 // Tax codes: SaaS personal use and SaaS business use. Stripe needs a tax code when Managed Payments or Stripe Tax is on.
 // Free has no Stripe object. The Worker finds prices by lookup key, so no price IDs need copying anywhere.
 const KEY = process.env.STRIPE_SECRET_KEY;
@@ -19,6 +19,8 @@ const args = process.argv.slice(2);
 const arg = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 
 export const PLANS = [
+  { plan: "starter", product: "remotessd_starter", name: "remoteSSD Starter", lookup: "remotessd_starter_monthly", amount: 500, tax_code: "txcd_10103000",
+    description: "100 GB of storage and about 230,000 saves a month (3 million operations)" },
   { plan: "personal", product: "remotessd_personal", name: "remoteSSD Personal", lookup: "remotessd_personal_monthly", amount: 1500, tax_code: "txcd_10103000",
     description: "500 GB of storage and about 750,000 saves a month (10 million operations)" },
   { plan: "team", product: "remotessd_team", name: "remoteSSD Team", lookup: "remotessd_team_seat_monthly", amount: 4000, unit: "seat", tax_code: "txcd_10103001",
