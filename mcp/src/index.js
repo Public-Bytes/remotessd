@@ -55,7 +55,7 @@ function explain(status, b, path) {
   return `Error ${status}${e ? " " + e : ""}: ${m || b.error || "request failed"}`;
 }
 
-function buildServer(call, limits = "", identity = null) {
+function buildServer(call, limits = "", identity = null, api = null) {
   const server = new McpServer({ name: "remotessd", version: "0.1.0" }, {
     instructions: "remoteSSD is a shared drive that people and other agents use at the same time. Paths start with / (for example /notes.md). " + limits +
       "Use safe_write_file whenever you change a file someone else may also change, and follow its retry loop on a conflict. " + SAFE_WRITE_HELP,
@@ -363,6 +363,22 @@ function buildServer(call, limits = "", identity = null) {
     } while (b.more);
     return text(`Permanently removed ${removed} saved version(s) of deleted files in ${path}, freeing ${freed} bytes.`);
   });
+  server.registerTool("add_team_members", {
+    title: "Ask to add people to the team drive",
+    description: "Ask to add people to this Team drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Needs the Team plan, a seat for each person (the owner uses one), and a connection to the whole drive that can write; a member's connection can't ask.",
+    inputSchema: { emails: z.array(z.string()).min(1).max(100).describe("Email addresses to add, for example [\"ana@company.com\", \"li@company.com\"]") },
+  }, async ({ emails }) => {
+    if (!api) return fail("This connection can't ask to add members.");
+    const r = await api("POST", "/api/members/request", { emails });
+    if (!r.ok) return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${r.error || "request failed"}`);
+    const lines = [`Nobody is added yet. Ask the drive's owner to open this link and confirm: ${r.confirm_url}`,
+      `Asked to add (${r.emails.length}): ${r.emails.join(", ")}`];
+    if (r.invalid.length) lines.push(`Left out, not valid or the owner's own address: ${r.invalid.join(", ")}`);
+    if (r.already_members.length) lines.push(`Already members: ${r.already_members.join(", ")}`);
+    if (r.seats_free < r.emails.length - r.already_members.length) lines.push(`Only ${r.seats_free} seat(s) are free; the owner can add seats in Billing before confirming.`);
+    lines.push(`The link works once and expires in ${Math.round(r.expires_in / 86400)} days.`);
+    return text(lines.join("\n"));
+  });
   return server;
 }
 
@@ -415,7 +431,8 @@ const mcpHandler = {
     const k = me.key || {};
     const limits = [k.folder && k.folder !== "/" ? `only the folder ${k.folder} and what is inside it` : "", k.readOnly ? "read-only (writes are refused)" : ""].filter(Boolean);
     const who = { drive: me.drive, folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
-    const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "", who);
+    const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "", who,
+      (method, path, body) => driveApi(env)(method, path, { key, body }));
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     return transport.handleRequest(request);

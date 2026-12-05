@@ -677,6 +677,8 @@ All with a signed-in session (`Authorization: Bearer <session>`):
 
 - `GET /api/members` (owner only) returns `{plan, seats, room, owner, members: [{email, added, active}]}`. `room` is seats - 1; members past it have `active: false` and can't sign in to the drive.
 - `POST /api/members {"email"}` (owner, Team plan) adds a member and emails them an invitation. 409 `ESEATS` when every seat is used, 409 `EEXIST` for someone already added.
+- `POST /api/members/request {"emails": [..] or "a@x.com, b@y.com"}` with the owner's whole-drive, read-write agent key (or session) asks to add up to 100 people. Nobody is added: it returns `{request_id, confirm_url, emails, invalid, already_members, seats_free, expires_in}`, and the owner opens `confirm_url` (the web app's `/members?confirm=<id>`), checks the list and confirms. Read-only, folder-limited and member keys get 403; 20 requests per drive an hour. The MCP tool `add_team_members` calls it.
+- `GET /api/members/request/<id>` and `POST /api/members/request/<id> {"confirm": true|false}` (owner session) show and decide a request. Confirming adds the addresses in order while seats last and answers `{added, skipped: [{email, errno, reason}]}`. A request is used once and expires after 7 days (410 `EEXPIRED`).
 - `DELETE /api/members/<email>` (owner) removes a member and turns off their sessions and agent keys in the drive.
 - `GET /api/drives` returns `{current, email, role, drives: [{drive, owner, role, plan}]}`: the person's own drive, if any, and the team drives they belong to.
 - `POST /api/drives/switch {"drive"}` signs in to another of those drives and ends the current session. It answers like a sign-in (`session`, `drive`, `account`).

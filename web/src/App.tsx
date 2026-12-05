@@ -50,6 +50,8 @@ function useAutoReload() {
   }, []);
 }
 
+const AFTER = "remotessd_after_signin";
+
 const NAV = [
   { to: "/files", label: "Files", icon: "files", group: "Drive" },
   { to: "/keys", label: "Agent keys", icon: "key" },
@@ -103,7 +105,14 @@ export function App() {
   if (path === "/join") return <><Join onSignedIn={() => setSignedIn(true)} /><Toaster /></>;
 
   if (path === "/signin" || !signedIn) {
-    return <><SignIn onSignedIn={(to = "/files") => { setSignedIn(true); navigate(to, true); }} /><Toaster /></>;
+    // A link opened while signed out (an agent's confirm link, say) opens again after sign-in, also when the
+    // sign-in leaves the page (Google, GitHub).
+    if (path !== "/signin" && path !== "/") try { sessionStorage.setItem(AFTER, location.pathname + location.search); } catch { /* private mode */ }
+    return <><SignIn onSignedIn={(to) => {
+      let back: string | null = null;
+      try { back = sessionStorage.getItem(AFTER); sessionStorage.removeItem(AFTER); } catch { /* private mode */ }
+      setSignedIn(true); navigate(to || back || "/files", true);
+    }} /><Toaster /></>;
   }
 
   const top = "/" + path.split("/")[1];

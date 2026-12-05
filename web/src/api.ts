@@ -56,6 +56,8 @@ export type Billing = { plan: string; planName?: string; seats: number; status: 
 export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
 export type Member = { email: string; added: number; active: boolean };
 export type Members = { plan: string; seats: number; room: number; owner: string; members: Member[] };
+export type MemberRequest = { id: string; emails: string[]; by: string; status: "pending" | "confirmed" | "dismissed" | "expired"; expires: number; room?: number; used?: number;
+  added?: string[]; skipped?: { email: string; errno: string; reason: string }[] };
 export type DriveRef = { drive: string; owner: string; role: "owner" | "member"; plan: string };
 export type Drives = { current: string; email: string; role: "owner" | "member"; drives: DriveRef[] };
 export type Config = { apiVersion: number; apiUrl: string; mcpUrl: string | null; billing?: boolean; turnstileSiteKey?: string | null; signInWith?: { google: string | null; github: string | null } };
@@ -79,6 +81,8 @@ export const api = {
   members: () => json<Members>("/api/members"),
   addMember: (email: string) => post<{ ok: boolean; members: Member[] }>("/api/members", { email }),
   removeMember: (email: string) => json<{ ok: boolean; members: Member[] }>(`/api/members/${encodeURIComponent(email)}`, { method: "DELETE" }),
+  memberRequest: (id: string) => json<MemberRequest>(`/api/members/request/${id}`),
+  decideMemberRequest: (id: string, confirm: boolean) => post<MemberRequest>(`/api/members/request/${id}`, { confirm }),
   drives: () => json<Drives>("/api/drives"),
   switchDrive: (drive: string) => post<{ session: string; drive: string; account: { email: string } }>("/api/drives/switch", { drive }),
   config: () => json<Config>("/api/config", {}, false),

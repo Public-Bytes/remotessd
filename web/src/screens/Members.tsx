@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, ApiError, type Member } from "../api";
+import { api, ApiError, type Member, type MemberRequest } from "../api";
 import { Link } from "../App";
 import { Icon, Modal, fmtDate, toast, useAsync } from "../ui";
 
@@ -24,8 +24,10 @@ export function Members() {
     finally { setWorking(false); }
   };
 
+  const confirmId = new URLSearchParams(location.search).get("confirm");
   return (
     <div className="page">
+      {confirmId && <ConfirmRequest id={confirmId} onDone={() => { history.replaceState(null, "", "/members"); m.reload(); }} />}
       <div className="page-head"><h1>Members</h1>{d && d.plan === "team" && <span className="pill" data-testid="seats">{used} of {d.seats} seats used</span>}</div>
       <p className="muted">People you add sign in with their own email address and work in this drive. They get their own agent keys, and they can't see billing or restore the whole drive. You count as one seat.</p>
       {m.error && <div className="notice err">{String(m.error.message || m.error)}</div>}
@@ -62,5 +64,50 @@ export function Members() {
         </Modal>
       )}
     </div>
+  );
+}
+
+// Opened from the link an agent gave its person (POST /api/members/request): the list the agent asked to add,
+// added only when the owner confirms here.
+function ConfirmRequest({ id, onDone }: { id: string; onDone: () => void }) {
+  const q = useAsync(() => api.memberRequest(id), [id]);
+  const [working, setWorking] = useState(false);
+  const [result, setResult] = useState<MemberRequest | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const decide = async (confirm: boolean) => {
+    setWorking(true); setErr(null);
+    try {
+      const r = await api.decideMemberRequest(id, confirm);
+      if (!confirm) { toast("Dismissed. Nobody was added."); onDone(); return; }
+      setResult(r); onDone();
+    } catch (x) { setErr(x instanceof ApiError ? x.message : "Couldn't reach remoteSSD. Check your connection and try again."); }
+    finally { setWorking(false); }
+  };
+  if (result) return (
+    <section className="card stack" data-testid="request-result">
+      <h2>Added {result.added?.length || 0} {result.added?.length === 1 ? "person" : "people"}</h2>
+      {!!result.added?.length && <p className="muted small">Each one gets an email invitation and can sign in now.</p>}
+      {!!result.skipped?.length && <div className="notice">Not added:<ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+        {result.skipped.map((x) => <li key={x.email}>{x.email}: {x.reason}</li>)}</ul></div>}
+      <div><button onClick={() => setResult(null)}>Close</button></div>
+    </section>
+  );
+  if (q.error) return <div className="notice err">{q.error instanceof ApiError ? q.error.message : "Couldn't load the request."}</div>;
+  const r = q.data;
+  if (!r) return <section className="card">Loading the request…</section>;
+  if (r.status !== "pending") return <div className="notice">This request was {r.status === "expired" ? "not confirmed in time and has expired" : `already ${r.status}`}. Ask your agent to send a new one if you still want to add people.</div>;
+  const free = Math.max(0, (r.room || 0) - (r.used || 0));
+  return (
+    <section className="card stack" data-testid="member-request">
+      <h2>{r.by === "you" ? "Add these people?" : `${r.by} asked to add ${r.emails.length} ${r.emails.length === 1 ? "person" : "people"}`}</h2>
+      <p className="muted small">They'll be able to open this drive, make their own agent keys, and change any file. Each one gets an email invitation.</p>
+      <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: "anywhere" }}>{r.emails.map((e) => <li key={e}>{e}</li>)}</ul>
+      {r.emails.length > free && <div className="notice">{free === 0 ? "No seats are free, so nobody can be added." : `Only ${free} ${free === 1 ? "seat is" : "seats are"} free, so the first ${free} will be added.`} <Link to="/billing">Add seats in Billing</Link></div>}
+      {err && <div className="notice err">{err}</div>}
+      <div className="row wrap">
+        <button className="primary" disabled={working || free === 0} onClick={() => decide(true)}>{working ? "Adding…" : `Add ${Math.min(free, r.emails.length)} ${Math.min(free, r.emails.length) === 1 ? "person" : "people"}`}</button>
+        <button disabled={working} onClick={() => decide(false)}>Dismiss</button>
+      </div>
+    </section>
   );
 }

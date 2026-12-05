@@ -25,7 +25,9 @@ and lands in the team drive; someone in several team drives, or with a drive of 
 Account page. Members make their own agent keys, which carry their email, and list or turn off only those.
 They can't see billing, restore the whole drive or delete the account. Removing a member, or the drive
 leaving the Team plan, turns off their sessions and keys at once. With fewer seats than members, the members
-added last lose access first, until seats are added or someone is removed. API details: [api.md](api.md).
+added last lose access first, until seats are added or someone is removed. An agent can ask to add a list of
+people (`POST /api/members/request`, MCP tool `add_team_members`); it gets a link, and nobody is added until
+the owner opens it and confirms. API details: [api.md](api.md).
 
 ## What counts as an operation
 

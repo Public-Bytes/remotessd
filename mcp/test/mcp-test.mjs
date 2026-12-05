@@ -22,7 +22,7 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
   "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 17 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");

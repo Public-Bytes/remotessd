@@ -278,35 +278,40 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   }
   // Team members (Team plan): the owner adds people by email, up to seats - 1 (the owner has one seat).
   // A member signs in with their own email and lands in this drive; removing them turns off their sessions
-  // and keys at once.
+  // and keys at once. An agent can't add anyone itself: it asks with POST /api/members/request and gets a
+  // link, and the owner confirms the list in the web app.
   if (path === "/api/members" || path.startsWith("/api/members/")) {
+    if (path === "/api/members/request" && req.method === "POST") return memberRequest(req, env, u, k, await body());
     const p = await person();
     if (p.error) return p.error;
     if (p.who.key.member) return J({ errno: "EACCES", error: "only the team's owner can manage members" }, 403);
-    const { acct } = p, room = PLANS[acct.plan]?.perSeat ? acct.seats - 1 : 0;
-    const list = async () => (await db.prepare("SELECT email, added FROM members WHERE drive=? ORDER BY added, email").bind(acct.drive).all()).results
-      .map((m, i) => ({ ...m, active: i < room }));
+    const { acct } = p, room = roomOf(acct);
+    const list = () => membersOf(env, acct);
     if (path === "/api/members" && req.method === "GET") return J({ plan: acct.plan, seats: acct.seats, room, owner: acct.email, members: await list() });
     if (path === "/api/members" && req.method === "POST") {
-      const email = String((await body()).email || "").trim().toLowerCase();
-      if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "enter a valid email address" }, 400);
-      if (!PLANS[acct.plan]?.perSeat) return J({ errno: "EACCES", error: "team members need the Team plan" }, 403);
-      if (email === acct.email) return J({ errno: "EINVAL", error: "you're the owner of this drive already" }, 400);
-      const n = (await db.prepare("SELECT COUNT(*) AS n FROM members WHERE drive=?").bind(acct.drive).first()).n;
-      if (n >= room) return J({ errno: "ESEATS", error: `all ${acct.seats} seats are used (you count as one); add seats in Billing first` }, 409);
-      const r = await db.prepare("INSERT OR IGNORE INTO members(drive,email,added) VALUES(?,?,?)").bind(acct.drive, email, Date.now()).run();
-      if (!r.meta.changes) return J({ errno: "EEXIST", error: "that person is already a member" }, 409);
-      // Automated tests (TEST_KEY): no email is sent.
-      if (!(await testKeyOk(env, req))) {
-        const link = `${publicUrl(env, u)}/signin`;
-        try { await sendEmail(env, {
-          to: email, subject: `${acct.email} added you to a remoteSSD team drive`,
-          text: `${acct.email} added you to their remoteSSD team drive.\n\nSign in with this email address (${email}) to open it:\n${link}\n`,
-          html: brandEmail({ intro: `<b>${acct.email}</b> added you to their remoteSSD team drive. Sign in as <b>${email}</b> to open it.`,
-            button: "Open the drive", link, foot: "No password needed: you get a sign-in code by email, or sign in with Google or GitHub." }),
-        }); } catch (e) { if (!sendFailure(e)) throw e; } // the member is added either way; they can sign in without the email
-      }
+      const r = await addMembers(env, req, u, acct, [String((await body()).email || "")]);
+      if (r.error) return r.error;
+      const x = r.skipped[0];
+      if (x) return J({ errno: x.errno, error: x.reason }, x.errno === "EINVAL" ? 400 : 409);
       return J({ ok: true, members: await list() });
+    }
+    const rq = path.match(/^\/api\/members\/request\/([0-9a-f]{32})$/);
+    if (rq) {
+      const row = await db.prepare("SELECT * FROM member_requests WHERE id=? AND drive=?").bind(rq[1], acct.drive).first();
+      if (!row) return J({ errno: "ENOENT", error: "no such request for this drive" }, 404);
+      const view = (r) => ({ id: r.id, emails: JSON.parse(r.emails), by: r.by_name, status: r.status !== "pending" ? r.status : r.expires > Date.now() ? "pending" : "expired",
+        expires: r.expires });
+      if (req.method === "GET") return J({ ...view(row), room, used: (await list()).length });
+      if (req.method === "POST") {
+        const confirm = !!(await body()).confirm;
+        const claimed = await db.prepare("UPDATE member_requests SET status=? WHERE id=? AND status='pending' AND expires>? RETURNING *")
+          .bind(confirm ? "confirmed" : "dismissed", row.id, Date.now()).first();
+        if (!claimed) return J({ errno: "EEXPIRED", error: "this request was already used or has expired; ask your agent to send a new one", ...view(row) }, 410);
+        if (!confirm) return J({ ...view(claimed), added: [], skipped: [] });
+        const r = await addMembers(env, req, u, acct, JSON.parse(claimed.emails));
+        if (r.error) return r.error;
+        return J({ ...view(claimed), added: r.added, skipped: r.skipped, members: await list() });
+      }
     }
     const dm = path.match(/^\/api\/members\/([^/]+)$/);
     if (dm && req.method === "DELETE") {
@@ -332,6 +337,82 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     return J({ url, expires: r.expires });
   }
   return J({ errno: "ENOENT", error: "no such API" }, 404);
+}
+
+// ---------- team members ----------
+const roomOf = (acct) => (PLANS[acct.plan]?.perSeat ? acct.seats - 1 : 0); // the owner has one seat
+async function membersOf(env, acct) {
+  const room = roomOf(acct);
+  return (await env.DB.prepare("SELECT email, added FROM members WHERE drive=? ORDER BY added, email").bind(acct.drive).all()).results
+    .map((m, i) => ({ ...m, active: i < room }));
+}
+const MAX_REQUEST = 100; // most addresses in one agent request
+const REQUESTS_HOURLY = 20; // agent requests per drive an hour
+const REQUEST_TTL = 7 * 86400_000;
+
+// Adds each address in order while seats last and emails each new member an invitation (not with TEST_KEY).
+// Returns { added: [email], skipped: [{ email, errno, reason }] } or { error: Response }.
+async function addMembers(env, req, u, acct, emails) {
+  if (!PLANS[acct.plan]?.perSeat) return { error: J({ errno: "EACCES", error: "team members need the Team plan" }, 403) };
+  const db = env.DB, room = roomOf(acct), added = [], skipped = [];
+  let n = (await db.prepare("SELECT COUNT(*) AS n FROM members WHERE drive=?").bind(acct.drive).first()).n;
+  const test = await testKeyOk(env, req);
+  for (const raw of emails) {
+    const email = String(raw || "").trim().toLowerCase();
+    const skip = (errno, reason) => skipped.push({ email, errno, reason });
+    if (!EMAIL_RE.test(email)) { skip("EINVAL", "enter a valid email address"); continue; }
+    if (email === acct.email) { skip("EINVAL", "you're the owner of this drive already"); continue; }
+    if (n >= room) { skip("ESEATS", `all ${acct.seats} seats are used (you count as one); add seats in Billing first`); continue; }
+    const r = await db.prepare("INSERT OR IGNORE INTO members(drive,email,added) VALUES(?,?,?)").bind(acct.drive, email, Date.now()).run();
+    if (!r.meta.changes) { skip("EEXIST", "that person is already a member"); continue; }
+    n++; added.push(email);
+    if (test) continue;
+    const link = `${publicUrl(env, u)}/signin`;
+    try { await sendEmail(env, {
+      to: email, subject: `${acct.email} added you to a remoteSSD team drive`,
+      text: `${acct.email} added you to their remoteSSD team drive.\n\nSign in with this email address (${email}) to open it:\n${link}\n`,
+      html: brandEmail({ intro: `<b>${acct.email}</b> added you to their remoteSSD team drive. Sign in as <b>${email}</b> to open it.`,
+        button: "Open the drive", link, foot: "No password needed: you get a sign-in code by email, or sign in with Google or GitHub." }),
+    }); } catch (e) { if (!sendFailure(e)) throw e; } // the member is added either way; they can sign in without the email
+  }
+  return { added, skipped };
+}
+
+// POST /api/members/request {emails}: an agent key (or session) of the drive's owner asks to add people.
+// Only keys that already reach the whole drive with writes may ask. Nobody is added here: the answer has a
+// confirm_url for the owner, who sees the list in the web app and confirms it.
+async function memberRequest(req, env, u, k, b) {
+  const db = env.DB, now = Date.now();
+  const who = await k.stub.op("whoami", {}, k.auth);
+  if (who.status !== 200) return out(who);
+  const key = who.key;
+  if (key.kind !== "session" && key.kind !== "agent") return J({ errno: "EACCES", error: "this key can't ask to add members" }, 403);
+  if (key.member) return J({ errno: "EACCES", error: "only the team's owner (or the owner's agents) can add members" }, 403);
+  if (key.readOnly || (key.folder && key.folder !== "/")) return J({ errno: "EACCES", error: "adding members needs a key for the whole drive that can write" }, 403);
+  const acct = await db.prepare("SELECT * FROM accounts WHERE drive=?").bind(k.drive).first();
+  if (!acct) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
+  if (!PLANS[acct.plan]?.perSeat) return J({ errno: "EACCES", error: "team members need the Team plan; the owner can upgrade in Billing" }, 403);
+  const list = Array.isArray(b.emails) ? b.emails : String(b.emails || "").split(/[\s,;]+/);
+  const seen = new Set(), emails = [], invalid = [];
+  for (const raw of list) {
+    const e = String(raw || "").trim().toLowerCase();
+    if (!e || seen.has(e)) continue;
+    seen.add(e);
+    (EMAIL_RE.test(e) && e !== acct.email ? emails : invalid).push(e);
+  }
+  if (!emails.length) return J({ errno: "EINVAL", error: "emails must list at least one valid address other than the owner's", invalid }, 400);
+  if (emails.length > MAX_REQUEST) return J({ errno: "EINVAL", error: `at most ${MAX_REQUEST} addresses in one request` }, 400);
+  const recent = (await db.prepare("SELECT COUNT(*) AS n FROM member_requests WHERE drive=? AND created>?").bind(acct.drive, now - 3600_000).first()).n;
+  if (recent >= REQUESTS_HOURLY) return J({ errno: "ERATE", error: "too many member requests for this drive in the last hour; try again later" }, 429);
+  const id = hex(rand(16));
+  const by = key.kind === "agent" ? key.name : "you";
+  await db.prepare("INSERT INTO member_requests(id,drive,emails,by_name,status,created,expires) VALUES(?,?,?,?,'pending',?,?)")
+    .bind(id, acct.drive, JSON.stringify(emails), String(by || "an agent").slice(0, 100), now, now + REQUEST_TTL).run();
+  const members = await membersOf(env, acct);
+  const already = emails.filter((e) => members.some((m) => m.email === e));
+  return J({ request_id: id, confirm_url: `${publicUrl(env, u)}/members?confirm=${id}`, emails, invalid, already_members: already,
+    seats_free: Math.max(0, roomOf(acct) - members.length), expires_in: REQUEST_TTL / 1000,
+    note: "Nobody is added yet. Give the confirm_url to the drive's owner; they open it, check the list and confirm." });
 }
 
 // Request totals over every drive, and the test cap (null when DRIVE_CAP is unset), for monitoring ("requests" against "cap").

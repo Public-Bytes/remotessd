@@ -44,6 +44,15 @@ line numbers within the key’s scope. Follow any continuation cursor using the 
 even after an empty page. Check partial coverage messages for skipped files or lines.
 Search covers UTF-8 text up to 8 MiB per file. Examples: https://remotessd.com/docs#server-side-search
 
+## Add people to a Team drive
+
+When the drive's owner asks you to add people, use the MCP tool add_team_members with their emails, or:
+    curl -sS -X POST {{API_URL}}/api/members/request -H "Authorization: Bearer KEY" \
+      -H 'content-type: application/json' -d '{"emails":["ana@company.com","li@company.com"]}'
+Nobody is added by this call. Give the owner the confirm_url from the answer and tell them to open it and
+confirm; each confirmed person gets an email invitation. Needs the Team plan, a free seat per person and a
+whole-drive key that can write. Mention invalid, already_members and seats_free from the answer.
+
 ## Optional: an agent key approved by email (no browser on your side)
 
 For agents on a server or VM that can't open a browser, and only with the person's go-ahead:

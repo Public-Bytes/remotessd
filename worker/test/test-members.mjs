@@ -98,6 +98,43 @@ ok(r.status === 409 && r.errno === "ESEATS", "a third member doesn't fit: the ow
 r = await call("GET", "/api/members", { key: O });
 ok(r.status === 200 && r.room === 2 && r.members.every((m) => m.active), "the owner lists members and seats");
 
+// ---- an agent asks to add people; the owner confirms the list
+{
+  const agent = await call("POST", "/api/keys", { key: O, body: { name: "Owner's agent" } });
+  const ro = await call("POST", "/api/keys", { key: O, body: { name: "ro", readOnly: true } });
+  const folder = await call("POST", "/api/keys", { key: O, body: { name: "f", folder: "/x" } });
+  for (const [kk, what] of [[ro.key, "a read-only key"], [folder.key, "a key limited to one folder"]]) {
+    r = await call("POST", "/api/members/request", { key: kk, body: { emails: ["x1@example.com"] } });
+    ok(r.status === 403, `${what} can't ask to add members (${r.status})`);
+  }
+  r = await call("POST", "/api/members/request", { key: agent.key, body: { emails: "Eve@example.com, eve@example.com\nfrank@example.com bad owner@example.com" } });
+  ok(r.status === 200 && r.emails.join() === "eve@example.com,frank@example.com" && r.invalid.join() === "bad,owner@example.com" && /\/members\?confirm=[0-9a-f]{32}$/.test(r.confirm_url),
+    "the owner's agent asks to add a list: duplicates merged, bad addresses reported, a confirm link returned");
+  const id = r.request_id;
+  ok(!sql.prepare("SELECT 1 FROM members WHERE email='eve@example.com'").get(), "nobody is added before the owner confirms");
+  r = await call("GET", "/api/members/request/" + id, { key: agent.key });
+  ok(r.status === 403, "the agent can't read or confirm its own request");
+  r = await call("POST", "/api/members/request/" + id, { key: agent.key, body: { confirm: true } });
+  ok(r.status === 403, "the agent can't confirm it either");
+  r = await call("GET", "/api/members/request/" + id, { key: O });
+  ok(r.status === "pending" && r.by === "Owner's agent" && r.emails.length === 2, "the owner sees the list and which agent asked");
+  // 2 members already (bob, carol) of room 2: raise to 5 seats so both fit.
+  await setPlan("owner@example.com", "team", 5);
+  r = await call("POST", "/api/members/request/" + id, { key: O, body: { confirm: true } });
+  ok(r.status === "confirmed" && r.added.join() === "eve@example.com,frank@example.com", "confirming adds everyone on the list");
+  r = await call("POST", "/api/members/request/" + id, { key: O, body: { confirm: true } });
+  ok(r.errno === "EEXPIRED" && r.status === "confirmed", "a request is used once");
+  r = await call("POST", "/api/members/request", { key: agent.key, body: { emails: ["gina@example.com", "hal@example.com"] } });
+  ok(r.seats_free === 0, "the answer says when no seats are free");
+  const r2 = await call("POST", "/api/members/request/" + r.request_id, { key: O, body: { confirm: true } });
+  ok(r2.added.length === 0 && r2.skipped.every((x) => x.errno === "ESEATS"), "with no seats free, confirming adds nobody and says why");
+  const r3 = await call("POST", "/api/members/request", { key: agent.key, body: { emails: ["ivy@example.com"] } });
+  const r4 = await call("POST", "/api/members/request/" + r3.request_id, { key: O, body: { confirm: false } });
+  ok(r4.status === "dismissed" && !sql.prepare("SELECT 1 FROM members WHERE email='ivy@example.com'").get(), "dismissing adds nobody");
+  for (const e of ["eve@example.com", "frank@example.com"]) await call("DELETE", "/api/members/" + encodeURIComponent(e), { key: O });
+  await setPlan("owner@example.com", "team", 3);
+}
+
 // ---- a member signs in
 const before = accounts();
 const bob = await signIn("bob@example.com");

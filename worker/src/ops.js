@@ -458,6 +458,7 @@ export async function purgeExpired(env, now = Date.now()) {
     db.prepare("DELETE FROM deletions WHERE COALESCE(finished, requested)<?").bind(now - DELETION_RETENTION_DAYS * 86400_000),
     db.prepare("DELETE FROM links WHERE expires<?").bind(now - 86400_000),
     db.prepare("DELETE FROM joins WHERE expires<?").bind(now - 86400_000),
+    db.prepare("DELETE FROM member_requests WHERE expires<?").bind(now - 86400_000),
   ]);
   const [deletions, links, joins] = r.map((x) => (x && x.meta && x.meta.changes) || 0);
   if (deletions) log("info", "deletions_purged", { n: deletions });
