@@ -54,6 +54,9 @@ remotessd clone URL [PATH] [--ref REF] [--depth N] [--token-stdin] [--no-wait] [
                                                clone a Git repository into the drive, on the server
 remotessd clone-status [JOB] [--json]          a clone job's progress, or the recent jobs
 remotessd watch [--json]                       print changes as they happen
+remotessd e2ee init [--end-to-end]             get this device's own key and a recovery kit
+remotessd e2ee status | link | approve CODE | remove CODE | rekey | recover | end-to-end | server-copy
+                                               manage who holds the drive key (docs/e2ee.md)
 remotessd help                                 all commands; remotessd COMMAND --help for one
 ```
 
@@ -129,6 +132,13 @@ $ remotessd undelete /docs/old.md        # exit 4 if a file is there now, 3 if n
 
 HOW is `merge` when the drive merged two saves that started from the same version, `restore` for a
 version brought back from history, and `deleted` for a delete. A revert never removes history.
+
+## Encryption
+
+Drives use post-quantum encryption: AES-256 for file contents, and ML-KEM-768 with X25519 for every key
+exchange. Every command works the same. `remotessd e2ee init` gives this device its own copy of the drive
+key and prints a recovery kit to keep offline; `remotessd e2ee end-to-end` then removes remoteSSD's copy,
+so only your devices can read the files. See [docs/e2ee.md](https://github.com/Public-Bytes/remotessd/blob/main/docs/e2ee.md).
 
 ## Exit codes
 

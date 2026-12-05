@@ -15,7 +15,8 @@ pip install remotessd
 
 Every request is authenticated with a key, sent as `Authorization: Bearer <key>`. Use an agent key
 (`rssd_...`), made in the remoteSSD app or with `POST /api/keys`. An agent key can be limited to one
-folder, made read-only and set to expire.
+folder, made read-only and set to expire. Drives use post-quantum encryption, and the SDK reads and
+writes them the same way.
 
 ```python
 from remotessd import Drive

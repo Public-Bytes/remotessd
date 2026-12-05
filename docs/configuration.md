@@ -8,13 +8,20 @@ Settings for each part of remoteSSD: Worker variables and secrets, and the envir
 | --- | --- | --- |
 | `ADMIN_KEY` | secret | Key for `/api/admin/*` and `/__stats`. |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | secret | Enable paid plans ([billing.md](billing.md)). Without them billing answers 503. |
+| `E2EE_SERVER_SEED` | secret | 32 random bytes, base64url. The server key that seals each drive key, so the Worker can serve clients that don't encrypt. Keep an offline copy: Cloudflare can't read a secret back. Without it, new drives start unencrypted ([e2ee.md](e2ee.md)). |
+| `GOOGLE_CLIENT_ID` | var | OAuth client for Sign in with Google; with `GOOGLE_CLIENT_SECRET` (secret). Unset hides the button. |
+| `GITHUB_CLIENT_ID` | var | OAuth app for Sign in with GitHub; with `GITHUB_CLIENT_SECRET` (secret). Unset hides the button. |
+| `NIGHTMAIL_API_KEY` | secret | Key for `EMAIL_MODE=nightmail` (`NIGHTMAIL_URL` overrides the API address). |
+| `EMAIL_FALLBACK` | var | A second email mode, used when the first send fails. |
+| `EMAIL_RELAY_URL` | var | For `EMAIL_MODE=relay`: where to post messages, signed with `FORWARD_SECRET` (secret). |
+| `NEW_OAUTH_PER_IP_HOURLY` | var | Most new accounts from Google or GitHub sign-in per network an hour. |
 | `LOG_SALT` | secret | Salt for the email hashes in logs ([operations.md](operations.md)). |
 | `ALERT_EMAIL`, `ALERT_*` | var | Where operator alerts go, and their thresholds ([operations.md](operations.md)). |
 | `TEST_KEY` | secret, tests only | With `x-test-key`, sign-in and join requests return the link instead of emailing it. Ignored, with an error in the Worker log, when `ENV` is `production`. |
 | `ENV` | var | `production` marks a production deployment (set in `wrangler.jsonc`): `TEST_KEY` is then ignored even if the secret exists. Leave it out of test deployments. |
 | `KEY` | secret, dev only | Shared key accepted as `x-key` when `DEV=1`. |
 | `DEV` | var | `1` turns on dev mode. Leave unset in production. |
-| `EMAIL_MODE` | var | `cloudflare` (send with the `EMAIL` binding) or `log` (write to the Worker log). |
+| `EMAIL_MODE` | var | `cloudflare` (send with the `EMAIL` binding), `nightmail`, `relay` or `log` (write to the Worker log). |
 | `EMAIL_FROM` | var | Sender, e.g. `remoteSSD <signin@example.com>`. |
 | `PUBLIC_URL` | var | Public address of the app and API (used in `join.txt`); defaults to the request origin. |
 | `LINK_BASE` | var | Page the emailed sign-in link opens; defaults to `<origin>/signin`. |
