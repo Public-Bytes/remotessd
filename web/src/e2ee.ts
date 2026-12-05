@@ -7,7 +7,7 @@
 // or, where passkeys can't give one, under a browser key that can't be exported (it stays in this browser's
 // profile). The drive key, opened from this device's envelope, lives only in memory.
 import * as E2 from "../../cli/e2ee.mjs";
-import { encClient, localSearch, rekey as rekeyDrive } from "../../cli/e2ee-client.mjs";
+import { encClient, driveSearch, rekey as rekeyDrive } from "../../cli/e2ee-client.mjs";
 import { cut } from "./cdc";
 
 export type Cr = { c: ReturnType<typeof E2.driveCrypt>; epoch: number; dk: Uint8Array; drive: string; dev: { seed: Uint8Array; pk: Uint8Array; fp: string } };
@@ -235,4 +235,4 @@ export async function rekey(log: (t: string) => void) {
 }
 
 export const client = () => (cur ? encClient(fullIo(), cur, { drive: cur.drive }) : null);
-export const search = (q: string, path: string, regex: boolean) => localSearch(client()!, q, { path, regex });
+export const search = (q: string, path: string, regex: boolean) => driveSearch(client()!, q, { path, regex });

@@ -331,6 +331,13 @@ export class AccountDrive extends BaseDrive {
     const row = sk && this.sql.exec("SELECT env FROM e2ee WHERE fp=?", sk.fp).toArray()[0];
     return row ? JSON.parse(row.env) : null;
   }
+  // The drive key for the search index (src/search.js): null on an unencrypted drive, false when the server
+  // can't read the drive (end-to-end mode, or a re-key running, whose new copies the current key can't open).
+  searchCrypt() {
+    if (!this.isE2EE()) return null;
+    if (this.e2eeRekey()) return false;
+    return this.srvCrypt() || false;
+  }
   e2eeRekey() { try { return this.acct.e2ee_rekey ? JSON.parse(this.acct.e2ee_rekey) : null; } catch { return null; } }
   // End-to-end encrypted drives (docs/e2ee.md): the drive holds only ciphertext and encrypted names, so
   // writes must come from a client that encrypts (x-e2ee: 1), the server can't search or clone, and a

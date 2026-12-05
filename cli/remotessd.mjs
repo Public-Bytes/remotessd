@@ -10,7 +10,7 @@ import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
-import { encClient, localSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
+import { encClient, driveSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
 const VERSION = "0.2.6";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
@@ -514,9 +514,9 @@ const cmds = {
     need(pos, 1, "search [--regex] [--cursor CURSOR] [--path DIR] [--in name|content] [--limit N] QUERY");
     if (opts.in && !["name", "content", "both"].includes(opts.in)) throw new Fail(EXIT.USAGE, "--in is name, content or both");
     const cr = await c.crypt();
-    // The server can't read an encrypted drive, so the search runs here: names, and the content of small
-    // files (every file with --deep, which downloads them).
-    const b = cr ? await localSearch(encClient(c.io, cr, { drive: cr.drive }), pos.join(" "), { path: rpath(opts.path), regex: !!opts.regex, inWhat: opts.in === "both" ? undefined : opts.in, deep: !!opts.deep, limit: opts.limit ? Number(opts.limit) : 100 })
+    // An encrypted drive whose key the server holds searches its encrypted index; in end-to-end mode, and
+    // with --deep, the search runs here: names, and the content of small files (every file with --deep).
+    const b = cr ? await driveSearch(encClient(c.io, cr, { drive: cr.drive }), pos.join(" "), { path: rpath(opts.path), regex: !!opts.regex, inWhat: opts.in === "both" ? undefined : opts.in, deep: !!opts.deep, cursor: opts.cursor, limit: opts.limit ? Number(opts.limit) : 100 })
       : await c.json("search", { q: pos.join(" "), path: rpath(opts.path), cursor: opts.cursor, regex: opts.regex ? "1" : undefined, in: opts.in === "both" ? undefined : opts.in, limit: opts.limit }, {}, "search");
     if (opts.json) return out(JSON.stringify(b, null, 2) + "\n");
     for (const x of b.results) {

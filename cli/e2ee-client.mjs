@@ -104,6 +104,19 @@ export function encClient(io, cr, { prefix = "", drive } = {}) {
 
 // Searches names (and the content of files up to maxBytes, or every file with deep) below path on this
 // device, since the server can't read an encrypted drive. Same result shape as the server's search.
+// Searches an encrypted drive. A drive whose key the server holds searches its own encrypted index
+// (worker/src/search.js), which is fast and reads only the files that can match. When the server can't read
+// the drive (end-to-end mode, or a re-key running) it answers EE2EE, and the search runs here instead.
+// deep (download and search every file, whatever its size) always runs here.
+export async function driveSearch(cl, query, opts = {}) {
+  if (!opts.deep) {
+    try {
+      return await cl.json("search", { q: query, path: opts.path || "/", regex: opts.regex ? "1" : undefined, in: opts.inWhat, limit: opts.limit, cursor: opts.cursor });
+    } catch (e) { if (!(e instanceof DriveError) || e.errno !== "EE2EE") throw e; }
+  }
+  return localSearch(cl, query, opts);
+}
+
 export async function localSearch(cl, query, { path = "/", regex = false, inWhat, deep = false, maxBytes = INLINE, limit = 100 } = {}) {
   const re = regex ? new RegExp(query, "i") : null;
   const lower = query.toLowerCase();

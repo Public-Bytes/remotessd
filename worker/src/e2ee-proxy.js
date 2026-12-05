@@ -4,7 +4,7 @@
 // on with the drive key's number; the answer comes back with plaintext paths, sizes, hashes and bytes. The
 // drive's own rules (scope, read-only keys, limits) still run on every step.
 import * as E2 from "../../cli/e2ee.mjs";
-import { encClient, localSearch, DriveError } from "../../cli/e2ee-client.mjs";
+import { encClient, DriveError } from "../../cli/e2ee-client.mjs";
 import { cut } from "../../cli/cdc.mjs";
 import { serverKey, serverCrypt } from "./e2ee-server.js";
 
@@ -157,10 +157,8 @@ export async function proxyRequest({ op, req, u, body, crypt: c, epoch, drive, a
         return new Response(rg ? pt.subarray(rg.start, rg.end) : pt, { status: rg && req.headers.get("range") ? 206 : 200 });
       }
       case "read": return await read();
-      case "search": {
-        const r = await localSearch(cl, q.q || "", { path: q.path || "/", regex: q.regex === "1", inWhat: q.in, limit: Math.min(Number(q.limit) || 100, 1000) });
-        return J(r);
-      }
+      case "search": // the drive searches its encrypted index (src/search.js) and answers like any other request
+        return relay(await call("search", E2.encodeQuery(c, q)));
       case "versions":
         return relay(await call("versions", E2.encodeQuery(c, q)), (v) => { plainRow(c, v.current); (v.versions || []).forEach((x) => plainRow(c, x)); });
       case "deleted":
