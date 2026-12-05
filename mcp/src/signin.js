@@ -11,6 +11,7 @@
 //                             sends the browser back to the client with an authorization code. The key is
 //                             kept (encrypted) in the grant's props; access tokens carry it to the drive.
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
+import { ICON_URL } from "./icon.js";
 
 const PENDING_TTL = 30 * 60; // seconds
 const SESSION_TTL = 15 * 60;
@@ -23,7 +24,7 @@ const SAFE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-contro
 function page(title, body, { status = 200, headers } = {}) {
   const h = new Headers(headers);
   for (const [k, v] of Object.entries(SAFE_HEADERS)) if (!h.has(k)) h.set(k, v);
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title><link rel="icon" href="${ICON_URL}" type="image/svg+xml">
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:3em auto;padding:0 16px;color:#222;background:#fff}
 input[type=email],input[type=text]{font:inherit;padding:.4em;width:100%;box-sizing:border-box}button{font:inherit;padding:.45em 1.1em;margin:.6em .4em 0 0}
 button.provider{display:inline-flex;align-items:center;gap:8px}fieldset{border:1px solid #ccc;border-radius:6px;margin:1em 0}.warn{background:#fff4d6;padding:.6em;border-radius:6px}.muted{color:#666;font-size:.9em}

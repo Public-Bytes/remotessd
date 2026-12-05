@@ -98,7 +98,7 @@ function failTo(env, u, next, msg) {
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 function codePage(name, code) {
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in code</title>
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in code</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
 <body style="font:16px/1.5 system-ui,sans-serif;max-width:30em;margin:3em auto;padding:0 16px;text-align:center"><h1>remoteSSD</h1>
 <p>You signed in with ${esc(name)}. Enter this code in the remoteSSD app:</p>
 <p style="font:600 40px/1.2 ui-monospace,monospace;letter-spacing:.15em;margin:.6em 0" data-testid="app-code">${esc(code)}</p>

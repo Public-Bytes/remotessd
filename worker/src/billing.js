@@ -155,7 +155,7 @@ async function webhook(req, env) {
 export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/webhook" && req.method === "POST") return webhook(req, env);
   if (path === "/api/billing/done" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title>
+    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
 <body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p>${u.searchParams.get("ok") ? "Thanks! Your plan is updated in a few seconds." : "No change was made."} You can close this tab.</p>`,
       { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }

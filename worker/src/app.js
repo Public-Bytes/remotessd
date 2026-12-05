@@ -156,7 +156,7 @@ async function api(req, env, u) {
   // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
   // scanners that open links can't spend it.
   if (path === "/api/auth/verify" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in</title>
+    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
 <body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p id="m">Signing in…</p><script>
 const t=new URLSearchParams(location.search).get("token");
 fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({token:t})}).then(r=>r.json()).then(j=>{
