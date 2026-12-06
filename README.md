@@ -19,6 +19,10 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
+<p align="center">
+  <img src="docs/assets/downloads-to-agents.gif" alt="remoteSSD shares a file from Downloads with four AI agents" width="600">
+</p>
+
 ---
 
 remoteSSD is a shared drive for people and AI agents. The same files are
