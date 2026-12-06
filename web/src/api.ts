@@ -45,7 +45,8 @@ function encUrl(url: string): string {
 async function req(url: string, init: RequestInit = {}, auth = true): Promise<Response> {
   const cr = enc.current();
   const headers = new Headers(init.headers);
-  if (auth && session.token) headers.set("authorization", "Bearer " + session.token);
+  const sent = auth ? session.token : null;
+  if (sent) headers.set("authorization", "Bearer " + sent);
   headers.set("x-client", CLIENT_ID);
   if (cr && url.startsWith("/d/-/")) headers.set("x-e2ee", String(cr.epoch));
   let r = await fetch(encUrl(url), { ...init, headers, credentials: "omit" });
@@ -57,7 +58,9 @@ async function req(url: string, init: RequestInit = {}, auth = true): Promise<Re
   if (!r.ok) {
     let body: any = null;
     try { body = await r.json(); } catch { body = { error: `${r.status} ${r.statusText}` }; }
-    if (r.status === 401 && auth && url.startsWith("/api/") && session.token) { session.clear(); onSignedOut(); }
+    // Only the session this request carried is signed out: a newer one saved meanwhile (the agent approval
+    // page signs in while older calls are in flight) stays.
+    if (r.status === 401 && sent && url.startsWith("/api/") && session.token === sent) { session.clear(); onSignedOut(); }
     throw new ApiError(r.status, body);
   }
   return r;

@@ -117,8 +117,15 @@ export async function joinApi(req, env, u, path, keyStub) {
   // can't). It signs the person in and returns the session and what the agent asked for.
   if (path === "/api/join/open" && req.method === "POST") {
     const b = await body();
-    const row = await db.prepare("UPDATE joins SET link_used=1 WHERE link_hash=? AND link_used=0 RETURNING *").bind(await sha(String(b.token || ""))).first();
-    if (!row) return J({ errno: "EAUTH", error: "this link was already used or isn't valid. Ask your agent to start again." }, 401);
+    const linkHash = await sha(String(b.token || ""));
+    const row = await db.prepare("UPDATE joins SET link_used=1 WHERE link_hash=? AND link_used=0 RETURNING *").bind(linkHash).first();
+    if (!row) {
+      // A used link signs no one in again, but it still names its request, so a page that is already signed
+      // in as the request's email (checked by /api/join/info) can finish the approval.
+      const used = await db.prepare("SELECT id, status, expires FROM joins WHERE link_hash=?").bind(linkHash).first();
+      if (used) return J({ errno: "EUSED", error: "this link was already used to sign in", join_id: used.id, join_status: statusOf(used, now) }, 409);
+      return J({ errno: "EAUTH", error: "this link was already used or isn't valid. Ask your agent to start again." }, 401);
+    }
     const st = statusOf(row, now);
     if (st !== "pending") return J({ errno: "EEXPIRED", error: st === "expired" ? "this request expired. Ask your agent to start again." : `this request was already ${st}.` }, 410);
     const r = await signIn(env, row.email, req.cf && req.cf.continent ? req.cf : b.where);
