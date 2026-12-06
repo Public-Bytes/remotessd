@@ -73,22 +73,24 @@ export function App() {
   // Plan and usage for the sidebar badge and the limit banner: read on sign-in, on each page change and
   // every 5 minutes (one account call each).
   const [usage, setUsage] = useState<Usage | null>(null);
+  // None of it runs on the agent approval page (/join), which has no sidebar and signs in on its own.
+  const shell = signedIn && path !== "/join";
   useEffect(() => {
-    if (!signedIn) return;
+    if (!shell) return;
     let live = true;
     const read = () => api.usage().then((u) => live && setUsage(u)).catch(() => {});
     read();
     const t = setInterval(read, 300_000);
     return () => { live = false; clearInterval(t); };
-  }, [signedIn, path]);
+  }, [shell, path]);
   // Which drives this person can use and whether they own the current one (a team member doesn't).
   const [drives, setDrives] = useState<Drives | null>(null);
   useEffect(() => {
-    if (!signedIn) { setDrives(null); return; }
+    if (!shell) { setDrives(null); return; }
     let live = true;
     api.drives().then((d) => live && setDrives(d)).catch(() => {});
     return () => { live = false; };
-  }, [signedIn, session.drive]);
+  }, [shell, session.drive]);
   const member = drives?.role === "member";
   const teamOwner = drives?.drives.find((d) => d.drive === drives.current)?.owner;
   // Members is for the owner of a Team drive; Billing is the owner's only.
@@ -96,7 +98,7 @@ export function App() {
   useEffect(() => {
     const pop = () => setPath(location.pathname);
     window.addEventListener("popstate", pop);
-    setSignedOutHandler(() => { setSignedIn(false); navigate("/signin", true); });
+    setSignedOutHandler(() => { setSignedIn(false); if (location.pathname !== "/join") navigate("/signin", true); });
     return () => window.removeEventListener("popstate", pop);
   }, []);
   // A plan picked on the website: once signed in, continue on Billing, which starts its checkout.
@@ -104,7 +106,8 @@ export function App() {
   useEffect(() => { setDrawer(false); window.scrollTo(0, 0); }, [path.split("/")[1]]);
 
   // Agent sign-up approval: opened from the emailed link, signed in or not (see screens/Join.tsx).
-  if (path === "/join") return <><Join onSignedIn={() => setSignedIn(true)} /><Toaster /></>;
+  if (path === "/join") return <><Join onSignedIn={() => setSignedIn(true)}
+    onNeedSignIn={(back) => { try { sessionStorage.setItem(AFTER, back); } catch { /* private mode */ } setSignedIn(false); navigate("/signin", true); }} /><Toaster /></>;
 
   if (path === "/signin" || !signedIn) {
     // A link opened while signed out (an agent's confirm link, say) opens again after sign-in, also when the

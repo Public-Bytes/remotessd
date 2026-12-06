@@ -169,6 +169,13 @@ ok(r.status === 403 && /owner/.test(r.error), "a member can't restore the whole 
 const j = await call("POST", "/api/join", { body: { email: "bob@example.com", agent: "Bob laptop" } });
 const jo = await call("POST", "/api/join/open", { body: { token: new URL(j.testLink).searchParams.get("token") } });
 ok(jo.status === 200 && jo.drive === drive, "the agent approval page signs the member in to the team drive");
+const again = await call("POST", "/api/join/open", { body: { token: new URL(j.testLink).searchParams.get("token") } });
+ok(again.status === 409 && again.errno === "EUSED" && again.join_id === j.join_id && again.join_status === "pending" && !again.session,
+  "opening the link again signs no one in but names the pending request");
+r = await call("GET", "/api/join/info?id=" + again.join_id, { key: jo.session });
+ok(r.status === "pending" && r.code === j.code, "the signed-in member can still open the request from a used link");
+r = await call("POST", "/api/join/open", { body: { token: "not-a-real-token" } });
+ok(r.status === 401 && !r.join_id, "an unknown link names no request");
 r = await call("POST", "/api/join/decide", { key: jo.session, body: { join_id: j.join_id, approve: true } });
 ok(r.status === "approved", `the member approves the agent (${r.status})`);
 const pk = await call("POST", "/api/join/poll", { body: { join_id: j.join_id, poll_secret: j.poll_secret } });

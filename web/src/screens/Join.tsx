@@ -5,8 +5,9 @@ import { Logo } from "../ui";
 // Agent sign-up approval. The agent called POST /api/join with the person's email; the emailed link opens
 // /join?token=... This page signs the person in with a POST (so mail scanners that open links can't use it
 // up), then shows which agent asked, the code the agent shows, and the access to give. After that the URL is
-// /join?id=<join_id>, so a reload works with the saved session.
-export function Join({ onSignedIn }: { onSignedIn: () => void }) {
+// /join?id=<join_id>, so a reload works with the saved session. A link opened a second time no longer signs
+// in, but it names the request, so the page continues with /join?id=<join_id> (after a sign-in if needed).
+export function Join({ onSignedIn, onNeedSignIn }: { onSignedIn: () => void; onNeedSignIn: (back: string) => void }) {
   const qs = new URLSearchParams(location.search);
   const token = qs.get("token");
   const [id, setId] = useState(qs.get("id"));
@@ -19,6 +20,15 @@ export function Join({ onSignedIn }: { onSignedIn: () => void }) {
   const started = useRef(false);
   const msg = (e: unknown) => e instanceof ApiError ? e.message.charAt(0).toUpperCase() + e.message.slice(1) : "Couldn't reach remoteSSD. Check your connection and try again.";
 
+  const show = (jid: string) => {
+    setId(jid);
+    history.replaceState(null, "", "/join?id=" + jid);
+    if (!session.token) return onNeedSignIn("/join?id=" + jid);
+    api.joinInfo(jid).then(setReq, (e) => setErr(e instanceof ApiError && e.status === 404
+      ? "You're signed in with a different email from the one your agent used. Sign out, sign in with that email, then open the link again."
+      : msg(e)));
+  };
+
   useEffect(() => {
     if (started.current) return;
     started.current = true;
@@ -26,10 +36,10 @@ export function Join({ onSignedIn }: { onSignedIn: () => void }) {
       history.replaceState(null, "", "/join"); // the token works once; keep it out of history
       api.joinOpen(token).then(
         (r) => { session.save(r.session, r.account.email); onSignedIn(); setReq(r.join); setId(r.join.id); history.replaceState(null, "", "/join?id=" + r.join.id); },
-        (e) => setErr(msg(e)),
+        (e) => e instanceof ApiError && e.errno === "EUSED" && e.body?.join_id ? show(e.body.join_id) : setErr(msg(e)),
       );
-    } else if (id && session.token) {
-      api.joinInfo(id).then(setReq, (e) => setErr(msg(e)));
+    } else if (id) {
+      show(id);
     } else {
       setErr("This page opens from the link in your email. Ask your agent to start again if you lost it.");
     }
