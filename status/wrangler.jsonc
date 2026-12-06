@@ -12,7 +12,7 @@
   "vars": {
     // Deployments to probe; each must answer GET /__health with {"ok":true}, or 2xx on its "path" (the second one is the
     // real-path check, which needs the SYNTH_KEY secret on the app Worker: docs/operations.md, "Real-path check").
-    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com\"},{\"name\":\"Drive reads, writes and change feed\",\"url\":\"https://app.remotessd.com\",\"path\":\"/__synthetic\"}]",
+    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com\",\"about\":\"Web app, sign-in, MCP server, file reads and writes\"},{\"name\":\"Drive reads, writes and change feed\",\"url\":\"https://app.remotessd.com\",\"path\":\"/__synthetic\"}]",
     // Incidents shown on the page, newest first. Edit and redeploy to post one.
     "INCIDENTS": "[]",
     "CACHE_SECONDS": "60"
