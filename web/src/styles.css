@@ -210,6 +210,14 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .join .opt:has(input:checked) { border-color: var(--accent); background: var(--warn-bg); }
 .join .opt input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
 .join .opt .tiny { display: block; margin-top: 2px; }
+.join .picker { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.join .picker .where { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
+.join .picker .where code { font-size: 13px; overflow-wrap: anywhere; }
+.join .picker ul { list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow: auto; }
+.join .picker li.muted { padding: 8px; }
+.join .picker li button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 14px; color: var(--ink); text-align: left; cursor: pointer; }
+.join .picker li button:hover { background: var(--surface-2); }
+.join .picker li button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .join .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
 /* file versions and recently deleted */
