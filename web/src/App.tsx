@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode, Fragment } from "react";
-import { api, session, setSignedOutHandler, type Usage, type Drives } from "./api";
+import { api, session, setSignedOutHandler, type Usage, type Drives, type JoinReq } from "./api";
 import { Icon, Logo, Toaster, NavIcon } from "./ui";
 import { SignIn } from "./screens/SignIn";
 import { Join } from "./screens/Join";
@@ -83,6 +83,17 @@ export function App() {
     const t = setInterval(read, 300_000);
     return () => { live = false; clearInterval(t); };
   }, [shell, path]);
+  // Agent requests waiting for this person's approval (also emailed): read on sign-in, on each page change
+  // and every minute, for the banner and Agent keys.
+  const [pending, setPending] = useState<JoinReq[]>([]);
+  useEffect(() => {
+    if (!shell) { setPending([]); return; }
+    let live = true;
+    const read = () => api.joinPending().then((r) => live && setPending(r.requests)).catch(() => {});
+    read();
+    const t = setInterval(read, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, [shell, path]);
   // Which drives this person can use and whether they own the current one (a team member doesn't).
   const [drives, setDrives] = useState<Drives | null>(null);
   useEffect(() => {
@@ -158,7 +169,7 @@ export function App() {
           <span style={{ overflowWrap: "anywhere" }}>{session.email}</span>
         </div>
       </aside>
-      <main className="main">{usage && top !== "/usage" && top !== "/billing" && <LimitBanner u={usage} member={member} />}{page}</main>
+      <main className="main">{pending.length > 0 && top !== "/keys" && <RequestBanner list={pending} />}{usage && top !== "/usage" && top !== "/billing" && <LimitBanner u={usage} member={member} />}{page}</main>
       <Toaster />
     </div>
   );
@@ -167,6 +178,18 @@ export function App() {
 // Shown on every page except Usage and Billing (which have their own notices) once this month's operations
 // or the storage reach 80% of the plan, so the limit doesn't arrive without warning. Over the operation limit,
 // saves are refused until the month resets while reads keep working; over the storage limit, uploads are refused.
+// One request: who asks, for what, the code, and Review (the approval page). Several: a link to Agent keys.
+function RequestBanner({ list }: { list: JoinReq[] }) {
+  const r = list[0];
+  if (list.length > 1) return <div className="notice req-banner" data-testid="req-banner"><Icon n="key" /><span><b>{list.length} agents</b> are waiting for your approval.</span><Link to="/keys" className="btn primary">Review</Link></div>;
+  return (
+    <div className="notice req-banner" data-testid="req-banner"><Icon n="key" />
+      <span><b>{r.agent}</b> {r.widen_from ? <>asks for more access{r.folder && r.folder !== "/" ? <> to <code>{r.folder}</code></> : null}</> : "asks to connect to your drive"}. Code <code>{r.code}</code>.</span>
+      <a className="btn primary" href={"/join?id=" + r.id}>Review</a>
+    </div>
+  );
+}
+
 function LimitBanner({ u, member }: { u: Usage; member: boolean }) {
   const ops = u.opsLimit ? u.ops / u.opsLimit : 0, disk = u.storageLimit ? u.storageBytes / u.storageLimit : 0;
   const resets = new Date(u.resets + "T00:00:00Z").toLocaleDateString([], { month: "long", day: "numeric", timeZone: "UTC" });
