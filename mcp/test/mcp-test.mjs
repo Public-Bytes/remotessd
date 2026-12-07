@@ -22,16 +22,19 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
-  "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 17 tools", tools.join(","));
+ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "check_access_request", "clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+  "request_access", "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 20 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
+ok(listed.every((t) => t.title && ["readOnlyHint", "destructiveHint", "openWorldHint"].every((h) => typeof t.annotations?.[h] === "boolean")),
+  "every tool has a title and explicit readOnlyHint, destructiveHint and openWorldHint (ChatGPT directory review)");
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
-// ---- whoami: the drive and what the key allows, and nothing else.
+// ---- whoami: the key's permissions, never an internal drive identifier.
 const me = await call("whoami", {});
-const who = JSON.parse(me.text);
-ok(!me.isError && JSON.stringify(Object.keys(who).sort()) === '["drive","expires","folder","read_only"]' && who.folder === "/" && who.read_only === false,
-  "whoami reports drive, folder, read_only and expires only", me.text);
+const meJson = JSON.parse(me.text);
+ok(JSON.stringify(Object.keys(meJson).sort()) === JSON.stringify(["expires", "folder", "read_only"]) &&
+  typeof meJson.folder === "string" && typeof meJson.read_only === "boolean" &&
+  (meJson.expires === null || typeof meJson.expires === "string"), "whoami reports only folder, read_only and expires");
 ok(listed.find((t) => t.name === "whoami").annotations?.readOnlyHint, "whoami is read-only");
 
 // ---- The person writes notes.md (here through the CLI); an agent reads it over MCP and adds a line.

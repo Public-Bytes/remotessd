@@ -55,6 +55,15 @@ function explain(status, b, path) {
   return `Error ${status}${e ? " " + e : ""}: ${m || b.error || "request failed"}`;
 }
 
+// Tool hints for MCP clients (ChatGPT's directory review requires all three, as explicit booleans, on every tool).
+// openWorldHint is false for tools confined to the person's own drive, and true for the two that reach people or
+// servers outside it: clone_repository fetches any public Git URL, and add_team_members invites any email address.
+// destructiveHint is true for every write that can overwrite or remove content, even when history can undo it.
+const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const OVERWRITE = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+const ADD = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+const ADD_OPEN = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+
 function buildServer(call, limits = "", identity = null, api = null) {
   const server = new McpServer({ name: "remotessd", version: "0.1.0" }, {
     instructions: "remoteSSD is a shared drive that people and other agents use at the same time. Paths start with / (for example /notes.md). " + limits +
@@ -64,15 +73,15 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("whoami", {
     title: "Check this connection",
-    description: "Shows what this connection's key reaches, without touching any file: the drive id, the folder the key is limited to (\"/\" is the whole drive), whether it is read-only, and when it expires (null: never). Use it to check that the credential works before file operations.",
-    annotations: { readOnlyHint: true },
+    description: "Shows what this connection's key reaches, without touching any file: the folder the key is limited to (\"/\" is the whole drive), whether it is read-only, and when it expires (null: never). Use it to check that the credential works before file operations.",
+    annotations: READ,
   }, async () => text(JSON.stringify(identity)));
 
   server.registerTool("list_files", {
     title: "List a folder",
     description: `List the files and folders directly inside a folder on the shared drive. Returns one line per entry: type (file/folder/link), size in bytes, version, last change time (UTC), and path. Use path "/" for the top of the drive. At most ${LIST_MAX} entries come back per call; when there are more, the answer ends with a cursor to pass in the next call.`,
     inputSchema: { path: P.default("/"), cursor: z.string().optional().describe("Continuation returned by the preceding page.") },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ path, cursor }) => {
     const r = await call("list", { path, limit: LIST_MAX, cursor });
     const b = await json(r);
@@ -91,7 +100,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       offset: z.number().int().min(0).optional().describe("First byte to read. Default 0."),
       length: z.number().int().min(1).max(READ_MAX).optional().describe(`How many bytes to read. Default and maximum ${READ_MAX}.`),
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, ({ path, offset = 0, length = READ_MAX }) => readPart(path, {}, offset, length));
 
   // Shared by read_file and read_version; sel picks an old version ({vid} or {version}).
@@ -122,6 +131,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Write a file (last save wins)",
     description: "Create or replace a whole file on the shared drive. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
     inputSchema: { path: P, ...contentArgs },
+    annotations: OVERWRITE,
   }, async ({ path, content, encoding }) => {
     const body = toBytes(content, encoding);
     if (body.length > WRITE_MAX) return fail(`Content is ${body.length} bytes; MCP writes are limited to ${WRITE_MAX}. Use the remotessd CLI or API for big files.`);
@@ -138,6 +148,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       path: P, ...contentArgs,
       expected_version: z.number().int().min(0).describe("The version you read. 0 means: create the file only if it does not exist."),
     },
+    annotations: OVERWRITE,
   }, async ({ path, content, encoding, expected_version }) => {
     const body = toBytes(content, encoding);
     if (body.length > WRITE_MAX) return fail(`Content is ${body.length} bytes; MCP writes are limited to ${WRITE_MAX}.`);
@@ -156,7 +167,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Move or rename",
     description: "Move or rename a file or a whole folder in one atomic step. If a file already exists at the destination, it is replaced (like mv). A folder can only replace an empty folder. The destination's parent folder must exist.",
     inputSchema: { from: P.describe("Current path"), to: P.describe("New path") },
-    annotations: { destructiveHint: true },
+    annotations: OVERWRITE,
   }, async ({ from, to }) => {
     const r = await call("mv", { path: from, to });
     const b = await json(r);
@@ -168,7 +179,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Delete a file or empty folder",
     description: "Delete a file, a link, or an empty folder. Folders must be emptied first. Pass expected_version to delete a file only if it is still the version you read. Deleted files stay in history for 30 days: list_deleted finds them and undelete_file brings one back.",
     inputSchema: { path: P, expected_version: z.number().int().min(1).optional().describe("Only delete if the file is still at this version.") },
-    annotations: { destructiveHint: true },
+    annotations: OVERWRITE,
   }, async ({ path, expected_version }) => {
     let r = await call("rm", { path, ifVersion: expected_version });
     let b = await json(r);
@@ -182,6 +193,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Create a folder",
     description: "Create a folder, including any missing parent folders (like mkdir -p). Succeeds if the folder already exists.",
     inputSchema: { path: P },
+    annotations: ADD,
   }, async ({ path }) => {
     const parts = path.split("/").filter(Boolean);
     for (let i = 1; i <= parts.length; i++) {
@@ -213,6 +225,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       depth: z.number().int().min(0).optional().describe("Commits of history to fetch. Default 1; 0 = full history."),
       token: z.string().optional().describe("Access token for a private repository. Used for this clone only and not stored after it."),
     },
+    annotations: ADD_OPEN,
   }, async ({ url, path, ref, depth, token }) => {
     path = path || "/" + (url.replace(/\/+$/, "").split("/").pop() || "repo").replace(/\.git$/, "");
     const r = await call("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, path, ref, depth, token }) });
@@ -231,7 +244,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Follow a clone",
     description: "Report a clone job started with clone_repository: queued, running (with progress), done, or failed with the reason. Without a job id, lists the drive's recent clone jobs.",
     inputSchema: { job: z.string().optional().describe("The job id clone_repository returned.") },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ job }) => {
     const r = await call("clone", job ? { job } : {});
     const b = await json(r);
@@ -250,7 +263,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       cursor: z.string().optional().describe("Continuation returned by the preceding page."),
       limit: z.number().int().min(1).max(200).default(50),
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ query, path, in: where, limit, regex, cursor }) => {
     const r = await call("search", { q: query, path, in: where === "both" ? undefined : where, limit, regex: regex ? "1" : undefined, cursor });
     const b = await json(r);
@@ -276,7 +289,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       limit: z.number().int().min(1).max(200).optional().describe("Most versions to return."),
       before: z.number().int().min(1).optional().describe("Only versions older than this vid (to page through a long history)."),
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ path, limit, before }) => {
     const r = await call("versions", { path, limit, before });
     const b = await json(r);
@@ -298,7 +311,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       offset: z.number().int().min(0).optional().describe("First byte to read. Default 0."),
       length: z.number().int().min(1).max(READ_MAX).optional().describe(`How many bytes to read. Default and maximum ${READ_MAX}.`),
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ path, vid, version, offset = 0, length = READ_MAX }) => {
     if ((vid == null) === (version == null)) return fail("Pass exactly one of vid and version.");
     return readPart(path, vid != null ? { vid } : { version }, offset, length);
@@ -312,6 +325,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
       vid: z.number().int().min(1).describe("The version's vid from list_versions."),
       expected_version: z.number().int().min(1).optional().describe("Only restore if the file is still at this version."),
     },
+    annotations: OVERWRITE,
   }, async ({ path, vid, expected_version }) => {
     const r = await call("revert", { path, vid, ifVersion: expected_version }, { method: "POST" });
     const b = await json(r);
@@ -325,6 +339,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Bring back a deleted file",
     description: "Bring back a file deleted in the last 30 days, with the content it had when it was deleted. Fails if a file exists at that path now. Use list_deleted to find deleted files, or restore_version to bring one back with an older content.",
     inputSchema: { path: P },
+    annotations: ADD,
   }, async ({ path }) => {
     const r = await call("undelete", { path }, { method: "POST" });
     const b = await json(r);
@@ -338,7 +353,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "List deleted files",
     description: "List files deleted in the last 30 days inside a folder (and its subfolders) that do not exist now, newest delete first: when, size, which key deleted it, and path. Bring one back with undelete_file.",
     inputSchema: { path: P.default("/").describe("Folder to look in. Default: the whole drive."), limit: z.number().int().min(1).max(500).optional().describe("Most files to return.") },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ path, limit }) => {
     const r = await call("deleted", { path, limit });
     const b = await json(r);
@@ -352,7 +367,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Permanently delete recently deleted files",
     description: "Permanently remove the 30-day history of files that were deleted, so their space counts as free storage now. Pass a file or folder path, or / for every deleted file on the drive. This cannot be undone: undelete_file no longer brings them back. Files that exist now keep their history.",
     inputSchema: { path: P.describe("The deleted file or folder to empty, or / for the whole drive.") },
-    annotations: { destructiveHint: true },
+    annotations: OVERWRITE,
   }, async ({ path }) => {
     let removed = 0, freed = 0, b;
     do {
@@ -367,6 +382,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Ask for access to more folders",
     description: "Ask the person for access beyond what this connection reaches now (see whoami), for example a folder they just made. They get an email with a link and a code, choose what to add, and approve; the folder is then added to this same connection, so you keep everything you reach now and keep using this connection. Show them the code that comes back, then call check_access_request every few seconds until it is approved or denied. Don't start a new sign-up or ask for a new key to get more access: a new key would replace this one and lose what it reaches.",
     inputSchema: { folder: z.string().optional().describe("The folder to ask for, for example /projects/site. Leave it out to let the person choose (they may also give the whole drive).") },
+    annotations: ADD,
   }, async ({ folder }) => {
     if (!api) return fail("This connection can't ask for more access.");
     const r = await api("POST", "/api/join/widen", folder ? { folder } : {});
@@ -379,7 +395,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     title: "Check an access request",
     description: "Checks a request made with request_access. Answers pending (ask again in a few seconds), approved (this connection now also reaches what was added; call whoami to see all of it), denied or expired.",
     inputSchema: { join_id: z.string(), poll_secret: z.string() },
-    annotations: { readOnlyHint: true },
+    annotations: READ,
   }, async ({ join_id, poll_secret }) => {
     if (!api) return fail("This connection can't check access requests.");
     const r = await api("POST", "/api/join/poll", { join_id, poll_secret });
@@ -390,17 +406,21 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("add_team_members", {
     title: "Ask to add people to the team drive",
-    description: "Ask to add people to this Team drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Needs the Team plan, a seat for each person (the owner uses one), and a connection to the whole drive that can write; a member's connection can't ask.",
+    description: "Ask to add people to this shared drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Only the owner's connection with write access to the whole drive can make this request.",
     inputSchema: { emails: z.array(z.string()).min(1).max(100).describe("Email addresses to add, for example [\"ana@company.com\", \"li@company.com\"]") },
+    annotations: ADD_OPEN,
   }, async ({ emails }) => {
     if (!api) return fail("This connection can't ask to add members.");
     const r = await api("POST", "/api/members/request", { emails });
-    if (!r.ok) return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${r.error || "request failed"}`);
+    if (!r.ok) {
+      const reason = (r.status === 402 || (r.status === 403 && /\bteam plan\b/i.test(r.error || ""))) ? "Adding members is unavailable for this drive." : (r.error || "request failed");
+      return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${reason}`);
+    }
     const lines = [`Nobody is added yet. Ask the drive's owner to open this link and confirm: ${r.confirm_url}`,
       `Asked to add (${r.emails.length}): ${r.emails.join(", ")}`];
     if (r.invalid.length) lines.push(`Left out, not valid or the owner's own address: ${r.invalid.join(", ")}`);
     if (r.already_members.length) lines.push(`Already members: ${r.already_members.join(", ")}`);
-    if (r.seats_free < r.emails.length - r.already_members.length) lines.push(`Only ${r.seats_free} seat(s) are free; the owner can add seats in Billing before confirming.`);
+    if (r.seats_free < r.emails.length - r.already_members.length) lines.push("The drive does not have room for everyone on this list. The owner can review the request before confirming.");
     lines.push(`The link works once and expires in ${Math.round(r.expires_in / 86400)} days.`);
     return text(lines.join("\n"));
   });
@@ -455,7 +475,7 @@ const mcpHandler = {
     const drive = (ctx.props.raw && m[1]) || env.DEFAULT_DRIVE || "-";
     const k = me.key || {};
     const limits = [k.folder && k.folder !== "/" ? `only the folder ${k.folder} and what is inside it` : "", k.readOnly ? "read-only (writes are refused)" : ""].filter(Boolean);
-    const who = { drive: me.drive, folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
+    const who = { folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
     const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "", who,
       (method, path, body) => driveApi(env)(method, path, { key, body }));
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -504,10 +524,23 @@ function makeProvider(env, origin) {
   });
 }
 
+// OpenAI's domain verification for the ChatGPT plugin directory: the exact token from the submission portal, as
+// plain text. The token is the OPENAI_APPS_CHALLENGE setting (npx wrangler secret put OPENAI_APPS_CHALLENGE), so a
+// new token needs no code change; with it unset the path answers 404.
+const CHALLENGE_PATH = "/.well-known/openai-apps-challenge";
+function openaiChallenge(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
+  const token = String(env.OPENAI_APPS_CHALLENGE || "").trim();
+  const headers = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" };
+  if (!token) return new Response("not found: no OpenAI apps challenge token is set on this server\n", { status: 404, headers });
+  return new Response(request.method === "HEAD" ? null : token, { headers });
+}
+
 let provider = null, providerFor = null;
 export default {
   async fetch(request, env, ctx) {
     request = await unforward(request, env);
+    if (new URL(request.url).pathname === CHALLENGE_PATH) return openaiChallenge(request, env);
     const origin = new URL(request.url).origin;
     const want = resourceOf(env, origin);
     if (!provider || providerFor !== want) { provider = makeProvider(env, origin); providerFor = want; }
