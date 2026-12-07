@@ -493,7 +493,9 @@ Run from a Linux host on 2026-12-02: `initialize`, `tools/list` and `whoami` wit
 - **A file tool fails but `whoami` works.** The path is outside the key's folder (`EACCES`), the key is read-only (`EROFS`), or the drive is over its limit (`EQUOTA`).
 - Service status: https://status.remotessd.com. Support: support@remotessd.com, with the `request_id`.
 
-#### Add remoteSSD to claude.ai (custom connector)
+#### Add remoteSSD to claude.ai
+
+remoteSSD is in Claude's connector directory: open [claude.ai/directory/remotessd](https://claude.ai/directory/remotessd) and connect it, then sign in and choose the access as in steps 3 to 5. To add it by hand as a custom connector instead:
 
 1. In claude.ai, open Settings, then Connectors, and choose "Add custom connector". On a Team or Enterprise plan an owner adds it under the organization's connector settings first.
 2. Name it `remoteSSD` and paste the URL, `https://mcp.remotessd.com/mcp`. Leave the OAuth client ID and secret empty: claude.ai registers itself.

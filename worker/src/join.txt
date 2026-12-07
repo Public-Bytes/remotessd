@@ -26,9 +26,12 @@ If your client supports remote MCP servers with OAuth (claude.ai connectors, Cla
 the person adds the MCP endpoint and signs in by email in their browser. They choose the whole drive or one
 folder, read-write or read-only. No key passes through you.
 
-- claude.ai: Settings, Connectors, "Add custom connector", URL {{MCP_URL}}, then Connect.
+- claude.ai: remoteSSD is in Claude's connector directory. Open https://claude.ai/directory/remotessd and
+  connect it. (Or Settings, Connectors, "Add custom connector", URL {{MCP_URL}}, then Connect.)
 - Claude Code: `claude mcp add --transport http remotessd {{MCP_URL}}`, then `/mcp`, remotessd, Authenticate.
 - Cursor: {"mcpServers":{"remotessd":{"url":"{{MCP_URL}}"}}} in ~/.cursor/mcp.json, then "Needs login".
+- Codex CLI: `codex mcp add remotessd --url {{MCP_URL}}`. If the person approves on a phone or on another
+  computer, finish it yourself: see https://remotessd.com/agents/connect#when-the-person-approves-on-another-device
 
 If the person already made an agent key in the web app (Agent keys, New key), send it as
 `Authorization: Bearer <key>` to the MCP endpoint instead.
