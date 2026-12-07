@@ -32,7 +32,7 @@ const tails = tail ? [tail] : [];
 // TEST_KEY mode: the sign-in link for `next` (or a plain one), straight from the drive Worker.
 async function testLink(next) {
   const r = await fetch(`${DRIVE_URL}/api/auth/request`, { method: "POST", headers: { "content-type": "application/json", "x-test-key": TEST_KEY },
-    body: JSON.stringify({ email: EMAIL, next }) });
+    body: JSON.stringify({ email: EMAIL, next, captcha: process.env.TURNSTILE_TOKEN || "XXXX.DUMMY.TOKEN.XXXX" }) });
   const j = await r.json();
   if (!j.testLink) throw new Error("no testLink: " + JSON.stringify(j));
   return j.testLink;
