@@ -311,3 +311,10 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .when-time select { height: 32px; font-size: 13px; padding: 0 8px; }
 .when-foot { display: flex; justify-content: flex-end; }
 .side .foot > span { padding: 0 8px; }
+
+/* Agent requests waiting for approval: the banner on every page and the rows on Agent keys. */
+.req-banner { display: flex; align-items: center; gap: 10px; border-color: var(--accent); background: var(--warn-bg); color: var(--ink); margin-bottom: 16px; }
+.req-banner > span { flex: 1; min-width: 0; }
+.req-banner .btn { flex: none; }
+.key-row.pending { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
+.key-row.pending .grow { flex: 1; min-width: 0; }

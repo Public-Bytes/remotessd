@@ -14,6 +14,8 @@ const EXPIRY = [
 
 export function Keys() {
   const keys = useAsync(() => api.keys(), []);
+  const pending = useAsync(() => api.joinPending(), []);
+  const waiting = pending.data?.requests || [];
   const [creating, setCreating] = useState(false);
   const [made, setMade] = useState<(Key & { key: string }) | null>(null);
   const [off, setOff] = useState<Key | null>(null);
@@ -27,6 +29,29 @@ export function Keys() {
         <button className="primary" onClick={() => setCreating(true)}><Icon n="plus" />New key</button>
       </div>
       <p className="muted">Give each agent its own key, so you can tell its access apart and turn it off without touching anything else. A key can be limited to one folder, made read-only, or set to expire. See <Link to="/connect">Connect</Link> for where to paste it.</p>
+      {waiting.length > 0 && (
+        <section className="stack" data-testid="pending-requests" style={{ gap: 8 }}>
+          <h2 style={{ fontSize: 15, margin: 0 }}>Waiting for your approval</h2>
+          <div className="card flush">
+            {waiting.map((r) => (
+              <div className="key-row pending" key={r.id}>
+                <div className="grow">
+                  <b>{r.agent}</b>
+                  <div className="small muted">
+                    {r.widen_from ? <>More access{r.folder && r.folder !== "/" ? <>: add <code>{r.folder}</code></> : null}. It reaches <code>{r.widen_from}</code> now.</> : "A new agent asks to connect."}
+                    {" "}Code <code>{r.code}</code>, expires {fmtWhen(r.expires)}.
+                  </div>
+                </div>
+                <button onClick={async () => {
+                  try { await api.joinDecide(r.id, false, "/", false); toast(`Denied ${r.agent}`); } catch (e) { toast(e instanceof ApiError ? e.message : "Couldn't deny it"); }
+                  pending.reload();
+                }}>Deny</button>
+                <a className="btn primary" href={"/join?id=" + r.id}>Review</a>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {keys.error && <div className="notice err">{String(keys.error.message || keys.error)}</div>}
       <div className="card flush">
         {keys.loading && !keys.data ? <div className="empty">Loading…</div> : active.length === 0 ? (

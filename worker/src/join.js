@@ -84,9 +84,9 @@ export async function joinApi(req, env, u, path, keyStub) {
     const g = await emailGuard(env, req, email, "joins");
     if (g.status) return refusal(g);
     const id = "j_" + hexr(12), token = b64url(rand(32)), secret = b64url(rand(32)), c = code();
-    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires,new_addr,widen_key,widen_from,folder) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)")
+    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires,new_addr,widen_key,widen_from,folder,drive) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)")
       .bind(id, email, name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL, g.isNew ? 1 : 0,
-        widen ? widen.key : null, widen ? widen.from : null, widen && widen.folder ? widen.folder : null).run();
+        widen ? widen.key : null, widen ? widen.from : null, widen && widen.folder ? widen.folder : null, widen ? widen.drive : null).run();
     const link = `${publicUrl(env, u)}/join?token=${token}`;
     const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
     // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
@@ -142,7 +142,7 @@ export async function joinApi(req, env, u, path, keyStub) {
     if (!email) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
     const folder = b.folder ? norm(b.folder) : null;
     if (folder && folder.length > 1000) return J({ errno: "EINVAL", error: "folder path is too long" }, 400);
-    return start(email, who.key.name, { key: who.key.id, from: who.key.folder, folder });
+    return start(email, who.key.name, { key: who.key.id, from: who.key.folder, folder, drive: k.drive });
   }
 
   // The approval page opens the emailed link with this POST (a GET never uses it up, so mail scanners
@@ -184,6 +184,21 @@ export async function joinApi(req, env, u, path, keyStub) {
   };
   const view = (row) => ({ id: row.id, agent: row.agent, code: row.code, email: row.email, status: statusOf(row, now), expires: row.expires,
     folder: row.folder || "/", read_only: !!row.ro, widen_from: row.widen_from || null });
+
+  // The person's requests waiting for approval, for the app's banner and Agent keys: requests for their email
+  // that are for this drive (more access for one of its keys) or for no drive yet (a new agent).
+  if (path === "/api/join/pending" && req.method === "GET") {
+    const k = await keyStub(tok);
+    if (!k) return J({ errno: "EAUTH", error: "sign in first" }, 401);
+    const who = await k.stub.op("whoami", {}, k.auth);
+    if (who.status !== 200) return J(who, who.status);
+    if (who.key.kind !== "session") return J({ errno: "EACCES", error: "this needs a signed-in session, not an agent key" }, 403);
+    const email = who.key.member || (await db.prepare("SELECT email FROM accounts WHERE drive=?").bind(k.drive).first())?.email;
+    if (!email) return J({ requests: [] });
+    const rows = (await db.prepare("SELECT * FROM joins WHERE email=? AND status='pending' AND expires>? AND (drive IS NULL OR drive=?) ORDER BY created DESC LIMIT 20")
+      .bind(email, now, k.drive).all()).results;
+    return J({ requests: rows.map(view) });
+  }
 
   if (path === "/api/join/info" && req.method === "GET") {
     const p = await forPerson(u.searchParams.get("id"));

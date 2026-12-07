@@ -128,7 +128,7 @@ export function Encryption() {
           {holds && (
             <section className="card stack" data-testid="e2ee-grant-card">
               <h2>Get a key for this browser</h2>
-              <p className="muted">Your files already work here without one. A key in this browser is needed to approve devices, re-key the drive or turn on end-to-end mode. You also get a recovery kit to keep somewhere safe.</p>
+              <p className="muted">Your files already work here without one. A key in this browser is needed to approve your other browsers and computers (each shows a code to compare), re-key the drive or turn on end-to-end mode. Agents asking for folders are approved on Agent keys, not here. You also get a recovery kit to keep somewhere safe.</p>
               <div className="acts"><button className="primary" data-testid="e2ee-grant" onClick={async () => {
                 try { const r = await enc.grant(session.drive!, deviceLabel()); setKit(r.kit); toast(`This browser's key is kept in ${r.where}.`); load(); } catch (e) { setErr(say(e)); }
               }}>Get a key</button></div>

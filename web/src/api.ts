@@ -114,6 +114,7 @@ export const api = {
   link: (path: string) => post<{ url: string; expires: number }>("/api/links", { path }),
   joinOpen: (token: string) => post<{ session: string; drive: string; created: boolean; account: { email: string; plan: string }; join: JoinReq }>("/api/join/open", { token }, false),
   joinInfo: (id: string) => json<JoinReq>(`/api/join/info?id=${encodeURIComponent(id)}`),
+  joinPending: () => json<{ requests: JoinReq[] }>("/api/join/pending"),
   joinDecide: (join_id: string, approve: boolean, folder: string, read_only: boolean) => post<JoinReq>("/api/join/decide", { join_id, approve, folder, read_only }),
   members: () => json<Members>("/api/members"),
   addMember: (email: string) => post<{ ok: boolean; members: Member[] }>("/api/members", { email }),

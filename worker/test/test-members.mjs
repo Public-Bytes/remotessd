@@ -254,10 +254,17 @@ ok(r.status === 202 && !sql.prepare("SELECT 1 FROM accounts WHERE email='empty@e
   ok(r.status === 400, "a signed-in session can't ask to widen (only an agent key)");
   const j2 = await call("POST", "/api/join/widen", { key: K, body: { folder: "/codex" } });
   ok(j2.status === 200 && j2.join_id && j2.code && j2.testLink, "the agent asks for /codex with its own key");
+  r = await call("GET", "/api/join/pending", { key: W });
+  ok(r.status === 200 && r.requests.length === 1 && r.requests[0].id === j2.join_id && r.requests[0].code === j2.code && r.requests[0].widen_from === "/claude",
+    "the owner's app lists the waiting request with its code, without the email");
+  r = await call("GET", "/api/join/pending", { key: K });
+  ok(r.status === 403, "an agent key can't list waiting requests");
   const o2 = await call("POST", "/api/join/open", { body: { token: tok(j2.testLink) } });
   ok(o2.status === 200 && o2.join.widen_from === "/claude" && o2.join.folder === "/codex", "the approval page shows what it reaches now and the folder it asks for");
   r = await call("POST", "/api/join/decide", { key: o2.session, body: { join_id: j2.join_id, approve: true, folder: "/codex" } });
   ok(r.status === "approved" && JSON.stringify(r.folders) === '["/claude","/codex"]', `approving adds /codex to the same key (${JSON.stringify(r.folders)})`);
+  r = await call("GET", "/api/join/pending", { key: W });
+  ok(r.status === 200 && r.requests.length === 0, "once approved, it's no longer listed as waiting");
   const p2 = await call("POST", "/api/join/poll", { body: { join_id: j2.join_id, poll_secret: j2.poll_secret } });
   ok(p2.status === "approved" && p2.key === null && p2.widened && p2.key_id === k1.key_id, "the agent's poll says approved, with no new key");
   r = await call("POST", "/api/join/poll", { body: { join_id: j2.join_id, poll_secret: j2.poll_secret } });
