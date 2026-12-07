@@ -12,6 +12,7 @@
 //                             kept (encrypted) in the grant's props; access tokens carry it to the drive.
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import { ICON_URL } from "./icon.js";
+import { card } from "../../worker/src/page.js";
 
 const PENDING_TTL = 30 * 60; // seconds
 const SESSION_TTL = 15 * 60;
@@ -24,14 +25,9 @@ const SAFE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-contro
 function page(title, body, { status = 200, headers } = {}) {
   const h = new Headers(headers);
   for (const [k, v] of Object.entries(SAFE_HEADERS)) if (!h.has(k)) h.set(k, v);
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title><link rel="icon" href="${ICON_URL}" type="image/svg+xml">
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:3em auto;padding:0 16px;color:#222;background:#fff}
-input[type=email],input[type=text]{font:inherit;padding:.4em;width:100%;box-sizing:border-box}button{font:inherit;padding:.45em 1.1em;margin:.6em .4em 0 0}
-button.provider{display:inline-flex;align-items:center;gap:8px}fieldset{border:1px solid #ccc;border-radius:6px;margin:1em 0}.warn{background:#fff4d6;padding:.6em;border-radius:6px}.muted{color:#666;font-size:.9em}
-@media (prefers-color-scheme:dark){body{background:#161616;color:#eee}.warn{background:#4a3c10}.muted{color:#aaa}fieldset{border-color:#555}}</style>
-<h1>remoteSSD</h1>${body}`, { status, headers: h });
+  return card(title, body, { status, headers: h, icon: ICON_URL });
 }
-const errorPage = (msg, status = 400) => page("remoteSSD sign-in", `<p>${esc(msg)}</p>`, { status });
+const errorPage = (msg, status = 400) => page("remoteSSD sign-in", `<h1>Sign-in stopped</h1><p class="error" role="alert">${esc(msg)}</p>`, { status });
 
 const cookieOf = (req) => ((req.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([0-9a-f]{36})`)) || [])[1] || null;
 const pkey = (id) => `rssd-signin:${id}`;
@@ -83,13 +79,12 @@ function signinForm(env, p, details, id, note = "", links = {}) {
   const ts = turnstile(env);
   const buttons = [["google", "Google"], ["github", "GitHub"]].filter(([k]) => links[k])
     .map(([k, n]) => `<button class="provider" name="provider" value="${k}">${MARKS[k]}Continue with ${n}</button>`).join("");
-  const other = buttons ? `<form method="post" action="/authorize/oauth"><input type="hidden" name="p" value="${id}">${buttons}</form>` : "";
-  return page("Connect to remoteSSD", `${ts.head}<p><strong>${esc(details.clientName)}</strong> wants to connect to your remoteSSD drive.</p>
-${note}<form method="post" action="/authorize/email" id="signin"><input type="hidden" name="p" value="${id}">
-<p><label>Your email<br><input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}"></label></p>
-${ts.widget}<button>Email me a sign-in code</button></form>${ts.script}
-${other}
-<p class="muted">You'll choose what it may access after you sign in. New to remoteSSD? Signing in creates your account and drive.</p>`);
+  const other = buttons ? `<form method="post" action="/authorize/oauth" class="stack"><input type="hidden" name="p" value="${id}">${buttons}</form><div class="or">or</div>` : "";
+  return page("Connect to remoteSSD", `${ts.head}<h1>Connect ${esc(details.clientName)} to your drive</h1>
+<p class="muted">Sign in to remoteSSD. You'll choose what it can reach on the next step. New to remoteSSD? Signing in creates your account and drive.</p>
+${note}${other}<form method="post" action="/authorize/email" id="signin"><input type="hidden" name="p" value="${id}">
+<label class="field">Email<input type="email" name="email" required autocomplete="email" value="${esc(p.email || "")}" placeholder="you@example.com"></label>
+${ts.widget}<button class="primary">Email me a sign-in code</button></form>${ts.script}`);
 }
 
 function consentPage(details, handle, id, p, folders) {
@@ -97,20 +92,20 @@ function consentPage(details, handle, id, p, folders) {
     ? `Published by <strong>${esc(details.clientDomain)}</strong>.`
     : "This app registered itself, so its name is not verified.";
   const list = folders.map((f) => `<option value="${esc(f)}">`).join("");
-  return page("Allow access?", `<p>Signed in as <strong>${esc(p.email)}</strong>.</p>
-<h2>Allow ${esc(details.clientName)} to use your drive?</h2>
-<p>${origin} Access will be sent to <strong>${esc(details.redirectHost)}</strong>.</p>
+  return page("Allow access?", `<h1>Allow ${esc(details.clientName)} to use your drive?</h1>
+<p class="muted">Signed in as <strong>${esc(p.email)}</strong>. ${origin} Access will be sent to <strong>${esc(details.redirectHost)}</strong>.</p>
 ${details.redirectIsLoopback ? `<p class="warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started connecting from it.</p>` : ""}
 <form method="post" action="/authorize/consent"><input type="hidden" name="handle" value="${esc(handle)}"><input type="hidden" name="p" value="${id}">
-<fieldset><legend>Which files</legend>
-<label><input type="radio" name="where" value="all" checked> The whole drive</label><br>
-<label><input type="radio" name="where" value="folder"> Only this folder:</label>
-<input type="text" name="folder" list="folders" placeholder="/projects/site" autocomplete="off"><datalist id="folders">${list}</datalist></fieldset>
-<fieldset><legend>What it may do</legend>
-<label><input type="radio" name="mode" value="rw" checked> Read and change files</label><br>
-<label><input type="radio" name="mode" value="ro"> Only read files</label></fieldset>
-<p class="muted">This creates an agent key named "MCP: ${esc(details.clientName.slice(0, 80))}". Turn it off any time in your keys, and the app loses access at once.</p>
-<button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button></form>`, {});
+<fieldset><legend>What it can reach</legend>
+<label class="opt"><input type="radio" name="where" value="all" checked><span>The whole drive</span></label>
+<label class="opt"><input type="radio" name="where" value="folder"><span class="opt-body"><span>One folder<span class="tiny">It can't see anything outside it.</span></span>
+<input type="text" name="folder" list="folders" placeholder="/projects/site" autocomplete="off" aria-label="Folder"></span></label><datalist id="folders">${list}</datalist></fieldset>
+<fieldset><legend>What it can do</legend>
+<label class="opt"><input type="radio" name="mode" value="rw" checked><span>Read and change files</span></label>
+<label class="opt"><input type="radio" name="mode" value="ro"><span>Only read files</span></label></fieldset>
+<div class="actions"><button name="decision" value="deny">Deny</button><button class="primary" name="decision" value="approve">Allow</button></div>
+<p class="tiny">This creates an agent key named "MCP: ${esc(details.clientName.slice(0, 80))}". Turn it off any time in Agent keys, and the app loses access at once.</p></form>
+<script>document.querySelector('[name=folder]').addEventListener('focus',()=>{document.querySelector('[name=where][value=folder]').checked=true})</script>`, {});
 }
 
 async function showConsent(env, oauth, p, id) {
@@ -158,10 +153,10 @@ export async function signin(req, env) {
       p.challenge = r.challenge;
       p.email = email.toLowerCase();
       await savePending(env, id, p);
-      return page("Check your email", `<p>Enter the six-digit code we sent to <strong>${esc(email)}</strong>. It expires in 15 minutes.</p>
+      return page("Check your email", `<h1>Check your email</h1><p class="muted">Enter the six-digit code we sent to <strong>${esc(email)}</strong>. It expires in 15 minutes.</p>
 <form method="post" action="/authorize/verify"><input type="hidden" name="p" value="${esc(id)}">
-<label>Sign-in code <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus required></label>
-<button>Continue</button></form>`);
+<label class="field">Sign-in code<input class="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus required></label>
+<button class="primary">Continue</button></form>`);
     }
 
     // Google or GitHub: the drive Worker's sign-in sends the browser back to /authorize/verify with a
@@ -189,7 +184,7 @@ export async function signin(req, env) {
       }
       // Posting needs a click or script, so a mail scanner that opens the link doesn't use it up.
       return page("Signing in", `<form method="post" action="/authorize/verify"><input type="hidden" name="p" value="${esc(id)}">
-<input type="hidden" name="token" value="${esc(token)}"><p>Signing in…</p><noscript><button>Continue</button></noscript></form>
+<input type="hidden" name="token" value="${esc(token)}"><h1>Signing in…</h1><noscript><button class="primary">Continue</button></noscript></form>
 <script>document.forms[0].submit()</script>`);
     }
 

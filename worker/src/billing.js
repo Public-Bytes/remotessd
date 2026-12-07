@@ -13,6 +13,7 @@
 // incomplete, incomplete_expired, paused) gives Free. A cancel from the portal takes effect at the period end,
 // when Stripe ends the subscription; a failed renewal keeps the plan while Stripe retries, then Stripe ends it.
 import { PLANS, limitsFor } from "./plans.js";
+import { card } from "./page.js";
 
 const VERSION = "2025-03-31.basil"; // keep in step with billing/stripe-setup.mjs
 const LOOKUP = { starter: "remotessd_starter_monthly", personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
@@ -163,9 +164,10 @@ async function webhook(req, env) {
 export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/webhook" && req.method === "POST") return webhook(req, env);
   if (path === "/api/billing/done" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
-<body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p>${u.searchParams.get("ok") ? "Thanks! Your plan is updated in a few seconds." : "No change was made."} You can close this tab.</p>`,
-      { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    const ok = u.searchParams.get("ok");
+    return card("remoteSSD billing", `<h1 class="center">${ok ? "Your plan is changing" : "No change was made"}</h1>
+<p class="muted center">${ok ? "Your plan updates within a few seconds." : "Your plan is the same as before."} You can close this tab.</p>
+<a class="btn primary" href="/">Open your drive</a>`);
   }
   const s = await session(req);
   if (s.error) return s.error;

@@ -21,6 +21,7 @@
 // Configuration per provider: GOOGLE_CLIENT_ID (var) and GOOGLE_CLIENT_SECRET (secret); GITHUB_CLIENT_ID (var)
 // and GITHUB_CLIENT_SECRET (secret). The redirect URI registered with the provider is
 // PUBLIC_URL + /api/auth/<provider>/callback. A provider without both values answers 404.
+import { card } from "./page.js";
 
 const PROVIDERS = {
   google: {
@@ -98,13 +99,11 @@ function failTo(env, u, next, msg) {
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 function codePage(name, code) {
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in code</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
-<body style="font:16px/1.5 system-ui,sans-serif;max-width:30em;margin:3em auto;padding:0 16px;text-align:center"><h1>remoteSSD</h1>
-<p>You signed in with ${esc(name)}. Enter this code in the remoteSSD app:</p>
-<p style="font:600 40px/1.2 ui-monospace,monospace;letter-spacing:.15em;margin:.6em 0" data-testid="app-code">${esc(code)}</p>
-<p style="color:#666;font-size:.9em">It works once and expires in 15 minutes. You can close this tab afterwards.</p>`,
-    { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
-      "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'", "set-cookie": clearCookie } });
+  return card("remoteSSD sign-in code", `<h1 class="center">Enter this code in the remoteSSD app</h1>
+<p class="muted center">You signed in with ${esc(name)}.</p>
+<p class="bigcode" data-testid="app-code">${esc(code)}</p>
+<p class="tiny center">It works once and expires in 15 minutes. You can close this tab afterwards.</p>`,
+    { headers: { "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'", "set-cookie": clearCookie } });
 }
 
 // `mintLink(email)` stores a one-time sign-in link for a verified address and returns its token;

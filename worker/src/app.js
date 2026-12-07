@@ -18,6 +18,7 @@ import { oauthSignIn, signInLinks } from "./oauth.js";
 import { joinApi, joinTxt, publicUrl } from "./join.js";
 import { PLANS } from "./plans.js";
 import { releases } from "./releases.js";
+import { card } from "./page.js";
 
 export { hintFor };
 
@@ -166,14 +167,14 @@ async function api(req, env, u) {
   // The emailed link opens this page, which signs in with a POST. A GET never uses up the link, so mail
   // scanners that open links can't spend it.
   if (path === "/api/auth/verify" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD sign-in</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
-<body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p id="m">Signing in…</p><script>
-const t=new URLSearchParams(location.search).get("token");
+    return card("remoteSSD sign-in", `<h1 id="h" class="center">Signing in…</h1><p id="m" class="muted center"></p>
+<a id="go" class="btn primary" href="/" hidden>Open your drive</a><script>
+const t=new URLSearchParams(location.search).get("token"),h=document.getElementById("h"),m=document.getElementById("m");
 fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({token:t})}).then(r=>r.json()).then(j=>{
- if(!j.session){document.getElementById("m").textContent=j.error||"Sign-in failed.";return}
+ if(!j.session){h.textContent="Sign-in failed";const e=j.error||"Open the newest link we sent, or request a new one.";m.textContent=e.charAt(0).toUpperCase()+e.slice(1)+(/[.!?]$/.test(e)?"":".");return}
  try{localStorage.setItem("remotessd_session",j.session)}catch{}
- document.getElementById("m").textContent="Signed in as "+j.account.email+(j.created?". Your drive is ready.":".");
-});</script>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+ h.textContent=j.created?"Your drive is ready":"You're signed in";m.textContent="Signed in as "+j.account.email+".";document.getElementById("go").hidden=false;
+});</script>`, { headers: { "referrer-policy": "no-referrer" } });
   }
 
   if (path === "/api/auth/verify" && req.method === "POST") {
