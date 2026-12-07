@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 import { chunks as cdcChunks } from "./cdc.js";
 import { badName, goodBranch, OID } from "./gitnames.js";
 import { serverCrypt } from "./e2ee-server.js";
+import { inScope } from "./scope.js";
 import { sealLink, OVERHEAD } from "../../cli/e2ee.mjs";
 
 const INLINE = 64 * 1024; // as in drive.js: files up to this size are stored as small files
@@ -60,7 +61,6 @@ const sha256hex = (b) => createHash("sha256").update(b).digest("hex");
 const err = (status, errno, error, extra) => ({ status, errno, error, ...extra });
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
 const parentOf = (p) => p.slice(0, Math.max(p.lastIndexOf("/"), 0)) || "/";
-const inScope = (scope, p) => !scope || p === scope || p.startsWith(scope + "/");
 const month = () => new Date().toISOString().slice(0, 7);
 const TYPES = ["", "commit", "tree", "blob", "tag"];
 

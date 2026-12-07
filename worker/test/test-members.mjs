@@ -235,5 +235,61 @@ r = await call("POST", "/api/admin/accounts/delete", { body: { email: "empty@exa
 ok(r.status === 202 && !sql.prepare("SELECT 1 FROM accounts WHERE email='empty@example.com'").get() && sql.prepare("SELECT finished FROM deletions WHERE drive=?").get("e".repeat(20)).finished,
   `an account whose drive was never set up is erased (${r.status})`);
 
+// ---- an agent asks for more access on its key (POST /api/join/widen): the key gains the folder, keeps the old one
+{
+  const wf = (key, path, text) => worker.fetch(new Request("https://app.example.com/d/-/write?" + new URLSearchParams({ path }), { method: "POST", headers: { authorization: "Bearer " + key, "x-test-key": "tk" }, body: text }), env, ctx);
+  const tok = (link) => new URL(link).searchParams.get("token");
+  const w = await signIn("wide@example.com"), W = w.session;
+  for (const [p, t] of [["/claude/a.txt", "alpha needle"], ["/codex/b.txt", "beta needle"], ["/other/c.txt", "gamma needle"], ["/claude/sub/d.txt", "delta"]]) await wf(W, p, t);
+  const j1 = await call("POST", "/api/join", { body: { email: "wide@example.com", agent: "Wide agent" } });
+  const o1 = await call("POST", "/api/join/open", { body: { token: tok(j1.testLink) } });
+  await call("POST", "/api/join/decide", { key: o1.session, body: { join_id: j1.join_id, approve: true, folder: "/claude" } });
+  const k1 = await call("POST", "/api/join/poll", { body: { join_id: j1.join_id, poll_secret: j1.poll_secret } });
+  const K = k1.key;
+  ok(k1.status === "approved" && k1.folder === "/claude", "the agent's first key reaches /claude");
+  r = await call("GET", "/d/-/list?path=/codex", { key: K });
+  ok(r.status === 403, "before widening, /codex is refused");
+
+  r = await call("POST", "/api/join/widen", { key: W, body: { folder: "/codex" } });
+  ok(r.status === 400, "a signed-in session can't ask to widen (only an agent key)");
+  const j2 = await call("POST", "/api/join/widen", { key: K, body: { folder: "/codex" } });
+  ok(j2.status === 200 && j2.join_id && j2.code && j2.testLink, "the agent asks for /codex with its own key");
+  const o2 = await call("POST", "/api/join/open", { body: { token: tok(j2.testLink) } });
+  ok(o2.status === 200 && o2.join.widen_from === "/claude" && o2.join.folder === "/codex", "the approval page shows what it reaches now and the folder it asks for");
+  r = await call("POST", "/api/join/decide", { key: o2.session, body: { join_id: j2.join_id, approve: true, folder: "/codex" } });
+  ok(r.status === "approved" && JSON.stringify(r.folders) === '["/claude","/codex"]', `approving adds /codex to the same key (${JSON.stringify(r.folders)})`);
+  const p2 = await call("POST", "/api/join/poll", { body: { join_id: j2.join_id, poll_secret: j2.poll_secret } });
+  ok(p2.status === "approved" && p2.key === null && p2.widened && p2.key_id === k1.key_id, "the agent's poll says approved, with no new key");
+  r = await call("POST", "/api/join/poll", { body: { join_id: j2.join_id, poll_secret: j2.poll_secret } });
+  ok(r.status === "approved" && r.widened, "polling again still says approved");
+
+  r = await call("GET", "/api/me", { key: K });
+  ok(JSON.stringify(r.key.folders) === '["/claude","/codex"]' && r.key.folder === "/claude, /codex", `the same key now lists both folders (${r.key.folder})`);
+  r = await call("GET", "/d/-/list?path=/", { key: K });
+  ok(r.status === 200 && r.entries.map((e) => e.path).sort().join() === "/claude,/codex", `listing the top shows both folders and not /other (${r.entries && r.entries.map((e) => e.path)})`);
+  r = await call("GET", "/d/-/stat?path=/claude/a.txt", { key: K });
+  const r2 = await call("GET", "/d/-/stat?path=/codex/b.txt", { key: K });
+  const r3 = await call("GET", "/d/-/stat?path=/other/c.txt", { key: K });
+  ok(r.status === 200 && r2.status === 200 && r3.status === 403 && /\/claude, \/codex/.test(r3.error), "both folders work, /other is refused and the error names both");
+  r = await call("GET", "/d/-/search?path=/&q=needle", { key: K });
+  ok(r.status === 200 && r.results.map((x) => x.path).sort().join() === "/claude/a.txt,/codex/b.txt", `search from the top finds files in both folders only (${r.results && r.results.map((x) => x.path)})`);
+  r = await call("GET", "/d/-/tree?path=/", { key: K });
+  const tp = (r.entries || []).map((e) => e.path);
+  ok(r.status === 200 && tp.includes("/claude/sub/d.txt") && tp.includes("/codex/b.txt") && !tp.some((p) => p.startsWith("/other")), `a tree walk from the top covers both folders only (${tp.length} entries)`);
+  r = await call("GET", "/d/-/tree?path=/&limit=2", { key: K });
+  const seen = [...r.entries.map((e) => e.path)];
+  for (let i = 0; r.next && i < 10; i++) { r = await call("GET", "/d/-/tree?path=/&limit=2&after=" + encodeURIComponent(JSON.stringify(r.next)), { key: K }); seen.push(...(r.entries || []).map((e) => e.path)); }
+  ok(JSON.stringify([...new Set(seen)].sort()) === JSON.stringify([...new Set(tp)].sort()), `paging the tree 2 at a time gives the same entries (${seen.length})`);
+  r = await wf(K, "/codex/new.txt", "x");
+  ok(r.status === 200, "the key can write in the added folder");
+
+  const j3 = await call("POST", "/api/join/widen", { key: K, body: {} });
+  const o3 = await call("POST", "/api/join/open", { body: { token: tok(j3.testLink) } });
+  r = await call("POST", "/api/join/decide", { key: o3.session, body: { join_id: j3.join_id, approve: true, folder: "/" } });
+  ok(r.status === "approved" && JSON.stringify(r.folders) === '["/"]', "approving the whole drive makes it a whole-drive key");
+  r = await call("POST", "/api/join/widen", { key: K, body: {} });
+  ok(r.status === 409, "a key that reaches the whole drive and can write has nothing more to ask for");
+}
+
 print(fails ? `${fails} FAILED` : "all members checks passed");
 process.exit(fails ? 1 : 0);

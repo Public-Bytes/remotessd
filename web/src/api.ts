@@ -88,7 +88,9 @@ export type Key = { id: string; kind: string; name: string; folder: string; read
 export type Usage = { drive: string; plan: string; planName: string; seats: number; month: string; ops: number; opsLimit: number; storageBytes: number; storageLimit: number; resets: string };
 export type Billing = { plan: string; planName?: string; seats: number; status: string; renews: string | null; endsAt?: string | null;
   paymentFailed?: string | null; limits?: { ops: number; storage: number }; canManage?: boolean };
-export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean };
+// widen_from: what the agent's key reaches now, for a request for more access (null for a new agent).
+export type JoinReq = { id: string; agent: string; code: string; email: string; status: "pending" | "approved" | "denied" | "delivered" | "expired"; expires: number; folder?: string; read_only?: boolean;
+  widen_from?: string | null; folders?: string[] };
 export type Member = { email: string; added: number; active: boolean };
 export type Members = { plan: string; seats: number; room: number; owner: string; members: Member[] };
 export type MemberRequest = { id: string; emails: string[]; by: string; status: "pending" | "confirmed" | "dismissed" | "expired"; expires: number; room?: number; used?: number;

@@ -6,6 +6,9 @@
 //      the whole drive or one folder, read-write or read-only. Approve or Deny: POST /api/join/decide.
 //   3. The agent: POST /api/join/poll {join_id, poll_secret} every `interval` seconds. It answers pending,
 //      denied, expired, or approved with an ordinary agent key, exactly once.
+// An agent that already has a key asks for more with POST /api/join/widen (its key in Authorization, an optional
+// folder to suggest): the same email, page and poll, and approving adds the chosen folder to that key instead
+// of making a new one, so an agent that can keep only one key never loses what it had.
 // Everything expires 15 minutes after step 1. Only hashes of the link token, the poll secret and the IP are
 // stored. These calls aren't counted as operations; the emails are limited (email.js, emailGuard). Expired
 // rows are removed by the cron (purgeExpired in src/ops.js).
@@ -63,12 +66,9 @@ export async function joinApi(req, env, u, path, keyStub) {
   const db = env.DB, now = Date.now();
   const body = async () => { try { return await req.json(); } catch { return {}; } };
 
-  if (path === "/api/join" && req.method === "POST") {
-    const b = await body();
-    const email = String(b.email || "").trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "email must be a valid email address" }, 400);
-    const ag = agentName(b.agent);
-    if (ag.error) return J({ errno: "EINVAL", error: ag.error }, 400);
+  // Starts a request: checks the limits, stores it and sends the email. widen: { key, from } for an agent
+  // that already has a key.
+  const start = async (email, name, widen) => {
     const ipHash = await ipHashOf(clientIp(req));
     const hour = now - 3600_000;
     const byEmail = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM joins WHERE email=? AND created>?").bind(email, hour).first();
@@ -84,25 +84,28 @@ export async function joinApi(req, env, u, path, keyStub) {
     const g = await emailGuard(env, req, email, "joins");
     if (g.status) return refusal(g);
     const id = "j_" + hexr(12), token = b64url(rand(32)), secret = b64url(rand(32)), c = code();
-    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires,new_addr) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)")
-      .bind(id, email, ag.name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL, g.isNew ? 1 : 0).run();
+    await db.prepare("INSERT INTO joins(id,email,agent,code,link_hash,poll_hash,ip_hash,status,created,expires,new_addr,widen_key,widen_from,folder) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)")
+      .bind(id, email, name, c, await sha(token), await sha(secret), ipHash, now, now + JOIN_TTL, g.isNew ? 1 : 0,
+        widen ? widen.key : null, widen ? widen.from : null, widen && widen.folder ? widen.folder : null).run();
     const link = `${publicUrl(env, u)}/join?token=${token}`;
     const res = { join_id: id, poll_secret: secret, code: c, expires_in: JOIN_TTL / 1000, interval: INTERVAL };
     // Automated tests: with the TEST_KEY secret in x-test-key, the link comes back and no email is sent.
     if (await testKeyOk(env, req)) return J({ ...res, testLink: link });
-    const nm = mailName(ag.name);
+    const nm = mailName(name);
+    const what = widen ? `"${nm}" can already reach ${widen.from} on your remoteSSD drive and asks for more access` : `"${nm}" asked for access to your remoteSSD drive for ${email}`;
     try { await sendEmail(env, {
-      to: email, subject: `Approve an agent for remoteSSD (code ${c})`,
-      text: `"${nm}" asked for access to your remoteSSD drive for ${email}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
+      to: email, subject: widen ? `Give an agent more access on remoteSSD (code ${c})` : `Approve an agent for remoteSSD (code ${c})`,
+      text: `${what}.\n\nCode: ${c}\nCheck that your agent shows the same code.\n\n` +
         `Open this link to sign in and approve or deny it:\n${link}\n\nThe link works once and expires in 15 minutes. ` +
-        `If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.\n`,
+        `If you didn't just ask an agent for this, ignore this email: nothing changes unless you approve.\n`,
       html: brandEmail({
-        intro: `<b>${nm}</b> asked for access to your remoteSSD drive for <b>${email}</b>. Open the link to sign in and choose what it may reach.`,
+        intro: widen ? `<b>${nm}</b> can already reach <b>${widen.from}</b> on your remoteSSD drive and asks for more access. Open the link to sign in and choose what to add.`
+          : `<b>${nm}</b> asked for access to your remoteSSD drive for <b>${email}</b>. Open the link to sign in and choose what it may reach.`,
         extra: `<div style="margin:0 0 24px;padding:14px 16px;border:1px solid #e3e4eb;border-radius:8px;background:#f6f6f8">
 <div style="font-size:12px;color:#5b6074;margin-bottom:4px">Code. Check that your agent shows the same one.</div>
 <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:600;letter-spacing:2px">${c}</div></div>`,
         button: "Review and approve", link,
-        foot: "The link works once and expires in 15 minutes. If you didn't just ask an agent to set up remoteSSD, ignore this email: nothing gets access unless you approve.",
+        foot: "The link works once and expires in 15 minutes. If you didn't just ask an agent for this, ignore this email: nothing changes unless you approve.",
       }),
     }); } catch (e) {
       const f = sendFailure(e);
@@ -111,6 +114,35 @@ export async function joinApi(req, env, u, path, keyStub) {
       return refusal({ ...f, error: "We can't send sign-up emails right now; please try again later." });
     }
     return J(res);
+  };
+
+  if (path === "/api/join" && req.method === "POST") {
+    const b = await body();
+    const email = String(b.email || "").trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return J({ errno: "EINVAL", error: "email must be a valid email address" }, 400);
+    const ag = agentName(b.agent);
+    if (ag.error) return J({ errno: "EINVAL", error: ag.error }, 400);
+    return start(email, ag.name);
+  }
+
+  // An agent that has a key asks for more access. The request goes to the key's person: the drive's owner,
+  // or the team member the key belongs to.
+  if (path === "/api/join/widen" && req.method === "POST") {
+    const b = await body();
+    const tk = ((req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/i) || [])[1];
+    const k = tk && await keyStub(tk);
+    if (!k) return J({ errno: "EAUTH", error: "send your remoteSSD agent key as Authorization: Bearer <key>" }, 401);
+    const who = await k.stub.op("whoami", {}, k.auth);
+    if (who.status !== 200) return J(who, who.status);
+    if (who.key.kind !== "agent") return J({ errno: "EINVAL", error: "only an agent key can ask for more access; a signed-in person can change access in Agent keys" }, 400);
+    if (!who.key.folders || who.key.folders[0] === "/") {
+      if (!who.key.readOnly) return J({ errno: "EEXIST", error: "this key already reaches the whole drive and can write" }, 409);
+    }
+    const email = who.key.member || (await db.prepare("SELECT email FROM accounts WHERE drive=?").bind(k.drive).first())?.email;
+    if (!email) return J({ errno: "ENOENT", error: "no account for this drive" }, 404);
+    const folder = b.folder ? norm(b.folder) : null;
+    if (folder && folder.length > 1000) return J({ errno: "EINVAL", error: "folder path is too long" }, 400);
+    return start(email, who.key.name, { key: who.key.id, from: who.key.folder, folder });
   }
 
   // The approval page opens the emailed link with this POST (a GET never uses it up, so mail scanners
@@ -131,7 +163,8 @@ export async function joinApi(req, env, u, path, keyStub) {
     const r = await signIn(env, row.email, req.cf && req.cf.continent ? req.cf : b.where);
     if (r.status !== 200) return J(r, r.status);
     const { status, ...s } = r;
-    return J({ ...s, join: { id: row.id, agent: row.agent, code: row.code, email: row.email, status: st, expires: row.expires } });
+    return J({ ...s, join: { id: row.id, agent: row.agent, code: row.code, email: row.email, status: st, expires: row.expires,
+      folder: row.folder || "/", widen_from: row.widen_from || null } });
   }
 
   // The rest are the approval page's calls, with the person's session.
@@ -150,7 +183,7 @@ export async function joinApi(req, env, u, path, keyStub) {
     return { row, drive: k.drive };
   };
   const view = (row) => ({ id: row.id, agent: row.agent, code: row.code, email: row.email, status: statusOf(row, now), expires: row.expires,
-    folder: row.folder || "/", read_only: !!row.ro });
+    folder: row.folder || "/", read_only: !!row.ro, widen_from: row.widen_from || null });
 
   if (path === "/api/join/info" && req.method === "GET") {
     const p = await forPerson(u.searchParams.get("id"));
@@ -172,6 +205,16 @@ export async function joinApi(req, env, u, path, keyStub) {
     const r = await db.prepare("UPDATE joins SET status='approved', drive=?, folder=?, ro=? WHERE id=? AND status='pending' AND expires>? RETURNING *")
       .bind(p.drive, folder, b.read_only ? 1 : 0, p.row.id, now).first();
     if (!r) return J({ errno: "EEXPIRED", error: "this request is no longer pending" }, 410);
+    if (r.widen_key) { // more access for a key the agent has: change that key now; the agent's poll then says so
+      let w;
+      try { w = await env.DRIVE.get(env.DRIVE.idFromName(p.drive)).op("widen_key", { id: r.widen_key, folder, readOnly: !!b.read_only }, { internal: true }); } catch { w = { status: 500 }; }
+      if (w.status !== 200) {
+        await db.prepare("UPDATE joins SET status='pending' WHERE id=?").bind(r.id).run();
+        return J({ errno: w.errno || "EIO", error: w.status === 404 ? "the agent's key was turned off, so there is nothing to add to; ask the agent to start again" : "couldn't change the agent's key; try again" }, w.status === 404 ? 410 : 500);
+      }
+      await db.prepare("UPDATE joins SET key_id=? WHERE id=?").bind(r.widen_key, r.id).run();
+      return J({ ...view(r), folders: w.folders, read_only: w.readOnly });
+    }
     return J(view(r));
   }
 
@@ -179,11 +222,18 @@ export async function joinApi(req, env, u, path, keyStub) {
     const b = await body();
     const row = await db.prepare("SELECT * FROM joins WHERE id=?").bind(String(b.join_id || "")).first();
     if (!row || row.poll_hash !== await sha(String(b.poll_secret || ""))) return J({ errno: "ENOENT", error: "unknown join_id or wrong poll_secret" }, 404);
-    const st = statusOf(row, now);
+    const st = row.widen_key && row.status !== "pending" ? row.status : statusOf(row, now); // an approved widen already changed the key
+    let st2 = null;
     if (st === "pending") return J({ status: "pending", interval: INTERVAL, expires_in: Math.max(0, Math.ceil((row.expires - now) / 1000)) });
     if (st === "denied") return J({ status: "denied", error: "the person denied this request" });
     if (st === "expired") return J({ status: "expired", error: "the request expired before it was approved; start again with POST /api/join" });
-    if (st === "delivered") return J({ status: "used", error: "the key was already handed out for this request; start again if you lost it" }, 410);
+    if (st === "delivered" && row.widen_key) st2 = "again";
+    if (st === "delivered" && !row.widen_key) return J({ status: "used", error: "the key was already handed out for this request; start again if you lost it" }, 410);
+    if (row.widen_key && (st === "approved" || st2 === "again")) { // more access was added to the key the agent already has; no new key
+      await db.prepare("UPDATE joins SET status='delivered' WHERE id=? AND status='approved'").bind(row.id).run();
+      return J({ status: "approved", key: null, widened: true, key_id: row.widen_key, added: row.folder || "/", read_only: !!row.ro,
+        note: "your existing key now reaches this too; keep using it (call whoami to see everything it reaches)" });
+    }
     // approved: hand out the key once. The status change is the single-use guard.
     const claimed = await db.prepare("UPDATE joins SET status='delivered' WHERE id=? AND status='approved' RETURNING *").bind(row.id).first();
     if (!claimed) return J({ status: "used", error: "the key was already handed out for this request" }, 410);
