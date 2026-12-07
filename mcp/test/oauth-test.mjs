@@ -51,9 +51,10 @@ const DIRECT_RE = /https:\/\/[^\s"\\]+\/(?:api\/auth\/verify|signin)\?token=[A-Z
 
 // ---- a tiny browser: cookies per origin, no automatic redirects
 class Browser {
-  constructor() { this.jar = new Map(); }
+  constructor(ua) { this.jar = new Map(); this.ua = ua; }
   async go(url, init = {}) {
     const headers = new Headers(init.headers);
+    if (this.ua) headers.set("user-agent", this.ua);
     if (this.jar.size) headers.set("cookie", [...this.jar].map(([k, v]) => `${k}=${v}`).join("; "));
     const r = await fetch(url, { ...init, headers, redirect: "manual" });
     for (const c of r.headers.getSetCookie()) {
@@ -91,13 +92,13 @@ async function register(as, name) {
 }
 
 // The authorization code flow with PKCE, through the email-link sign-in and the consent page.
-async function authorize(as, prm, client, { where = "all", folder = "", mode = "rw", decision = "approve", checks = false } = {}) {
+async function authorize(as, prm, client, { where = "all", folder = "", mode = "rw", decision = "approve", checks = false, phone = false } = {}) {
   const verifier = b64url(randomBytes(32));
   const challenge = b64url(createHash("sha256").update(verifier).digest());
   const state = b64url(randomBytes(12));
   const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: REDIRECT, code_challenge: challenge,
     code_challenge_method: "S256", state, resource: prm.resource, scope: "drive:read drive:write" });
-  const br = new Browser();
+  const br = new Browser(phone ? "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36" : undefined);
   let r = await br.go(`${as.authorization_endpoint}?${q}`);
   let html = await r.text();
   ok(r.status === 200 && html.includes(client.client_name), "authorize: sign-in page names the client");
@@ -125,8 +126,21 @@ async function authorize(as, prm, client, { where = "all", folder = "", mode = "
   ok(r.status === 200 && html.includes("Allow") && html.includes(EMAIL) && html.includes("127.0.0.1"), "authorize: signed in; consent page shows the account and the redirect host", r.status);
   if (checks) ok(html.includes("app on your computer"), "authorize: consent page warns about a loopback redirect");
   r = await br.post(`${MCP_URL}/authorize/consent`, { handle: field(html, "handle"), p: field(html, "p"), decision, where, folder, mode });
-  const loc = new URL(r.headers.get("location") || "http://x/");
-  ok(r.status === 302 && loc.origin + loc.pathname === REDIRECT && loc.searchParams.get("state") === state && loc.searchParams.get("iss") === as.issuer,
+  let location = r.headers.get("location");
+  if (phone) {
+    const h = await r.text();
+    ok(r.status === 200 && !location && h.includes("Approved") && h.includes("127.0.0.1"), "authorize: a phone gets an Approved page, not a redirect to the loopback address", r.status);
+  }
+  if (decision === "approve" && (checks || phone)) { // the CLI's agent picks up the callback the browser couldn't reach
+    const lb = await fetch(`${MCP_URL}/authorize/loopback?state=${encodeURIComponent(state)}`);
+    const j = await lb.json();
+    ok(lb.status === 200 && j.callback && (phone || j.callback === location), "authorize: the loopback callback can be fetched by state", JSON.stringify(j));
+    const again = await fetch(`${MCP_URL}/authorize/loopback?state=${encodeURIComponent(state)}`);
+    ok(again.status === 404 && (await again.json()).status === "waiting", "authorize: the loopback callback is handed out only once");
+    location = j.callback;
+  }
+  const loc = new URL(location || "http://x/");
+  ok((r.status === 302 || phone) && loc.origin + loc.pathname === REDIRECT && loc.searchParams.get("state") === state && loc.searchParams.get("iss") === as.issuer,
     `authorize: redirected back to the client with state and iss (${decision})`, r.headers.get("location"));
   if (decision !== "approve") return { error: loc.searchParams.get("error") };
   const t = await fetch(as.token_endpoint, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: loc.searchParams.get("code"),
@@ -171,7 +185,7 @@ try {
 
   // ---- 2. folder-scoped, read-only grant
   const B = await register(as, "OAuth test client B");
-  const tb = await authorize(as, prm, B, { where: "folder", folder: `${run}/shared`, mode: "ro" });
+  const tb = await authorize(as, prm, B, { where: "folder", folder: `${run}/shared`, mode: "ro", phone: true });
   ok(tb.scope === "drive:read", "token: read-only grant carries scope drive:read only", tb.scope);
   const cb = await mcp(tb.access_token);
   r = await cb.t("read_file", { path: `${run}/shared/a.md` });

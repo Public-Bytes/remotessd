@@ -10,6 +10,14 @@
 //   POST /authorize/consent   creates an agent key "MCP: <client>" with that scope, ends the session, and
 //                             sends the browser back to the client with an authorization code. The key is
 //                             kept (encrypted) in the grant's props; access tokens carry it to the drive.
+//   GET  /authorize/loopback  for a client whose redirect is a loopback address (a CLI waiting on
+//                             http://127.0.0.1:<port>/callback): the callback URL the browser was sent to, once,
+//                             for 10 minutes after approval, looked up by the request's state. When the person
+//                             approves on another device (a phone, or a laptop that reaches the CLI over SSH),
+//                             the browser can't reach that address; the CLI's agent fetches the URL here and
+//                             opens it on the CLI's machine. The code in it is useless without the client's PKCE
+//                             verifier, and only requests with an S256 challenge and a state of 16+ characters
+//                             are kept.
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import { ICON_URL } from "./icon.js";
 import { card } from "../../worker/src/page.js";
@@ -36,6 +44,14 @@ async function loadPending(req, env, id) {
   return env.OAUTH_KV.get(pkey(id), "json");
 }
 const savePending = (env, id, p) => env.OAUTH_KV.put(pkey(id), JSON.stringify(p), { expirationTtl: PENDING_TTL });
+
+const LOOPBACK_TTL = 10 * 60; // seconds
+const isLoopback = (uri) => { try { return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(uri).hostname); } catch { return false; } };
+const lkey = async (state) => "rssd-loopback:" + [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(state)))]
+  .map((b) => b.toString(16).padStart(2, "0")).join("");
+// A phone can't be running the CLI that waits on the loopback address, so sending its browser there only
+// shows a connection error.
+const isPhone = (req) => /Mobi|Android|iPhone|iPad/i.test(req.headers.get("user-agent") || "");
 
 // Calls the drive Worker (accounts API) through the service binding. `ip`: the browser's IP, passed in
 // x-rssd-client-ip so the drive Worker's per-network email limits apply here too. The drive Worker believes
@@ -134,6 +150,16 @@ export async function signin(req, env) {
       const res = signinForm(env, {}, details, id, "", await providerLinks(env));
       res.headers.append("set-cookie", `${COOKIE}=${id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL}`);
       return res;
+    }
+    if (u.pathname === "/authorize/loopback" && req.method === "GET") {
+      const state = u.searchParams.get("state") || "";
+      const json = (body, status) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+      if (state.length < 16) return json({ status: "unknown", error: "state is missing or too short" }, 400);
+      const k = await lkey(state);
+      const callback = await env.OAUTH_KV.get(k);
+      if (!callback) return json({ status: "waiting", retry_after: 3 }, 404);
+      await env.OAUTH_KV.delete(k);
+      return json({ status: "approved", callback }, 200);
     }
     const form = req.method === "POST" ? await req.formData() : null;
     const id = form ? String(form.get("p") || "") : u.searchParams.get("p");
@@ -237,6 +263,19 @@ export async function signin(req, env) {
       });
       if (!/^https:\/\//.test(clientId)) await env.OAUTH_KV.put(ck, k.id, { expirationTtl: 400 * 86400 });
       await done();
+      const r = approved.request;
+      if (isLoopback(r.redirectUri) && r.codeChallengeMethod === "S256" && (r.state || "").length >= 16) {
+        await env.OAUTH_KV.put(await lkey(r.state), redirectTo, { expirationTtl: LOOPBACK_TTL });
+        if (isPhone(req)) {
+          const res = page("Approved", `<h1>Approved</h1><p class="muted">${esc(details.clientName)} can now use your drive. Go back to your agent; it finishes connecting on its own computer.</p>
+<p class="tiny">If it's still waiting after a minute, copy this link and paste it to your agent.</p>
+<label class="field">Link for your agent<input id="cb" readonly value="${esc(redirectTo)}" onclick="this.select()" style="font:12px ui-monospace,monospace"></label>
+<button class="primary" id="copy" type="button">Copy link</button>
+<script>document.getElementById("copy").onclick=async(e)=>{const i=document.getElementById("cb");try{await navigator.clipboard.writeText(i.value)}catch{i.select();document.execCommand("copy")}e.target.textContent="Copied"}</script>`);
+          for (const [k, v] of approved.headers) if (k !== "location") res.headers.append(k, v);
+          return res;
+        }
+      }
       approved.headers.set("location", redirectTo);
       return new Response(null, { status: 302, headers: approved.headers });
     }
