@@ -363,6 +363,31 @@ function buildServer(call, limits = "", identity = null, api = null) {
     } while (b.more);
     return text(`Permanently removed ${removed} saved version(s) of deleted files in ${path}, freeing ${freed} bytes.`);
   });
+  server.registerTool("request_access", {
+    title: "Ask for access to more folders",
+    description: "Ask the person for access beyond what this connection reaches now (see whoami), for example a folder they just made. They get an email with a link and a code, choose what to add, and approve; the folder is then added to this same connection, so you keep everything you reach now and keep using this connection. Show them the code that comes back, then call check_access_request every few seconds until it is approved or denied. Don't start a new sign-up or ask for a new key to get more access: a new key would replace this one and lose what it reaches.",
+    inputSchema: { folder: z.string().optional().describe("The folder to ask for, for example /projects/site. Leave it out to let the person choose (they may also give the whole drive).") },
+  }, async ({ folder }) => {
+    if (!api) return fail("This connection can't ask for more access.");
+    const r = await api("POST", "/api/join/widen", folder ? { folder } : {});
+    if (!r.ok) return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${r.error || "request failed"}`);
+    return text([`Asked. Tell the person: check your email for a remoteSSD message, open its link, check that it shows the code ${r.code}, choose what to add and approve.`,
+      `Then call check_access_request with join_id ${r.join_id} and poll_secret ${r.poll_secret}, every ${r.interval} seconds, for up to ${Math.round(r.expires_in / 60)} minutes.`].join("\n"));
+  });
+
+  server.registerTool("check_access_request", {
+    title: "Check an access request",
+    description: "Checks a request made with request_access. Answers pending (ask again in a few seconds), approved (this connection now also reaches what was added; call whoami to see all of it), denied or expired.",
+    inputSchema: { join_id: z.string(), poll_secret: z.string() },
+    annotations: { readOnlyHint: true },
+  }, async ({ join_id, poll_secret }) => {
+    if (!api) return fail("This connection can't check access requests.");
+    const r = await api("POST", "/api/join/poll", { join_id, poll_secret });
+    if (r.status === "pending") return text(`Still waiting for the person to approve. Ask again in ${r.interval || 5} seconds.`);
+    if (r.status === "approved") return text(`Approved: this connection now also reaches ${r.added === "/" ? "the whole drive" : r.added}${r.read_only ? " (read-only)" : ""}, and keeps what it reached before. Call whoami to see everything it reaches.`);
+    return fail(r.error || `The request is ${r.status || "unknown"}.`);
+  });
+
   server.registerTool("add_team_members", {
     title: "Ask to add people to the team drive",
     description: "Ask to add people to this Team drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Needs the Team plan, a seat for each person (the owner uses one), and a connection to the whole drive that can write; a member's connection can't ask.",

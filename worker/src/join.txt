@@ -73,6 +73,19 @@ For agents on a server or VM that can't open a browser, and only with the person
 4. Check it: `curl -sS {{API_URL}}/api/me -H "Authorization: Bearer KEY"` returns the drive and the key's
    folder, read-only flag and expiry. Don't say setup worked until this check passes.
 
+## Getting access to more folders
+
+If you already have a key (or an MCP connection) and need a folder it doesn't reach, ask for more on that
+same key. Never start a new sign-up or ask for a new key for this: a new key replaces the one you keep, and
+you lose everything the old one reached.
+- MCP: call request_access (optionally with a folder), show the person the code, then call
+  check_access_request every few seconds.
+- Key in hand:
+       curl -sS -X POST {{API_URL}}/api/join/widen -H "Authorization: Bearer KEY" \
+         -H 'content-type: application/json' -d '{"folder":"/the/folder"}'
+  Then poll /api/join/poll as in step 2 above. "approved" comes back with no new key: your existing key now
+  also reaches what the person added. Check with /api/me (folders lists everything the key reaches).
+
 ## When something fails
 
 401: the key is wrong, turned off or expired (the JSON body's error.data.reason says which). 403 with

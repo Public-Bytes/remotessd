@@ -32,6 +32,9 @@ export function Join({ onSignedIn, onNeedSignIn }: { onSignedIn: () => void; onN
     );
     return () => { live = false; };
   }, [scope, folder, req?.id, req?.status]);
+  // A request for more access starts on "one folder", at the folder the agent suggested.
+  const widen = !!req?.widen_from;
+  useEffect(() => { if (req?.widen_from) { setScope("folder"); if (req.folder && req.folder !== "/") setFolder(req.folder); } }, [req?.id]);
   const into = (name: string) => setFolder((folder === "/" ? "" : folder) + "/" + name);
   const up = () => setFolder(folder.split("/").slice(0, -1).join("/") || "/");
   const msg = (e: unknown) => e instanceof ApiError ? e.message.charAt(0).toUpperCase() + e.message.slice(1) : "Couldn't reach remoteSSD. Check your connection and try again.";
@@ -85,15 +88,16 @@ export function Join({ onSignedIn, onNeedSignIn }: { onSignedIn: () => void; onN
         {req && req.status === "pending" && (
           <div className="stack" data-testid="join-approve">
             <div className="stack" style={{ gap: 6 }}>
-              <h1 style={{ fontSize: 20 }} className="agent">{req.agent} wants access to your remoteSSD drive</h1>
-              <p className="muted small">Signed in as <b style={{ color: "var(--ink)" }}>{req.email}</b>. Approve only if you just asked this agent to set up remoteSSD and it shows this code:</p>
+              <h1 style={{ fontSize: 20 }} className="agent">{widen ? `${req.agent} wants more access` : `${req.agent} wants access to your remoteSSD drive`}</h1>
+              {widen && <p className="small">It can already reach <code>{req.widen_from === "/" ? "the whole drive (read-only)" : req.widen_from}</code>. It keeps that, and gets what you add here.</p>}
+              <p className="muted small">Signed in as <b style={{ color: "var(--ink)" }}>{req.email}</b>. Approve only if you just asked this agent for this and it shows this code:</p>
             </div>
             <div className="code" data-testid="join-code" aria-label="Code">{req.code}</div>
             <fieldset>
-              <legend>What it can reach</legend>
+              <legend>{widen ? "What to add" : "What it can reach"}</legend>
               <label className="opt"><input type="radio" name="scope" checked={scope === "all"} onChange={() => setScope("all")} /><span>The whole drive</span></label>
               <label className="opt"><input type="radio" name="scope" checked={scope === "folder"} onChange={() => { setScope("folder"); if (folder === "/") setFolder("/"); }} />
-                <span className="grow">One folder<span className="tiny">It can't see anything outside it.</span></span></label>
+                <span className="grow">{widen ? "One more folder" : "One folder"}<span className="tiny">{widen ? "It still can't see anything else." : "It can't see anything outside it."}</span></span></label>
               {scope === "folder" && !listErr && (
                 <div className="picker" data-testid="join-picker">
                   <div className="where"><button type="button" className="icon ghost" aria-label="Up one folder" onClick={up} disabled={folder === "/"}><Icon n="back" /></button>
@@ -115,15 +119,16 @@ export function Join({ onSignedIn, onNeedSignIn }: { onSignedIn: () => void; onN
             {err && <div className="notice err" role="alert">{err}</div>}
             <div className="actions">
               <button onClick={() => decide(false)} disabled={busy}>Deny</button>
-              <button className="primary" onClick={() => decide(true)} disabled={busy || !folderOk}>{scope === "folder" && folder !== "/" ? `Approve ${folder.split("/").pop()}` : "Approve"}</button>
+              <button className="primary" onClick={() => decide(true)} disabled={busy || !folderOk}>{widen ? (scope === "folder" && folder !== "/" ? `Add ${folder.split("/").pop()}` : scope === "all" ? "Add the whole drive" : "Add") : scope === "folder" && folder !== "/" ? `Approve ${folder.split("/").pop()}` : "Approve"}</button>
             </div>
             <p className="tiny">You can turn this agent's key off any time in Agent keys. It cuts off only this agent.</p>
           </div>
         )}
         {req && (req.status === "approved" || req.status === "delivered") && (
           <div className="stack" data-testid="join-approved">
-            <h1 style={{ fontSize: 20 }} className="agent">{req.agent} is approved</h1>
-            <p className="muted">It can {req.read_only ? "read" : "read and change"} {req.folder && req.folder !== "/" ? <>files in <code>{req.folder}</code></> : "your whole drive"}. Go back to your agent: it finishes the setup and checks that it works.</p>
+            <h1 style={{ fontSize: 20 }} className="agent">{widen ? `${req.agent} has more access` : `${req.agent} is approved`}</h1>
+            {widen && <p className="muted">It now reaches {req.folders && req.folders[0] !== "/" ? req.folders.map((f, i) => <span key={f}>{i ? ", " : ""}<code>{f}</code></span>) : "your whole drive"}, with the same key, so it lost nothing it had. Go back to your agent and tell it you approved.</p>}
+            {!widen && <p className="muted">It can {req.read_only ? "read" : "read and change"} {req.folder && req.folder !== "/" ? <>files in <code>{req.folder}</code></> : "your whole drive"}. Go back to your agent: it finishes the setup and checks that it works.</p>}
             <p className="muted small">Its key appears in Agent keys as “{req.agent}”. Turn it off there to cut it off.</p>
             <div className="row wrap"><a className="btn primary" href="/files">Open your drive</a><a className="btn" href="/keys">Agent keys</a></div>
           </div>

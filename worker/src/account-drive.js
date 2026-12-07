@@ -14,6 +14,7 @@
 import { RemotessdDrive as BaseDrive } from "./drive.js";
 import { limitsFor } from "./plans.js";
 import { cloneOp, cloneInternal } from "./clone.js";
+import { folders, inScope, ancestorOf, below, scopeOf, mapScope, scopeLabel } from "./scope.js";
 import { serverKey, serverCrypt } from "./e2ee-server.js";
 import { sealEnvelope, openEnvelope, newDriveKey } from "../../cli/e2ee.mjs";
 
@@ -45,8 +46,6 @@ export async function testKeyOk(env, req) {
   return safeEq(req.headers.get("x-test-key"), env.TEST_KEY);
 }
 const norm = (p) => "/" + String(p || "").split("/").filter(Boolean).join("/");
-const inScope = (scope, p) => !scope || p === scope || p.startsWith(scope + "/");
-const ancestorOf = (p, scope) => !!scope && p !== scope && (p === "/" || scope.startsWith(p + "/"));
 const MIN_TTL = 300, MAX_TTL = 12 * 3600;
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 // Operations that only read. Every other operation is treated as a write (fail-safe for new ops).
@@ -63,9 +62,9 @@ const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
 // The label of the server's own envelope, as the CLI and web app write it.
 const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
   "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv", "e2ee_grant"]);
-const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
+const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
 // every call makes ($0.30 + $0.15 per million) plus some CPU time. The rest of a request's cost is
 // counted in operations at list prices (docs/billing.md has the sources):
@@ -102,7 +101,8 @@ export function segments(chunks, start, end) {
 const isActive = (k) => !k.revoked && !(k.expires && Date.now() >= k.expires);
 const KEY_KEEP = 24 * 3600 * 1000; // a revoked or expired key stays listed this long, then its row is deleted
 // member: the team member's email for a key made by (or for) a member of a Team drive; null for the owner's keys.
-const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: k.scope || "/", readOnly: !!k.ro, expires: k.expires || null,
+// folder: the key's folder, or its folders joined with ", " ("/" is the whole drive); folders: the same as a list.
+const publicKey = (k) => ({ id: k.id, kind: k.kind, name: k.name, folder: scopeLabel(k.scope), folders: folders(k.scope) || ["/"], readOnly: !!k.ro, expires: k.expires || null,
   revoked: k.revoked || null, created: k.created, active: isActive(k), member: k.member || null });
 
 export class AccountDrive extends BaseDrive {
@@ -308,7 +308,7 @@ export class AccountDrive extends BaseDrive {
     if (no) return no;
     const s = k.scope;
     if (!s) return null;
-    const deny = (p) => err(403, "EACCES", `this key is limited to ${s}`, p ? { path: p } : undefined);
+    const deny = (p) => err(403, "EACCES", `this key is limited to ${scopeLabel(s)}`, p ? { path: p } : undefined);
     switch (name) {
       case "tick": case "stats": case "chunkhave": case "chunkstored": case "clonestatus": return null; // chunks are by content hash; a chunk key alone reveals nothing
       case "restore": return err(403, "EACCES", "restoring the drive needs a key for the whole drive");
@@ -316,7 +316,12 @@ export class AccountDrive extends BaseDrive {
       case "batch": { const bad = (a.items || []).map((it) => norm(it && it.path)).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
       case "mv": return !inScope(s, a.path) ? deny(a.path) : !inScope(s, a.to) ? deny(a.to) : null;
       case "stat": case "list": case "tree": return inScope(s, a.path) || ancestorOf(a.path, s) ? null : deny(a.path);
-      case "search": case "deleted": if (ancestorOf(a.path, s)) { a.path = s; return null; } return inScope(s, a.path) ? null : deny(a.path);
+      case "search": case "deleted": { // from above the key's folders: searched in each of them (driveOp merges)
+        const b = below(norm(a.path), s);
+        if (b.length > 1) { a.where = a.path; a.each = b; a.path = b[0]; return null; }
+        if (b.length === 1) { a.path = b[0]; return null; }
+        return inScope(s, a.path) ? null : deny(a.path);
+      }
       default: return inScope(s, a.path) ? null : deny(a.path);
     }
   }
@@ -423,7 +428,7 @@ export class AccountDrive extends BaseDrive {
     // On an encrypted drive paths arrive encrypted. Names are encrypted one part at a time, always the same
     // way, so a key's folder (kept in plaintext) is compared in its encrypted form. Without the server's copy
     // of the drive key it can't be encrypted, and such a key reaches nothing.
-    if (k.scope && (k.kind !== "dlticket" || auth.proxy) && this.isE2EE()) { const c = this.srvCrypt(); k = { ...k, scope: c ? c.encPath(k.scope) : "/\u0000" }; }
+    if (k.scope && (k.kind !== "dlticket" || auth.proxy) && this.isE2EE()) { const c = this.srvCrypt(); k = { ...k, scope: c ? mapScope(k.scope, (f) => c.encPath(f)) : "/\u0000" }; }
     const d = this.allow(k, name, a, auth);
     // Metering: every request counts one operation here, and what it uses is added by settle() after it
     // ran (a batch thus counts what its items write). The Worker marks the follow-up steps of a request
@@ -436,9 +441,10 @@ export class AccountDrive extends BaseDrive {
     }
     if (d) { this.lastCost = { ops: 1, ...this.settle().used }; return d; }
     a.by = k.id || k.kind;
-    const below = name === "tree" && k.scope && ancestorOf(norm(a.path), k.scope);
-    const r = below ? await this.treeDown(norm(a.path), k.scope, a)
-      : name === "list" && k.scope && ancestorOf(norm(a.path), k.scope) ? this.listDown(norm(a.path), k.scope)
+    const down = (name === "tree" || name === "list") && k.scope && ancestorOf(norm(a.path), k.scope);
+    const r = down && name === "tree" ? await this.treeDown(norm(a.path), k.scope, a)
+      : down ? this.listDown(norm(a.path), k.scope)
+      : a.each ? await this.eachFolder(name, a)
       : name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
@@ -449,8 +455,8 @@ export class AccountDrive extends BaseDrive {
     // A packed small file's pack also holds other files' bytes: a key limited to a folder never learns its name.
     if (k.scope && r && r.pack) delete r.pack;
     // A listing of a folder above the key's folder shows only the way down to it.
-    if (name === "list" && k.scope && r.status === 200 && ancestorOf(a.path, k.scope)) {
-      r.entries = r.entries.filter((e) => k.scope === e.path || k.scope.startsWith(e.path + "/") || e.path.startsWith(k.scope + "/"));
+    if (name === "list" && k.scope && r.status === 200 && ancestorOf(norm(a.path), k.scope)) {
+      r.entries = r.entries.filter((e) => inScope(k.scope, e.path) || ancestorOf(e.path, k.scope));
     }
     if (name === "stats") Object.assign(r, { month: this.month, monthOps: this.monthOps, bytes: this.bytes });
     return r;
@@ -477,7 +483,39 @@ export class AccountDrive extends BaseDrive {
   // A tree walk from a folder above a scoped key's folder: the folders on the way down to it, then the
   // tree of the key's folder, paged by its own cursor. Walking the whole drive and filtering would page by
   // (and so reveal) paths outside the folder.
+  // A key with several folders walks them one after the other: the cursor is inside the folder it is in
+  // (["", folder] starts that folder from its top).
   async treeDown(dir, scope, a) {
+    const fs = below(dir, scope);
+    if (fs.length > 1) {
+      const top = this.row(dir);
+      if (!top) return { status: 404, errno: "ENOENT" };
+      if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
+      const at = Array.isArray(a.after) && typeof a.after[0] === "string" ? a.after : null;
+      const inF = (f) => at && (at[0] === "" ? at[1] === f : at[0] === f || at[0].startsWith(f + "/"));
+      let i = at ? Math.max(0, fs.findIndex(inF)) : 0;
+      const n = Math.max(1, Math.min(Number(a.limit) || 1000, 1000)), entries = [];
+      if (!at) { // the folders on the way down to each folder, once
+        const seen = new Set();
+        for (const f of fs) for (let p = f; p !== dir && p !== "/"; p = p.slice(0, p.lastIndexOf("/")) || "/") {
+          if (seen.has(p)) continue;
+          seen.add(p);
+          const e = this.row(p);
+          if (e && e.kind === "d") entries.push({ ...e, parent: p.slice(0, p.lastIndexOf("/")) || "/" });
+        }
+        entries.sort((x, y) => (x.parent < y.parent ? -1 : x.parent > y.parent ? 1 : x.path < y.path ? -1 : 1));
+      }
+      for (let first = true; i < fs.length; i++, first = false) {
+        if (!this.row(fs[i])) continue;
+        const sub = await this.tree(fs[i], first && at && at[0] !== "" ? at : null, n - entries.length, a.data);
+        if (sub.status !== 200) return sub;
+        entries.push(...sub.entries);
+        if (sub.next) return { status: 200, dir: top, entries, next: sub.next };
+        if (entries.length >= n) return { status: 200, dir: top, entries, next: i + 1 < fs.length ? ["", fs[i + 1]] : null };
+      }
+      return { status: 200, dir: top, entries, next: null };
+    }
+    if (fs.length === 1) scope = fs[0];
     const top = this.row(dir);
     if (!top) return { status: 404, errno: "ENOENT" };
     if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
@@ -497,8 +535,24 @@ export class AccountDrive extends BaseDrive {
     const top = this.row(dir);
     if (!top) return { status: 404, errno: "ENOENT" };
     if (top.kind !== "d") return { status: 400, errno: "ENOTDIR" };
-    const child = this.row((dir === "/" ? "" : dir) + "/" + scope.slice(dir === "/" ? 1 : dir.length + 1).split("/")[0]);
-    return { status: 200, dir: top, entries: child ? [child] : [] };
+    const names = [...new Set(below(dir, scope).map((f) => f.slice(dir === "/" ? 1 : dir.length + 1).split("/")[0]))].sort();
+    const entries = names.map((nm) => this.row((dir === "/" ? "" : dir) + "/" + nm)).filter(Boolean);
+    return { status: 200, dir: top, entries };
+  }
+  // search or deleted from above a key's several folders: run in each folder and merged. The answer has no
+  // cursor (a cursor belongs to one folder); truncated says when a folder had more.
+  async eachFolder(name, a) {
+    const out = name === "search" ? { results: [], truncated: false } : { files: [] };
+    let first = null;
+    for (const f of a.each) {
+      if (!this.row(f)) continue;
+      const r = await super.op(name, { ...a, path: f, each: undefined, cursor: undefined });
+      if (r.status !== 200) continue;
+      if (!first) first = r;
+      if (name === "search") { out.results.push(...(r.results || [])); out.truncated = out.truncated || !!r.truncated; }
+      else out.files.push(...(r.files || []));
+    }
+    return { ...(first || {}), status: 200, ...out, path: norm(a.where || "/"), cursor: null };
   }
   // Clients send only "ping", which the runtime answers without waking the object. Anything else wakes
   // it (billed), so the socket is closed instead.
@@ -570,7 +624,7 @@ export class AccountDrive extends BaseDrive {
         }
         let msg = ev === ev0 ? all : allPlain;
         if (at.scope) {
-          const sc = e2ee && at.enc ? (c ? c.encPath(at.scope) : "/\u0000") : at.scope; // the folder in the form the socket's paths take
+          const sc = e2ee && at.enc ? (c ? mapScope(at.scope, (f) => c.encPath(f)) : "/\u0000") : at.scope; // the folders in the form the socket's paths take
           const from = inScope(sc, ev.path), to = ev.to != null && inScope(sc, ev.to);
           if (!from && !to) continue;
           if (ev.type === "rename" && from && !to) msg = JSON.stringify({ type: "delete", path: ev.path, c: ev.c, t: now });
@@ -700,6 +754,14 @@ export class AccountDrive extends BaseDrive {
           scope: folder === "/" ? null : folder, ro: a.readOnly ? 1 : 0, expires: null, revoked: null, created: now, member: a.member || null };
         this.insertKey(row);
         return { status: 200, key: token, drive: this.acct.drive, ...publicKey(row) };
+      }
+      case "widen_key": { // internal: an approved request from an agent that has a key adds a folder to that key
+        const t = this.keysById.get(String(a.id || ""));
+        if (!t || t.kind !== "agent" || !isActive(t)) return err(404, "ENOENT", "that key is turned off or gone");
+        const add = norm(a.folder || "/");
+        const row = { ...t, scope: t.scope && add !== "/" ? scopeOf([...folders(t.scope), add]) : null, ro: a.readOnly == null ? t.ro : (a.readOnly ? 1 : 0) };
+        this.insertKey(row, true);
+        return { status: 200, drive: this.acct.drive, ...publicKey(row) };
       }
       case "member_revoke": { // internal: a member was removed (email), or the drive left the Team plan (all)
         let n = 0;
