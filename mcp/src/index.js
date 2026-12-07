@@ -73,7 +73,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("whoami", {
     title: "Check this connection",
-    description: "Shows what this connection's key reaches, without touching any file: the drive id, the folder the key is limited to (\"/\" is the whole drive), whether it is read-only, and when it expires (null: never). Use it to check that the credential works before file operations.",
+    description: "Shows what this connection's key reaches, without touching any file: the folder the key is limited to (\"/\" is the whole drive), whether it is read-only, and when it expires (null: never). Use it to check that the credential works before file operations.",
     annotations: READ,
   }, async () => text(JSON.stringify(identity)));
 
@@ -406,18 +406,21 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("add_team_members", {
     title: "Ask to add people to the team drive",
-    description: "Ask to add people to this Team drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Needs the Team plan, a seat for each person (the owner uses one), and a connection to the whole drive that can write; a member's connection can't ask.",
+    description: "Ask to add people to this shared drive by email. Nobody is added by this call: it returns a link for the drive's owner, who opens it, checks the list and confirms with one click. Give the owner the link and say that. Each confirmed person gets an email invitation and signs in with their own address. Only the owner's connection with write access to the whole drive can make this request.",
     inputSchema: { emails: z.array(z.string()).min(1).max(100).describe("Email addresses to add, for example [\"ana@company.com\", \"li@company.com\"]") },
     annotations: ADD_OPEN,
   }, async ({ emails }) => {
     if (!api) return fail("This connection can't ask to add members.");
     const r = await api("POST", "/api/members/request", { emails });
-    if (!r.ok) return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${r.error || "request failed"}`);
+    if (!r.ok) {
+      const reason = (r.status === 402 || (r.status === 403 && /\bteam plan\b/i.test(r.error || ""))) ? "Adding members is unavailable for this drive." : (r.error || "request failed");
+      return fail(`Error ${r.status}${r.errno ? " " + r.errno : ""}: ${reason}`);
+    }
     const lines = [`Nobody is added yet. Ask the drive's owner to open this link and confirm: ${r.confirm_url}`,
       `Asked to add (${r.emails.length}): ${r.emails.join(", ")}`];
     if (r.invalid.length) lines.push(`Left out, not valid or the owner's own address: ${r.invalid.join(", ")}`);
     if (r.already_members.length) lines.push(`Already members: ${r.already_members.join(", ")}`);
-    if (r.seats_free < r.emails.length - r.already_members.length) lines.push(`Only ${r.seats_free} seat(s) are free; the owner can add seats in Billing before confirming.`);
+    if (r.seats_free < r.emails.length - r.already_members.length) lines.push("The drive does not have room for everyone on this list. The owner can review the request before confirming.");
     lines.push(`The link works once and expires in ${Math.round(r.expires_in / 86400)} days.`);
     return text(lines.join("\n"));
   });
@@ -472,7 +475,7 @@ const mcpHandler = {
     const drive = (ctx.props.raw && m[1]) || env.DEFAULT_DRIVE || "-";
     const k = me.key || {};
     const limits = [k.folder && k.folder !== "/" ? `only the folder ${k.folder} and what is inside it` : "", k.readOnly ? "read-only (writes are refused)" : ""].filter(Boolean);
-    const who = { drive: me.drive, folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
+    const who = { folder: k.folder || "/", read_only: !!k.readOnly, expires: k.expires ? new Date(k.expires).toISOString() : null };
     const server = buildServer(driveClient(env, drive, `Bearer ${key}`), limits.length ? `This connection is limited to ${limits.join(", ")}. ` : "", who,
       (method, path, body) => driveApi(env)(method, path, { key, body }));
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

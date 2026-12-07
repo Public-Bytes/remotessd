@@ -29,11 +29,12 @@ ok(listed.every((t) => t.title && ["readOnlyHint", "destructiveHint", "openWorld
   "every tool has a title and explicit readOnlyHint, destructiveHint and openWorldHint (ChatGPT directory review)");
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
-// ---- whoami: the drive and what the key allows, and nothing else.
+// ---- whoami: the key's permissions, never an internal drive identifier.
 const me = await call("whoami", {});
-const who = JSON.parse(me.text);
-ok(!me.isError && JSON.stringify(Object.keys(who).sort()) === '["drive","expires","folder","read_only"]' && who.folder === "/" && who.read_only === false,
-  "whoami reports drive, folder, read_only and expires only", me.text);
+const meJson = JSON.parse(me.text);
+ok(JSON.stringify(Object.keys(meJson).sort()) === JSON.stringify(["expires", "folder", "read_only"]) &&
+  typeof meJson.folder === "string" && typeof meJson.read_only === "boolean" &&
+  (meJson.expires === null || typeof meJson.expires === "string"), "whoami reports only folder, read_only and expires");
 ok(listed.find((t) => t.name === "whoami").annotations?.readOnlyHint, "whoami is read-only");
 
 // ---- The person writes notes.md (here through the CLI); an agent reads it over MCP and adds a line.

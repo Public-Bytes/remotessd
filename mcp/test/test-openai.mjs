@@ -84,6 +84,47 @@ const pass = (name) => { n++; console.log("PASS " + name); };
   pass(`all ${tools.length} tools have a title and explicit readOnlyHint, destructiveHint and openWorldHint`);
 }
 
+// ---- Listing-safe tool responses: no internal drive IDs or upgrade language.
+{
+  const key = "rssd_" + "0".repeat(20) + "_" + "A".repeat(43);
+  let membersStatus = 200;
+  const e = env({ DRIVE: { async fetch(req) {
+    if (new URL(req.url).pathname === "/api/members/request") {
+      assert.equal(req.method, "POST");
+      return membersStatus === 200 ? Response.json({
+        confirm_url: "https://app.remotessd.com/members?confirm=sample", emails: ["ana@example.test"],
+        invalid: [], already_members: [], seats_free: 0, expires_in: 86400,
+      }) : Response.json({ errno: "EACCES", error: "team members need the Team plan; the owner can upgrade in Billing" }, { status: membersStatus });
+    }
+    return DRIVE.fetch(req);
+  } } });
+  const rpc = async (method, params) => {
+    const res = await call(e, "/mcp", { method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+  const name = "add_team_members";
+  const args = { name, arguments: { emails: ["ana@example.test"] } };
+  const promo = /\b(plan|seats?|upgrade|billing)\b/i;
+  const { tools } = await rpc("tools/list", {});
+  assert.doesNotMatch(tools.find(t => t.name === name).description, promo);
+  const { content } = await rpc("tools/call", { name: "whoami", arguments: {} });
+  assert.deepEqual(JSON.parse(content[0].text), { folder: "/", read_only: false, expires: null });
+  pass("whoami reports permissions, not the internal drive ID");
+  const invited = await rpc("tools/call", args);
+  assert.match(invited.content[0].text, /Nobody is added yet/);
+  assert.match(invited.content[0].text, /does not have room/);
+  assert.doesNotMatch(invited.content[0].text, promo);
+  membersStatus = 403;
+  const unavailable = await rpc("tools/call", args);
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /unavailable for this drive/);
+  assert.doesNotMatch(unavailable.content[0].text, promo);
+  pass("add_team_members describes capacity and availability without promoting upgrades");
+}
+
 // ---- ChatGPT sign-in: its CIMD client and stable redirect are accepted; the issuer metadata it relies on is there.
 {
   const e = env();

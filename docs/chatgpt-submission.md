@@ -168,7 +168,7 @@ You need a remoteSSD account. Signing in with a new email address creates one.
         "category": "Productivity",
         "capabilities": ["Read and search files", "Write and organize files", "File history and restore"],
         "websiteURL": "https://remotessd.com",
-        "supportURL": "<an HTTPS support page, see the checklist>",
+        "supportURL": "https://remotessd.com/support",
         "privacyPolicyURL": "https://remotessd.com/privacy",
         "termsOfServiceURL": "https://remotessd.com/terms",
         "defaultPrompt": [
@@ -212,11 +212,17 @@ In the real file, each test case is an object with `description`, `prompt`, `too
 
 ## What Joseph still has to do
 
-**Blocking**
+**Reviewer sign-in**
 
-- [ ] **Decide how the reviewer signs in.** OpenAI requires a username and password for a demo account that works with no email or SMS codes, magic links or MFA. remoteSSD sign-in today is an emailed six-digit code, Google or GitHub, so a reviewer can't get in as things stand. Google and GitHub sign-in usually trigger their own new-device checks too. The realistic fix is a reviewer-only sign-in for one dedicated test account (for example a password, or a fixed code accepted for that one address only). That's a code change to make and review separately.
-- [ ] **Support URL.** OpenAI requires an HTTPS support page. remotessd.com has no `/support` page; support is only the `support@remotessd.com` address. Either add a short support page or use `https://remotessd.com/faq` (it shows the support address).
-- [ ] **Deploy the MCP server from this branch** after reviewing it (this also ships the four tools added to `main` since the last deploy, so their drive Worker endpoints must be live too). Then set the token: `npx wrangler secret put OPENAI_APPS_CHALLENGE`.
+- [x] **Choose the sign-in route.** Use a dedicated Google account for the demo. The reviewer instruction is: “Click Continue with Google.” Do not use a personal or production account.
+- [ ] **Prepare and test the reviewer account.** Keep 2-Step Verification off for this dedicated account, seed it with the sample files above, and test from a fresh browser session. Google can still ask for a new-device check even when 2-Step Verification is off. Make sure the reviewer can sign in without needing you to approve it; if not, resolve that before submitting. Share the demo credentials only in OpenAI’s reviewer fields.
+
+**Listing fixes**
+
+- [x] `whoami` returns only the allowed folder, read-only status and expiry, not an internal drive ID.
+- [x] `add_team_members` explains availability and capacity without promoting plans, seats or upgrades.
+- [x] The privacy page describes email-code, Google and GitHub sign-in and the data shared with connected AI apps.
+- [x] The listing uses [https://remotessd.com/support](https://remotessd.com/support).
 
 **In OpenAI's portal**
 
@@ -228,9 +234,3 @@ In the real file, each test case is an object with `description`, `prompt`, `too
 - [ ] Create the reviewer test account with the sample files listed under Test cases, and enter its sign-in details in Review details.
 - [ ] Record a video walkthrough of the 5 positive cases and add its URL.
 - [ ] Add release notes, confirm the privacy (`https://remotessd.com/privacy`) and terms (`https://remotessd.com/terms`) URLs, and submit for review.
-
-**Worth checking before review**
-
-- OpenAI's review flags tool responses that return internal IDs or personal data the privacy policy doesn't mention. `whoami` returns the internal drive ID, and `list_versions` and `list_deleted` show the name of the key that saved each version. The privacy page should mention that file details are returned to connected AI apps, or the IDs should be left out.
-- OpenAI's guidelines don't allow plugins to promote upgrades. The `add_team_members` description mentions the Team plan and seats, and its result can say to add seats in Billing. Explaining why a feature is unavailable is allowed, but the reviewer may question that wording.
-- The privacy page describes sign-in by emailed link. Sign-in now also uses six-digit codes and Google or GitHub, so that section should be updated.
