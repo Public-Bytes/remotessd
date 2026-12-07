@@ -23,8 +23,8 @@ p{margin:0}a{color:inherit}strong{font-weight:600}form{display:flex;flex-directi
 .warn{background:var(--warn-bg);border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));border-radius:8px;padding:10px 12px}
 .error{background:var(--danger-bg);color:var(--danger);border-radius:8px;padding:10px 12px}
 label.field{display:flex;flex-direction:column;gap:6px;font-size:12.5px;font-weight:500;color:var(--ink-2)}
-input[type=email],input[type=text],input:not([type]){font:400 14px var(--font);color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:7px;height:38px;padding:0 12px;width:100%;min-width:0}
-input:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus)}
+input[type=email],input[type=text],input:not([type]),select{font:400 14px var(--font);color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:7px;height:38px;padding:0 12px;width:100%;min-width:0}
+input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus)}
 input.code{font:600 22px/1 var(--mono);letter-spacing:.3em;text-align:center;height:52px}
 button,.btn{font:500 14px/1 var(--font);border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:0 14px;height:40px;cursor:pointer;
 display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;text-decoration:none;width:100%}

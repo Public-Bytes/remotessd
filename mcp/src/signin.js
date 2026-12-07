@@ -107,7 +107,9 @@ function consentPage(details, handle, id, p, folders) {
   const origin = details.clientDomain
     ? `Published by <strong>${esc(details.clientDomain)}</strong>.`
     : "This app registered itself, so its name is not verified.";
-  const list = folders.map((f) => `<option value="${esc(f)}">`).join("");
+  // A real dropdown of the drive's top-level folders (a datalist only suggests while typing, and phone
+  // browsers don't show it), with "Another folder" for a path typed by hand.
+  const pick = folders.length ? `<select name="folder_pick" aria-label="Folder">${folders.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("")}<option value="">Another folder (type its path)</option></select>` : "";
   return page("Allow access?", `<h1>Allow ${esc(details.clientName)} to use your drive?</h1>
 <p class="muted">Signed in as <strong>${esc(p.email)}</strong>. ${origin} Access will be sent to <strong>${esc(details.redirectHost)}</strong>.</p>
 ${details.redirectIsLoopback ? `<p class="warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started connecting from it.</p>` : ""}
@@ -115,13 +117,14 @@ ${details.redirectIsLoopback ? `<p class="warn"><strong>This sends access to an 
 <fieldset><legend>What it can reach</legend>
 <label class="opt"><input type="radio" name="where" value="all" checked><span>The whole drive</span></label>
 <label class="opt"><input type="radio" name="where" value="folder"><span class="opt-body"><span>One folder<span class="tiny">It can't see anything outside it.</span></span>
-<input type="text" name="folder" list="folders" placeholder="/projects/site" autocomplete="off" aria-label="Folder"></span></label><datalist id="folders">${list}</datalist></fieldset>
+${pick}<input type="text" name="folder" placeholder="/projects/site" autocomplete="off" aria-label="Folder path"${folders.length ? " hidden" : ""}></span></label></fieldset>
 <fieldset><legend>What it can do</legend>
 <label class="opt"><input type="radio" name="mode" value="rw" checked><span>Read and change files</span></label>
 <label class="opt"><input type="radio" name="mode" value="ro"><span>Only read files</span></label></fieldset>
 <div class="actions"><button name="decision" value="deny">Deny</button><button class="primary" name="decision" value="approve">Allow</button></div>
 <p class="tiny">This creates an agent key named "MCP: ${esc(details.clientName.slice(0, 80))}". Turn it off any time in Agent keys, and the app loses access at once.</p></form>
-<script>document.querySelector('[name=folder]').addEventListener('focus',()=>{document.querySelector('[name=where][value=folder]').checked=true})</script>`, {});
+<script>(()=>{const q=(s)=>document.querySelector(s),one=()=>{q('[name=where][value=folder]').checked=true},t=q('[name=folder]'),s=q('[name=folder_pick]');
+t.addEventListener('focus',one);if(s){s.addEventListener('focus',one);s.addEventListener('change',()=>{one();t.hidden=s.value!=="";if(!t.hidden)t.focus()})}})()</script>`, {});
 }
 
 async function showConsent(env, oauth, p, id) {
@@ -239,7 +242,8 @@ export async function signin(req, env) {
         return new Response(null, { status: 302, headers: denied.headers });
       }
       const ro = form.get("mode") === "ro";
-      const folder = form.get("where") === "folder" ? String(form.get("folder") || "").trim() : "/";
+      const picked = String(form.get("folder_pick") || "");
+      const folder = form.get("where") === "folder" ? (picked || String(form.get("folder") || "")).trim() : "/";
       if (!folder.startsWith("/")) return errorPage("Folder paths start with /, for example /projects/site. Go back and fix the folder.");
       const scope = ro ? ["drive:read"] : ["drive:read", "drive:write"];
       const approved = await oauth.approveConsent(req, handle, { scope });

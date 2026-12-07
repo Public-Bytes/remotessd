@@ -51,7 +51,7 @@ export function Connect() {
           <p className="muted small">Apps that support MCP sign-in (claude.ai, Claude Code, Cursor) open a remoteSSD page in your browser: sign in with your email and choose the folder and access. That creates an agent key named “MCP: …” that you can turn off in <Link to="/keys">Agent keys</Link>. For servers and CI, send an agent key in a header instead.</p>
           <section className="card stack">
             <h2>claude.ai connector</h2>
-            <p className="muted small">Settings › Connectors › Add custom connector. Name it remoteSSD and paste this URL; leave the OAuth client ID and secret empty. Click Connect, sign in, choose the access and click Allow.</p>
+            <p className="muted small">remoteSSD is in Claude's connector directory: open <a href="https://claude.ai/directory/remotessd" target="_blank" rel="noreferrer">claude.ai/directory/remotessd</a> and connect it, sign in, choose the access and click Allow. Or add it by hand: Settings › Connectors › Add custom connector, name it remoteSSD and paste this URL.</p>
             <Snippet code={mcp} />
           </section>
           <section className="card stack">
