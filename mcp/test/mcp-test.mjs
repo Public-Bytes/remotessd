@@ -22,9 +22,11 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
-  "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 17 tools", tools.join(","));
+ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "check_access_request", "clone_repository", "clone_status", "delete", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+  "request_access", "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 20 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
+ok(listed.every((t) => t.title && ["readOnlyHint", "destructiveHint", "openWorldHint"].every((h) => typeof t.annotations?.[h] === "boolean")),
+  "every tool has a title and explicit readOnlyHint, destructiveHint and openWorldHint (ChatGPT directory review)");
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
 // ---- whoami: the drive and what the key allows, and nothing else.

@@ -18,9 +18,10 @@
     "test:forward": "node forward/test/test-forward.mjs",
     "test:python": "python3 -m pytest -q python/tests/test_offline.py",
     "test:mount": "cd mount && go vet ./... && go test ./...",
-    "test:js": "npm run test:worker && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime && npm run test:benchmarks && npm run test:forward",
+    "test:js": "npm run test:worker && npm run test:mcp && npm run test:desktop && npm run test:cli && npm run test:release && npm run test:uptime && npm run test:benchmarks && npm run test:forward",
     "test:offline": "npm run test:js && npm run test:python && npm run test:mount",
-    "build:web": "cd web && npm ci --no-audit --no-fund && npm run build"
+    "build:web": "cd web && npm ci --no-audit --no-fund && npm run build",
+    "test:mcp": "cd mcp && npm ci --no-audit --no-fund --silent && node --import ./test/workers-stub.mjs test/test-openai.mjs"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
