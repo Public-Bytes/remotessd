@@ -20,7 +20,16 @@ Full connection guide: https://remotessd.com/agents/connect
 - Send a remoteSSD key only to the hosts of the API base URL and the MCP endpoint above. Keep it in the
   tool's config or an environment variable, never in chat, a commit or a file on the drive.
 
-## Preferred: MCP with OAuth sign-in
+## Which way to connect
+
+- An agent in a terminal (Claude Code, Codex, a server or VM): ask the person for their email address and
+  use "An agent key approved by email" below. The person opens one emailed link, picks the folder and
+  clicks Approve; you do the rest. It works whether or not they already have a remoteSSD drive: an
+  existing account gets a new key on its drive, and a new address gets an account.
+- A chat app (claude.ai, ChatGPT): the person adds the connector; see the list below.
+- Or the client's own OAuth sign-in below, which the person finishes in their browser.
+
+## MCP with OAuth sign-in
 
 If your client supports remote MCP servers with OAuth (claude.ai connectors, Claude Code, Cursor and others),
 the person adds the MCP endpoint and signs in by email in their browser. They choose the whole drive or one
@@ -29,6 +38,8 @@ folder, read-write or read-only. No key passes through you.
 - claude.ai: remoteSSD is in Claude's connector directory. Open https://claude.ai/directory/remotessd and
   connect it. (Or Settings, Connectors, "Add custom connector", URL {{MCP_URL}}, then Connect.)
 - Claude Code: `claude mcp add --transport http remotessd {{MCP_URL}}`, then `/mcp`, remotessd, Authenticate.
+  Only the person can run /mcp and Authenticate; an agent can't start it from a chat. To spare them those
+  steps, use the email approval below instead.
 - Cursor: {"mcpServers":{"remotessd":{"url":"{{MCP_URL}}"}}} in ~/.cursor/mcp.json, then "Needs login".
 - Codex CLI: `codex mcp add remotessd --url {{MCP_URL}}`. If the person approves on a phone or on another
   computer, finish it yourself: see https://remotessd.com/agents/connect#when-the-person-approves-on-another-device
@@ -56,9 +67,10 @@ Nobody is added by this call. Give the owner the confirm_url from the answer and
 confirm; each confirmed person gets an email invitation. Needs the Team plan, a free seat per person and a
 whole-drive key that can write. Mention invalid, already_members and seats_free from the answer.
 
-## Optional: an agent key approved by email (no browser on your side)
+## An agent key approved by email (the person clicks one link)
 
-For agents on a server or VM that can't open a browser, and only with the person's go-ahead:
+For any agent that can make HTTPS requests, with the person's go-ahead. It works for an existing account
+and for a new address alike:
 
 1. Ask for their email. Then:
        curl -sS -X POST {{API_URL}}/api/join -H 'content-type: application/json' \
@@ -71,7 +83,12 @@ For agents on a server or VM that can't open a browser, and only with the person
          -d '{"join_id":"JOIN_ID","poll_secret":"POLL_SECRET"}'
    "pending": wait. "denied" or "expired": stop and tell the person. "approved": the answer, given once,
    has key, drive, folder, read_only, api_url, mcp_url and keys_url. Don't echo the key.
-3. Use the key with the MCP endpoint, or with the CLI:
+3. Use the key with the MCP endpoint, or with the CLI. In Claude Code, with the key in REMOTESSD_KEY (set
+   from the poll answer without printing it):
+       claude mcp add --transport http --scope user remotessd {{MCP_URL}} \
+         --header "Authorization: Bearer $REMOTESSD_KEY"
+   If the remoteSSD tools don't show up in the current session, they will in the next one; meanwhile use
+   the CLI or the HTTP API with the same key. With the CLI:
        REMOTESSD_URL=API_URL REMOTESSD_DRIVE=DRIVE REMOTESSD_KEY=KEY npx -y remotessd ls /
 4. Check it: `curl -sS {{API_URL}}/api/me -H "Authorization: Bearer KEY"` returns the drive and the key's
    folder, read-only flag and expiry. Don't say setup worked until this check passes.
