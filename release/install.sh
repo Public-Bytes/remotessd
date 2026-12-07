@@ -191,8 +191,10 @@ writable() {
 }
 
 node_help() {
-  say "to get it, install Node.js 20 or later (https://nodejs.org/en/download, or your distribution's"
-  say "nodejs package if it is new enough: check with node -v), then run: npm install -g remotessd"
+  say "to get it, install Node.js 20 or later with nvm (Ubuntu 24.04's apt package is Node 18, which is too old):"
+  say "  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash"
+  say "  . ~/.nvm/nvm.sh && nvm install 22"
+  say "then check with node -v and run: npm install -g remotessd"
 }
 
 # verify_sig <file> <base64 signature file>: checks an ed25519 signature by RELEASE_KEY.

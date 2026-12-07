@@ -109,7 +109,7 @@ function KeyRow({ k, onOff }: { k: Key; onOff?: () => void }) {
   );
 }
 
-function CreateKey({ onClose, onMade }: { onClose: () => void; onMade: (k: Key & { key: string }) => void }) {
+export function CreateKey({ onClose, onMade }: { onClose: () => void; onMade: (k: Key & { key: string }) => void }) {
   const [name, setName] = useState("");
   const [scope, setScope] = useState<"all" | "folder">("all");
   const [folder, setFolder] = useState("/");

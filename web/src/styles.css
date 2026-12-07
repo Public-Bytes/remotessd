@@ -177,6 +177,7 @@ svg.i { width: 16px; height: 16px; flex: none; }
 .secret code { flex: 1; min-width: 0; padding: 10px 12px; background: var(--surface-2); border-radius: 8px; overflow-wrap: anywhere; }
 .snippet { position: relative; }
 .snippet pre { margin: 0; padding: 14px 16px; padding-right: 84px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; white-space: pre; line-height: 1.55; }
+.snippet.wrap-text pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 48px 16px 14px; }
 .snippet button { position: absolute; top: 8px; right: 8px; height: 30px; font-size: 13px; padding: 0 10px; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .tabs button { border: 0; border-radius: 0; background: transparent; color: var(--ink-2); height: 40px; border-bottom: 2px solid transparent; }
