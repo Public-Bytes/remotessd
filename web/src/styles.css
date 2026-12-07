@@ -204,20 +204,20 @@ svg.i { width: 16px; height: 16px; flex: none; }
 /* agent sign-up approval (screens/Join.tsx) */
 .join .code { font: 600 26px/1 var(--mono); letter-spacing: .12em; text-align: center; padding: 16px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
 .join .agent { overflow-wrap: anywhere; }
-.join fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.join legend { font-size: 13px; font-weight: 500; color: var(--ink-2); margin-bottom: 8px; padding: 0; }
-.join .opt { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-size: 14px; }
-.join .opt:has(input:checked) { border-color: var(--accent); background: var(--warn-bg); }
-.join .opt input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
-.join .opt .tiny { display: block; margin-top: 2px; }
-.join .picker { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.join .picker .where { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
-.join .picker .where code { font-size: 13px; overflow-wrap: anywhere; }
-.join .picker ul { list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow: auto; }
-.join .picker li.muted { padding: 8px; }
-.join .picker li button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 14px; color: var(--ink); text-align: left; cursor: pointer; }
-.join .picker li button:hover { background: var(--surface-2); }
-.join .picker li button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.join, .choose) fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+:is(.join, .choose) legend { font-size: 13px; font-weight: 500; color: var(--ink-2); margin-bottom: 8px; padding: 0; }
+:is(.join, .choose) .opt { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-size: 14px; }
+:is(.join, .choose) .opt:has(input:checked) { border-color: var(--accent); background: var(--warn-bg); }
+:is(.join, .choose) .opt input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+:is(.join, .choose) .opt .tiny { display: block; margin-top: 2px; }
+:is(.join, .choose) .picker { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+:is(.join, .choose) .picker .where { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
+:is(.join, .choose) .picker .where code { font-size: 13px; overflow-wrap: anywhere; }
+:is(.join, .choose) .picker ul { list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow: auto; }
+:is(.join, .choose) .picker li.muted { padding: 8px; }
+:is(.join, .choose) .picker li button { display: flex; align-items: center; justify-content: flex-start; text-align: left; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 14px; color: var(--ink); text-align: left; cursor: pointer; }
+:is(.join, .choose) .picker li button:hover { background: var(--surface-2); }
+:is(.join, .choose) .picker li button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .join .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
 /* file versions and recently deleted */

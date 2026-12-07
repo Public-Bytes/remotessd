@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, ApiError, type Key } from "../api";
 import { Link } from "../App";
 import { CopyButton, Icon, Modal, fmtWhen, toast, useAsync } from "../ui";
+import { FolderPicker } from "../FolderPicker";
 
 const EXPIRY = [
   { v: "", label: "Never" },
@@ -110,6 +111,7 @@ function KeyRow({ k, onOff }: { k: Key; onOff?: () => void }) {
 
 function CreateKey({ onClose, onMade }: { onClose: () => void; onMade: (k: Key & { key: string }) => void }) {
   const [name, setName] = useState("");
+  const [scope, setScope] = useState<"all" | "folder">("all");
   const [folder, setFolder] = useState("/");
   const [ro, setRo] = useState(false);
   const [ttl, setTtl] = useState("");
@@ -117,17 +119,22 @@ function CreateKey({ onClose, onMade }: { onClose: () => void; onMade: (k: Key &
   const [working, setWorking] = useState(false);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const f = "/" + folder.split("/").filter(Boolean).join("/");
+    const f = scope === "all" ? "/" : "/" + folder.split("/").filter(Boolean).join("/");
     setWorking(true); setErr(null);
     try { onMade(await api.createKey({ name: name.trim() || "agent", folder: f, readOnly: ro, ttl: ttl ? Number(ttl) : null })); }
     catch (x) { setErr(x instanceof ApiError ? x.message : "Couldn't create the key"); setWorking(false); }
   };
   return (
     <Modal title="New agent key" onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
+      <form className="stack choose" onSubmit={submit}>
         <label className="field">Name<input autoFocus placeholder="e.g. build bot, research agent" value={name} onChange={(e) => setName(e.target.value)} maxLength={100} /></label>
-        <label className="field">Folder<input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="/" spellCheck={false} />
-          <span className="tiny" style={{ fontWeight: 400 }}>“/” is the whole drive. With a folder such as /reports, the agent sees and changes only that folder.</span></label>
+        <fieldset>
+          <legend>What it can reach</legend>
+          <label className="opt"><input type="radio" name="scope" checked={scope === "all"} onChange={() => setScope("all")} /><span>The whole drive</span></label>
+          <label className="opt"><input type="radio" name="scope" checked={scope === "folder"} onChange={() => setScope("folder")} />
+            <span className="grow">One folder<span className="tiny">The agent sees and changes only that folder.</span></span></label>
+          {scope === "folder" && <FolderPicker folder={folder} onChange={setFolder} empty="The key gets" testid="key" />}
+        </fieldset>
         <label className="row" style={{ fontWeight: 500, fontSize: 14 }}><input type="checkbox" checked={ro} onChange={(e) => setRo(e.target.checked)} /> Read-only <span className="tiny" style={{ fontWeight: 400 }}>can read, can't save, move or delete</span></label>
         <label className="field">Expires<select value={ttl} onChange={(e) => setTtl(e.target.value)}>{EXPIRY.map((x) => <option key={x.v} value={x.v}>{x.label}</option>)}</select></label>
         {err && <div className="notice err">{err}</div>}
