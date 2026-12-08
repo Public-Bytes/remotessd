@@ -8,11 +8,12 @@ import { join, dirname, basename, resolve, delimiter } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, verify as verifySig } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
 import { encClient, driveSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
-const VERSION = "0.2.8";
+const VERSION = "0.2.9";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
@@ -226,6 +227,13 @@ const need = (pos, n, usage) => { if (pos.length < n) throw new Fail(EXIT.USAGE,
 const fmtTime = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
 const out = (s) => process.stdout.write(s);
 
+// A terminal gives one line and stops at Enter; piped input is read to the end.
+async function readKey() {
+  if (!process.stdin.isTTY) return readStdin();
+  const rl = createInterface({ input: process.stdin });
+  for await (const line of rl) { rl.close(); return Buffer.from(line); }
+  return Buffer.alloc(0);
+}
 async function readStdin() { const parts = []; for await (const c of process.stdin) parts.push(c); return Buffer.concat(parts); }
 
 // Uploads a local file (or a buffer) to PATH. Small data goes in one write request. A bigger file is cut
@@ -377,7 +385,7 @@ const cmds = {
     const cfg = { url: (opts.url || cur.url).replace(/\/+$/, ""), drive: opts.drive || cur.drive, key: opts.key || "" };
     if (!cfg.key) {
       if (process.stdin.isTTY) process.stderr.write(`Create a key in the web app under Agent keys (${cfg.url}/keys), then paste it here and press Enter: `);
-      cfg.key = (await readStdin()).toString().trim().split("\n")[0].trim();
+      cfg.key = (await readKey()).toString().trim().split("\n")[0].trim();
     }
     if (!cfg.key) throw new Fail(EXIT.USAGE, `no key given. Create one in the web app under Agent keys (${cfg.url}/keys), then run "remotessd login" and paste it`);
     await client(cfg).json("stat", { path: "/" }, {}, "/");
@@ -731,7 +739,7 @@ cmds.e2ee = async function (argv, c) {
   if (sub === "recover") {
     if (existsSync(f)) throw new Fail(EXIT.CONFLICT, `${f} already exists`);
     if (process.stdin.isTTY) process.stderr.write("Type the recovery kit and press Enter: ");
-    const rec = E2.parseRecovery((await readStdin()).toString());
+    const rec = E2.parseRecovery((await readKey()).toString());
     const st = await c.api("GET", `/api/e2ee?fp=${rec.fp}`);
     if (!st.envelope) throw new Fail(EXIT.AUTH, "that recovery kit doesn't belong to this drive");
     const dk = E2.openEnvelope(rec, st.envelope, drive);
