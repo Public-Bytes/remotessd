@@ -10,7 +10,7 @@
     "check": "node scripts/check.mjs",
     "test:worker": "node worker/test/test-merge.mjs && node worker/test/test-cleanup.mjs && node worker/test/test-releases.mjs && node worker/test/test-restore-new.mjs && node worker/test/test-retention.mjs && node worker/test/test-signup-guard.mjs && node worker/test/test-drive-guard.mjs && node worker/test/test-code-email.mjs && node worker/test/test-oauth.mjs && node worker/test/test-oauth-guard.mjs && node worker/test/test-d1retry.mjs && node worker/test/test-email-send.mjs && node worker/test/test-mcp-icon.mjs && node worker/test/test-billing-offline.mjs && node worker/test/test-scale.mjs && node worker/test/test-synthetic.mjs && node worker/test/test-members.mjs && node worker/test/test-e2ee.mjs && node worker/test/test-upload-links.mjs && node worker/test/test-extract.mjs",
     "test:desktop": "node desktop/test/update-check.mjs && node desktop/test/updater.mjs",
-    "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help' && node cli/test/login-tty.mjs",
+    "test:cli": "node cli/remotessd.mjs --help > /dev/null && echo 'PASS remotessd --help' && node cli/test/login-tty.mjs && node cli/test/cp-recursive.mjs",
     "test:release": "bash release/test-release.sh",
     "test:uptime": "node uptime/test/test-check.mjs",
     "test:cdc": "node scripts/test-cdc-cross-client.mjs",

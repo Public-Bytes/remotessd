@@ -11,6 +11,13 @@ read-only limits, and works on encrypted drives whose key remoteSSD holds. A fol
 refused unless `merge=1`, which keeps the files that exist. Limits: an archive up to 2 GB, 64 MB per file and
 500,000 files. See "extract" in docs/api.md.
 
+## December 8, 2026: remotessd cp -r copies folders
+
+`remotessd cp -r ./dir :/dest` uploads a whole folder tree, and `remotessd cp -r :/dir ./local` downloads one (`-R` works too).
+Like `cp -r`, a destination that already exists as a folder receives the tree under the source's name. Files copy four at a
+time, empty files and empty folders are kept, symlinks are copied as symlinks, `-v` prints one line per file, and the command
+ends with a summary and exits 1 if any file failed (CLI 0.2.10).
+
 ## December 7, 2026: numbered setup steps on the Connect page
 
 Each tab of the Connect page now lists numbered steps: install, create a key, log in or connect, and a message
