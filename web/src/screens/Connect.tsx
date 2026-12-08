@@ -155,7 +155,7 @@ ${guide}`)}
           {keyStep(1, "Every request sends the key in the Authorization header. Make a key for this agent or script.")}
           <Step n={2} title="Make a request">
             <p className="small">Set the key, check it, then list, write and read a file. For a safe write add <code>ifVersion=&lt;version you read&gt;</code>; a 409 means someone saved first, so read again and retry.</p>
-            <Snippet code={`export REMOTESSD_KEY=${KEY}\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/api/me"\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/d/${drv}/list?path=/"\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" --data-binary @notes.md "${url}/d/${drv}/write?path=/notes.md"\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/d/${drv}/read?path=/notes.md"`} />
+            <Snippet code={`export REMOTESSD_KEY=${KEY}\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/api/me"\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/d/${drv}/list?path=/"\necho "hello from my agent" | curl -H "Authorization: Bearer $REMOTESSD_KEY" --data-binary @- "${url}/d/${drv}/write?path=/notes.md"\ncurl -H "Authorization: Bearer $REMOTESSD_KEY" "${url}/d/${drv}/read?path=/notes.md"`} />
           </Step>
           {paste(3, `You can reach the remoteSSD drive ${drv} over HTTPS, shared with the owner and with other agents. API base URL: ${url}. Send the key as Authorization: Bearer $REMOTESSD_KEY.${scope}
 GET /api/me shows the key's folder, read-only flag and expiry.
