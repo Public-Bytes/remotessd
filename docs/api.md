@@ -604,6 +604,8 @@ node cli/remotessd.mjs login --url https://<drive service> --drive main   # past
 remotessd ls -l /docs
 remotessd cp ./video.mp4 :/media/video.mp4      # drive paths in cp start with ':'; big files are cut into chunks by content and only the chunks the drive lacks go up, 4 at a time
 remotessd cp :/media/video.mp4 ./copy.mp4
+remotessd cp -r ./photos :/media                # a whole folder tree (-R too); an existing :/media gets :/media/photos. -v prints a line per file
+remotessd cp -r :/media/photos ./backup
 remotessd cat -v /shared/todo.md > todo.md 2> ver   # "version N" on stderr
 remotessd put /shared/todo.md todo.md --if-unchanged "$(cut -d' ' -f2 ver)"   # exit 4: changed since; read again
 remotessd versions /shared/todo.md               # table: VID, VERSION, SAVED, SIZE, BY, HOW (merge/restore/deleted); --json for all fields

@@ -37,6 +37,7 @@ remotessd stat [--json] PATH                   size, version, kind, mode and tim
 remotessd cat [-v] [--range A-B] PATH          print a file; -v prints "version N" to stderr
 remotessd cat --version N PATH                 print an old version (or --vid V, from `versions`)
 remotessd cp ./big.iso :/isos/big.iso          copy; the drive side starts with a colon, - is stdin/stdout
+remotessd cp -r ./dir :/dest                   copy a whole folder tree (also :/dir ./local); -v lists each file
 remotessd put PATH [FILE|-] [--if-unchanged V | --if-absent]
                                                write FILE or stdin; safe writes refuse if the file changed
 remotessd mv SRC DST                           move or rename (atomic)

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // remotessd: command-line client for a remoteSSD drive. Node 20+ (watch needs 22+), no dependencies.
 // Run `remotessd help` for usage. Exit codes are listed in HELP below.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, createReadStream, statSync, renameSync, unlinkSync, chmodSync, openSync, closeSync, accessSync, constants as FS } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, lstatSync, readlinkSync, symlinkSync, existsSync, createReadStream, statSync, renameSync, unlinkSync, chmodSync, openSync, closeSync, accessSync, constants as FS } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname, basename, resolve, delimiter } from "node:path";
@@ -13,7 +13,7 @@ import { split, cut } from "./cdc.mjs";
 import * as E2 from "./e2ee.mjs";
 import { encClient, driveSearch, rekey as rekeyDrive } from "./e2ee-client.mjs";
 
-const VERSION = "0.2.9";
+const VERSION = "0.2.10";
 const CHUNK = 4 * 1024 * 1024; // download ranges (uploads are cut by content, up to this size), listed as [key, size]
 const SMALL = 8 * 1024 * 1024; // files up to this size go up and down in one request
 const PAR = 4; // chunk requests in flight
@@ -33,10 +33,13 @@ Usage: remotessd <command> [options]
   cat [-v] [--range A-B] [--version N | --vid V] PATH
                                                 print a file; -v prints "version N" to stderr.
                                                 --version or --vid prints an old version from history
-  cp SRC DST                                    copy; mark the drive side with a leading colon:
+  cp [-r] [-v] SRC DST                          copy; mark the drive side with a leading colon:
                                                   remotessd cp ./big.iso :/isos/big.iso
                                                   remotessd cp :/isos/big.iso ./big.iso
                                                   use - for stdin or stdout. Big files move in chunks of up to 4 MB, and only the chunks the drive lacks go up.
+                                                -r (or -R) copies a folder tree, 4 files at a time, like cp -r: if DST is an
+                                                existing folder the tree goes inside it. Symlinks are copied as symlinks.
+                                                -v prints one line per file to stderr. Exits 1 if any file failed
   put PATH [FILE|-] [--if-unchanged V | --if-absent]
                                                 write FILE (or stdin) to PATH. --if-unchanged V saves only
                                                 if PATH is still at version V; --if-absent only if it doesn't exist
@@ -336,6 +339,63 @@ async function download(c, path, dest, sel = {}, st = null) {
   return st;
 }
 
+// cp -r: walks the source tree, creates the destination folders, then copies the files PAR at a time through
+// upload() or download(). As with cp -r, an existing destination folder receives the tree under the source's name.
+// A file that fails is recorded and the rest continue; the command exits 1 afterwards if any failed.
+async function copyTree(c, up, src, dst, verbose) {
+  const dirs = [], items = [], failed = [], sum = { files: 0, bytes: 0, skipped: 0 };
+  const isDir = async (p) => { try { return (await c.json("stat", { path: p })).kind === "d"; } catch (e) { if (e.code === EXIT.NOTFOUND) return false; throw e; } };
+  const join_ = (a, n) => (a === "/" ? "" : a) + "/" + n;
+  const mkdirRemote = async (path) => {
+    try { await c.json("mkdir", { path }, { method: "POST" }); }
+    catch (e) {
+      if (e.code === EXIT.NOTFOUND) { await mkdirRemote(dirname(path)); return mkdirRemote(path); }
+      if (e.errno !== "EEXIST") throw e;
+    }
+  };
+  let root = dst;
+  if (up) {
+    if (await isDir(dst)) root = join_(dst, basename(resolve(src)));
+    const walk = (lp, rp) => {
+      for (const n of readdirSync(lp)) {
+        const l = join(lp, n), r = join_(rp, n), s = lstatSync(l);
+        if (s.isDirectory()) { dirs.push(r); walk(l, r); }
+        else if (s.isSymbolicLink()) items.push({ from: l, to: r, target: readlinkSync(l) });
+        else if (s.isFile()) items.push({ from: l, to: r, size: s.size, mode: s.mode & 0o777 });
+        else { sum.skipped++; process.stderr.write(`skipped ${l}: not a file, folder or symlink\n`); }
+      }
+    };
+    dirs.push(root); walk(src, root);
+  } else {
+    if (existsSync(dst) && statSync(dst).isDirectory()) root = join(dst, basename(src));
+    const walk = async (rp, lp) => {
+      for (const e of (await listAll(c, rp)).entries) {
+        const l = join(lp, basename(e.path));
+        if (e.kind === "d") { dirs.push(l); await walk(e.path, l); }
+        else if (e.kind === "l") items.push({ from: e.path, to: l, target: Buffer.from(e.data || "", "base64").toString() });
+        else items.push({ from: e.path, to: l, size: e.size });
+      }
+    };
+    dirs.push(root); await walk(src, root);
+  }
+  if (up) for (const d of dirs) await mkdirRemote(d);
+  else for (const d of dirs) mkdirSync(d, { recursive: true });
+  await pool(PAR, items.length, async (i) => {
+    const it = items[i];
+    try {
+      if (it.target !== undefined) {
+        if (!it.target) { sum.skipped++; process.stderr.write(`skipped ${it.from}: symlink target unknown\n`); return; }
+        if (up) await c.json("symlink", { path: it.to, target: it.target }, { method: "POST" }); else symlinkSync(it.target, it.to);
+      } else if (up) await upload(c, it.to, it.from, undefined, it.mode);
+      else await download(c, it.from, it.to);
+      sum.files++; sum.bytes += it.size || 0;
+      if (verbose) process.stderr.write(`${it.from} -> ${it.to}${it.size != null ? ` (${it.size} bytes)` : ""}\n`);
+    } catch (e) { failed.push(`${it.from}: ${e.message}`); }
+  });
+  process.stderr.write(`${sum.files} files, ${sum.bytes} bytes, ${sum.skipped} skipped, ${failed.length} failed\n`);
+  if (failed.length) throw new Fail(EXIT.ERROR, `failed:\n  ${failed.join("\n  ")}`);
+}
+
 // Reads a whole file of an end-to-end encrypted drive, opened and checked on this device.
 async function readE2EE(c, cr, path) {
   const cl = encClient(c.io, cr, { drive: cr.drive });
@@ -454,19 +514,21 @@ const cmds = {
     if (opts.v) process.stderr.write(`version ${st.version}\n`);
   },
   async cp(argv, c) {
-    const { pos } = parseArgs(argv, {});
-    need(pos, 2, "cp SRC DST (prefix the drive path with a colon)");
+    const { opts, pos } = parseArgs(argv, { r: "bool", v: "bool", alias: { R: "r" } });
+    need(pos, 2, "cp [-r] [-v] SRC DST (prefix the drive path with a colon)");
     const [src, dst] = pos;
     const rs = src.startsWith(":"), rd = dst.startsWith(":");
     if (rs === rd) throw new Fail(EXIT.USAGE, "cp: exactly one side must be a drive path starting with a colon, e.g. :/docs/a.txt");
     if (rd) {
       let path = rpath(dst);
-      if (dst.endsWith("/")) path = rpath(`${path}/${basename(src)}`);
       if (src !== "-" && !existsSync(src)) throw new Fail(EXIT.NOTFOUND, `${src}: no such local file`);
+      if (opts.r && statSync(src).isDirectory()) return copyTree(c, true, src, path, opts.v);
+      if (dst.endsWith("/")) path = rpath(`${path}/${basename(src)}`);
       const m = await upload(c, path, src === "-" ? await readStdin() : src);
       process.stderr.write(`${path}: ${m.size} bytes, version ${m.version}\n`);
     } else {
       let dest = dst;
+      if (opts.r && (await c.json("stat", { path: rpath(src) })).kind === "d") return copyTree(c, false, rpath(src), dst, opts.v);
       if (dst !== "-" && existsSync(dst) && statSync(dst).isDirectory()) dest = join(dst, basename(rpath(src)));
       await download(c, rpath(src), dest);
     }
