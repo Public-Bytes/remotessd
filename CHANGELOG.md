@@ -7,6 +7,11 @@ to paste to your agent that says what you set up. A Create key button makes the 
 every command. The Node.js requirement and the nvm commands for a missing or old Node are in the install step,
 and `install.sh` prints them too.
 
+## December 7, 2026: login ends when you press Enter
+
+`remotessd login` and `remotessd e2ee recover` now stop reading at Enter when you type or paste into a terminal.
+Before, they waited for Ctrl+D (CLI 0.2.9). Piped input, such as `echo KEY | remotessd login`, works as before.
+
 ## December 5, 2026: new drives start encrypted
 
 Every new drive is now encrypted from the start, with post-quantum encryption: AES-256 for your files, and
