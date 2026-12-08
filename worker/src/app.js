@@ -479,7 +479,7 @@ export function harden(res) {
 export default {
   async fetch(req, env, ctx) {
     let u = new URL(req.url);
-    const cj = u.pathname.match(/^(\/d\/[\w-]+\/clone)\/([0-9a-f]{24})$/); // GET /d/<drive>/clone/<job>
+    const cj = u.pathname.match(/^(\/d\/[\w-]+\/(?:clone|extract))\/([0-9a-f]{24})$/); // GET /d/<drive>/clone/<job> or /extract/<job>
     if (cj) { u.pathname = cj[1]; u.searchParams.set("job", cj[2]); req = new Request(u, req); u = new URL(req.url); }
     try {
       if (u.pathname.startsWith("/api/")) return await api(req, env, u);
@@ -568,7 +568,7 @@ export default {
     // Chunk reads and clone status pass the drive's encryption check (they never return plaintext), so a plain
     // one would get an encrypted drive's raw answer: the drive's state is looked up first for those.
     let known = mayProxy ? knownState(drive) : null;
-    if (mayProxy && !known && (m[2] === "chunk" || m[2] === "clone")) { const st = await e2eeState(env, stubFor(env, drive), drive, auth); if (st.crypt) known = st; }
+    if (mayProxy && !known && (m[2] === "chunk" || m[2] === "clone" || m[2] === "extract")) { const st = await e2eeState(env, stubFor(env, drive), drive, auth); if (st.crypt) known = st; }
     const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body;
     const cl = req.headers.get("content-length");
     const kept = mayProxy && hasBody && (known || (cl != null && Number(cl) <= 16 << 20)) ? new Uint8Array(await req.arrayBuffer()) : null;

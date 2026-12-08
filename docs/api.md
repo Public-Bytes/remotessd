@@ -360,6 +360,35 @@ Each plan runs a few clone jobs at once and starts a limited number per month (F
 
 From the clients: `remotessd clone <url> [path]`, the MCP tool `clone_repository`, `drive.clone()` in the Python SDK, and "Clone a repository" in the web app's Files page.
 
+### extract: unpack an archive into a folder
+
+An agent that can only upload one file per call can put a whole folder on the drive in two steps: pack the folder into one archive, upload that file (for MCP and web agents, with an upload link), and unpack it on the server. `POST /d/<drive>/extract` takes the archive's path and the folder, and starts a job:
+
+```
+POST /d/<drive>/extract?path=/up/site.zip&to=/site
+```
+
+| Query | Meaning |
+| --- | --- |
+| `path` | The archive, a file on the drive. |
+| `to` | The folder to unpack into. Its parent folders are created. It must be new or empty, unless `merge=1`. |
+| `merge` | Optional, `1`: unpack into a folder that already has files. Files that exist are kept as they are and never overwritten; only paths that are new are added. Without it a folder that has files is refused (`409 ENOTEMPTY`). To replace a folder, delete it first. |
+| `delete_archive` | Optional, `1`: delete the archive when the job succeeds (it stays in history like any deleted file). |
+
+The answer is `202` with the job, the same as for a clone: `{"job": "6f0c…", "kind": "extract", "state": "queued", "path": "/site", …}`. `GET /d/<drive>/extract/<job>` (or `GET /d/<drive>/clone/<job>`) reports it with the same `state`, `error`, `ops` and `ms` as a clone. While running, `phase` is `extracting` and `filesDone` counts the files written (for a zip, `files` is the number of entries it lists). A finished job has `files` (files and links written) and `skipped`.
+
+The format comes from the first bytes of the file, not its name: `.zip` (stored or deflate, zip64 included), `.tar` and `.tar.gz`/`.tgz`. A zip that is encrypted with a password, or uses another compression method, fails the job.
+
+What the job does:
+
+- It reads the archive from its R2 chunks without loading it: a zip through its central directory with range reads, a tar from a saved offset, a tar.gz as one stream. Each file's bytes are stored like a clone's blobs (small files packed into 4 MB R2 objects, bigger ones split into chunks) and the drive writes one metadata row per file and folder, a few hundred per transaction. A job that is interrupted continues from its last batch.
+- Folders that only appear in file names (most zips have no entries for them) are created. The destination folder appears last, all at once, and the change feed sends one `{"type": "subtree", "path": "/site"}` event instead of one per file.
+- An entry whose name is absolute (`/etc/x`, `C:x`), has a `..` part or a NUL makes the job fail with an `error` naming it, and nothing is written. Symlinks are kept when the target is relative and stays inside the folder; others, and device files, pipes and hard links, are skipped and counted in `skipped`. Backslashes in names are read as `/`. Files get the time the job ran, and the owner's execute bit as `755`, else `644`.
+
+Limits: the archive up to 2 GB, a single file up to 64 MB, 500,000 entries. A key limited to a folder needs the archive and the folder both inside it (`403 EACCES`); a read-only key gets `403 EROFS`. The job counts in the same per-plan limits as a clone (jobs at once and per month, `429 EBUSY` or `429 EQUOTA`), is charged by what it costs to run with the same weights as a clone, is refused up front when the month's operations or the storage are used up, and stops when it reaches them while running. On a drive in end-to-end mode, where the server can't read the files, it is refused (`400 EE2EE`); on a drive whose key the server holds (the default) it works, and the job encrypts what it writes.
+
+From the clients: the MCP tool `extract_archive` (see "MCP" below).
+
 ### watch: the change feed
 
 `GET /d/<drive>/watch` with a WebSocket upgrade (`wss://`). Clients that can set headers send
@@ -378,7 +407,7 @@ should use a ticket. Each change to the drive arrives as one JSON text message. 
 
 | Field | Meaning |
 | --- | --- |
-| `type` | One of `commit` (a file saved), `mkdir`, `symlink`, `delete` (file or folder), `rename`, `attr` (mode or time changed) and `subtree` (a whole folder tree appeared at once, after a server-side clone: reload `path`). |
+| `type` | One of `commit` (a file saved), `mkdir`, `symlink`, `delete` (file or folder), `rename`, `attr` (mode or time changed) and `subtree` (a whole folder tree appeared at once, after a server-side clone or extract: reload `path`). |
 | `c` | The writer's `x-client` header, so a client can skip its own changes. |
 | `t` | Server time in milliseconds. |
 
@@ -580,7 +609,7 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `read_file` | Returns the text with its version. Binary comes back as base64. Takes `offset`/`length` and returns up to 256 KB per call. |
 | `write_file` | Saves; the last save wins. |
 | `safe_write_file` | Saves only if the file is still at `expected_version`. |
-| `upload_link` | `{path, if_version?, size_bytes?}`. A one-time upload URL and a curl command, for binary or large files of any size (over 90 MB the answer gives a split, curl and sha256sum recipe). See `POST /api/upload-links`. |
+| `upload_link` | `{path, if_version?, size_bytes?}`. A one-time upload URL and a curl command, for binary or large files of any size (over 90 MB the answer gives a split, curl and sha256sum recipe). For a whole folder, upload one .zip or .tar.gz and call `extract_archive`. See `POST /api/upload-links`. |
 | `download_link` | `{path}`. A download URL and a curl command for reading a big or binary file. See `POST /api/links`. |
 | `move` | Moves or renames a file or folder. |
 | `delete` | Deletes a file or an empty folder. |
@@ -593,7 +622,8 @@ Changing the hostname later signs every connected app out, because their tokens 
 | `list_deleted` | Lists files deleted in the last 30 days under a folder. Read-only. |
 | `empty_deleted` | Permanently removes the history of deleted files at a path (or `/` for all), freeing their storage now. Can't be undone. |
 | `clone_repository` | Clones a Git repository into a folder of the drive, on the server (see "clone" above). Waits up to about 50 seconds, then reports the job. |
-| `clone_status` | Reports a clone job, or lists recent ones. Read-only. |
+| `extract_archive` | `{path, to, merge?, delete_archive?}`. Unpacks a .zip, .tar or .tar.gz of the drive into a folder, on the server (see "extract" above): pack a folder, upload the one file with `upload_link`, then call this. Waits up to about 50 seconds, then reports the job. |
+| `clone_status` | Reports a clone or extract job, or lists recent ones. Read-only. |
 
 The tool descriptions tell the model the safe-write retry loop. A conflict answer says exactly what to do next. Writes through MCP are limited to 10 MB. Each tool call is one drive request, except `make_folder`, which makes one per path level, and `delete` on a folder, which makes two.
 

@@ -71,14 +71,14 @@ const pass = (name) => { n++; console.log("PASS " + name); };
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
   assert.equal(r.status, 200, await r.clone().text());
   const tools = (await r.json()).result.tools;
-  assert.equal(tools.length, 22, tools.map((t) => t.name).join(","));
+  assert.equal(tools.length, 23, tools.map((t) => t.name).join(","));
   for (const t of tools) {
     assert.ok(t.title, `${t.name} has a title`);
     for (const h of ["readOnlyHint", "destructiveHint", "openWorldHint"]) assert.equal(typeof t.annotations?.[h], "boolean", `${t.name} sets ${h}`);
     if (t.annotations.readOnlyHint) assert.equal(t.annotations.destructiveHint, false, `${t.name}: read-only tools are not destructive`);
   }
   const hints = Object.fromEntries(tools.map((t) => [t.name, t.annotations]));
-  for (const w of ["write_file", "safe_write_file", "move", "delete", "restore_version", "empty_deleted"]) assert.ok(hints[w].destructiveHint, `${w} is destructive`);
+  for (const w of ["write_file", "safe_write_file", "move", "delete", "extract_archive", "restore_version", "empty_deleted"]) assert.ok(hints[w].destructiveHint, `${w} is destructive`);
   for (const r of ["whoami", "list_files", "read_file", "search", "list_versions", "read_version", "list_deleted", "clone_status", "check_access_request"]) assert.ok(hints[r].readOnlyHint, `${r} is read-only`);
   assert.deepEqual(tools.filter((t) => t.annotations.openWorldHint).map((t) => t.name).sort(), ["add_team_members", "clone_repository"]);
   pass(`all ${tools.length} tools have a title and explicit readOnlyHint, destructiveHint and openWorldHint`);

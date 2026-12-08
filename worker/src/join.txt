@@ -58,6 +58,16 @@ is; download_link does the same for reading. Without MCP, the same links come fr
 POST {{API_URL}}/api/upload-links {"path"} and POST {{API_URL}}/api/links {"path"} with a key. If curl can't
 reach the host from a sandbox, the person must allow app.remotessd.com in the AI app's network settings.
 
+## Put a whole folder on the drive with a connected agent
+
+Don't upload a folder file by file. In the sandbox pack it into one archive (zip -r site.zip site, or
+tar czf site.tgz site), upload that one file with upload_link, then call the MCP tool extract_archive with
+{"path":"/up/site.zip","to":"/site"}. The drive unpacks it on the server (a .zip, .tar or .tar.gz, up to 500,000
+files and 64 MB per file) and the folder appears at once. The folder must be new or empty (merge: true unpacks
+into one with files and keeps the files that exist); delete_archive: true removes the archive afterwards. A big
+archive keeps unpacking in the background: follow it with clone_status. Without MCP:
+POST {{API_URL}}/d/-/extract?path=/up/site.zip&to=/site with a key.
+
 ## Search with a connected agent
 
 The MCP search tool accepts {"query":"invoice_[0-9]+","in":"content","regex":true}.

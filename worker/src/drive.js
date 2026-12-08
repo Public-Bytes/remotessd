@@ -1686,6 +1686,11 @@ export default {
         }
         return out(await stub.op("clonestatus", { ...a, job: u.searchParams.get("job") || undefined }));
       }
+      case "extract": { // unpack an archive of the drive into a folder (src/clone.js): POST starts a job, GET ?job= reports it
+        if (req.method !== "POST") return out(await stub.op("clonestatus", { ...a, job: u.searchParams.get("job") || undefined }));
+        if (!u.searchParams.get("path") || !u.searchParams.get("to")) return out({ status: 400, errno: "EINVAL", error: "path (the archive) and to (the folder to unpack into) are required" });
+        return out(await stub.op("extract", { ...a, to: norm(u.searchParams.get("to")), merge: u.searchParams.get("merge") === "1", drop: u.searchParams.get("delete_archive") === "1" }));
+      }
       case "readmany": {
         const b = await jsonOf(req);
         return out(await stub.op("readmany", { paths: b.paths }));

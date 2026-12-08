@@ -22,7 +22,7 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "check_access_request", "clone_repository", "clone_status", "delete", "download_link", "empty_deleted", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "check_access_request", "clone_repository", "clone_status", "delete", "download_link", "empty_deleted", "extract_archive", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
   "request_access", "restore_version", "safe_write_file", "search", "undelete_file", "upload_link", "whoami", "write_file"]), "tools/list has the 22 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
 ok(listed.every((t) => t.title && ["readOnlyHint", "destructiveHint", "openWorldHint"].every((h) => typeof t.annotations?.[h] === "boolean")),
