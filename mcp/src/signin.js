@@ -5,9 +5,12 @@
 //   POST /authorize/email     the drive Worker emails a one-time sign-in link that opens /authorize/verify
 //   POST /authorize/oauth     or: Google or GitHub sign-in on the drive Worker, which returns to /authorize/verify
 //   GET  /authorize/verify    the link's page; it posts the token (a GET never uses up the link)
-//   POST /authorize/verify    signs in (a 15-minute session) and shows the consent page: whole drive or one
-//                             folder, read-only or read-write
-//   POST /authorize/consent   creates an agent key "MCP: <client>" with that scope, ends the session, and
+//   POST /authorize/verify    signs in (a 30-day session) and shows the consent page: whole drive or one
+//                             folder, read-only or read-write. The session is remembered in KV and bound to
+//                             this browser by a cookie, so a later /authorize here goes straight to the
+//                             consent page while the drive still accepts the session.
+//   POST /authorize/switch    "Use a different account": ends the remembered session and shows the sign-in page
+//   POST /authorize/consent   creates an agent key "MCP: <client>" with that scope (the session stays) and
 //                             sends the browser back to the client with an authorization code. The key is
 //                             kept (encrypted) in the grant's props; access tokens carry it to the drive.
 //   GET  /authorize/loopback  for a client whose redirect is a loopback address (a CLI waiting on
@@ -23,8 +26,9 @@ import { ICON_URL } from "./icon.js";
 import { card } from "../../worker/src/page.js";
 
 const PENDING_TTL = 30 * 60; // seconds
-const SESSION_TTL = 15 * 60;
+const SESSION_TTL = 30 * 86400; // the longest session the drive Worker issues
 const COOKIE = "__Host-rssd-signin";
+const REMEMBER = "__Host-rssd-me";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const rid = () => [...crypto.getRandomValues(new Uint8Array(18))].map((b) => b.toString(16).padStart(2, "0")).join("");
 const SAFE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
@@ -37,7 +41,9 @@ function page(title, body, { status = 200, headers } = {}) {
 }
 const errorPage = (msg, status = 400) => page("remoteSSD sign-in", `<h1>Sign-in stopped</h1><p class="error" role="alert">${esc(msg)}</p>`, { status });
 
-const cookieOf = (req) => ((req.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([0-9a-f]{36})`)) || [])[1] || null;
+const cookieOf = (req, name = COOKIE) => ((req.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${name}=([0-9a-f]{36})`)) || [])[1] || null;
+const setCookie = (name, value, maxAge) => `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+const mkey = (id) => `rssd-me:${id}`;
 const pkey = (id) => `rssd-signin:${id}`;
 async function loadPending(req, env, id) {
   if (!id || cookieOf(req) !== id) return null; // the flow must finish in the browser that started it
@@ -123,6 +129,7 @@ ${pick}<input type="text" name="folder" placeholder="/projects/site" autocomplet
 <label class="opt"><input type="radio" name="mode" value="ro"><span>Only read files</span></label></fieldset>
 <div class="actions"><button name="decision" value="deny">Deny</button><button class="primary" name="decision" value="approve">Allow</button></div>
 <p class="tiny">This creates an agent key named "MCP: ${esc(details.clientName.slice(0, 80))}". Turn it off any time in Agent keys, and the app loses access at once.</p></form>
+<form method="post" action="/authorize/switch"><input type="hidden" name="p" value="${id}"><button>Use a different account</button></form>
 <script>(()=>{const q=(s)=>document.querySelector(s),one=()=>{q('[name=where][value=folder]').checked=true},t=q('[name=folder]'),s=q('[name=folder_pick]');
 t.addEventListener('focus',one);if(s){s.addEventListener('focus',one);s.addEventListener('change',()=>{one();t.hidden=s.value!=="";if(!t.hidden)t.focus()})}})()</script>`, {});
 }
@@ -149,9 +156,19 @@ export async function signin(req, env) {
       const authReq = await oauth.parseAuthRequest(req);
       const details = await oauth.describeConsent(authReq);
       const id = rid();
-      await savePending(env, id, { req: authReq, created: Date.now() });
-      const res = signinForm(env, {}, details, id, "", await providerLinks(env));
-      res.headers.append("set-cookie", `${COOKIE}=${id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_TTL}`);
+      const p = { req: authReq, created: Date.now() };
+      const me = cookieOf(req, REMEMBER);
+      const mine = me && await env.OAUTH_KV.get(mkey(me), "json");
+      let res, clear = false;
+      if (mine) {
+        const r = await api("GET", "/api/me", { key: mine.session });
+        if (r.ok) Object.assign(p, mine);
+        else if (r.status < 500) { await env.OAUTH_KV.delete(mkey(me)); clear = true; } // the drive no longer accepts it
+      }
+      await savePending(env, id, p);
+      res = p.session ? await showConsent(env, oauth, p, id) : signinForm(env, {}, details, id, "", await providerLinks(env));
+      res.headers.append("set-cookie", setCookie(COOKIE, id, PENDING_TTL));
+      if (clear) res.headers.append("set-cookie", setCookie(REMEMBER, "", 0));
       return res;
     }
     if (u.pathname === "/authorize/loopback" && req.method === "GET") {
@@ -220,6 +237,7 @@ export async function signin(req, env) {
     if (u.pathname === "/authorize/verify" && req.method === "POST") {
       const p = await loadPending(req, env, id);
       if (!p) return errorPage(gone);
+      let remembered = null;
       if (!p.session) {
         const cf = req.cf || {};
         const r = await api("POST", "/api/auth/verify", { body: { ...(p.challenge ? { challenge: p.challenge, code: String(form.get("code") || "") } : { token: String(form.get("token") || "") }), ttl: SESSION_TTL,
@@ -227,15 +245,35 @@ export async function signin(req, env) {
         if (!r.ok || !r.session) return errorPage(r.error || "Sign-in failed.", r.status >= 500 ? r.status : 401);
         Object.assign(p, { session: r.session, drive: r.drive, email: r.account && r.account.email });
         await savePending(env, id, p);
+        remembered = rid();
+        await env.OAUTH_KV.put(mkey(remembered), JSON.stringify({ session: p.session, drive: p.drive, email: p.email }), { expirationTtl: SESSION_TTL });
       }
-      return showConsent(env, oauth, p, id);
+      const res = await showConsent(env, oauth, p, id);
+      if (remembered) res.headers.append("set-cookie", setCookie(REMEMBER, remembered, SESSION_TTL));
+      return res;
+    }
+
+    if (u.pathname === "/authorize/switch" && req.method === "POST") {
+      const p = await loadPending(req, env, id);
+      if (!p) return errorPage(gone);
+      const me = cookieOf(req, REMEMBER);
+      if (me) {
+        const mine = await env.OAUTH_KV.get(mkey(me), "json");
+        if (mine) await api("POST", "/api/auth/logout", { key: mine.session });
+        await env.OAUTH_KV.delete(mkey(me));
+      }
+      for (const k of ["session", "drive", "email", "challenge"]) delete p[k];
+      await savePending(env, id, p);
+      const res = signinForm(env, {}, await oauth.describeConsent(p.req), id, "", await providerLinks(env));
+      res.headers.append("set-cookie", setCookie(REMEMBER, "", 0));
+      return res;
     }
 
     if (u.pathname === "/authorize/consent" && req.method === "POST") {
       const p = await loadPending(req, env, id);
       if (!p || !p.session) return errorPage(gone);
       const handle = String(form.get("handle") || "");
-      const done = async () => { await env.OAUTH_KV.delete(pkey(id)); await api("POST", "/api/auth/logout", { key: p.session }); };
+      const done = () => env.OAUTH_KV.delete(pkey(id));
       if (form.get("decision") !== "approve") {
         const denied = await oauth.denyConsent(req, handle);
         await done();

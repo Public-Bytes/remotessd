@@ -213,7 +213,6 @@ try {
   const kb = keys.find((k) => k.name === "MCP: OAuth test client B" && k.active);
   ok(ka && ka.folder === "/" && !ka.readOnly, "keys: /api/keys lists \"MCP: OAuth test client A\" (whole drive, read-write)", JSON.stringify(ka));
   ok(kb && kb.folder === `${run}/shared` && kb.readOnly, "keys: /api/keys lists \"MCP: OAuth test client B\" (folder, read-only)", JSON.stringify(kb));
-  ok(keys.filter((k) => k.kind === "session" && k.active).length === 1, "keys: the OAuth sign-in sessions were ended after consent", keys.filter((k) => k.kind === "session").map((k) => k.active).join(","));
 
   // ---- 3. refresh
   let rr = await refresh(as, A, ta.refresh_token);
@@ -263,7 +262,6 @@ try {
   ok(d.error === "access_denied", "deny: client gets error=access_denied", d.error);
   keys = (await (await fetch(`${DRIVE_URL}/api/keys`, { headers: S })).json()).keys;
   ok(!keys.some((k) => k.name === "MCP: OAuth test client C"), "deny: no key was created");
-  ok(keys.filter((k) => k.kind === "session" && k.active).length === 1, "deny: the sign-in session was ended");
   await fetch(`${DRIVE_URL}/api/auth/logout`, { method: "POST", headers: S });
 
   // ---- a code works once. KV caches reads for up to 60 s, so the library's replay check is only reliable
