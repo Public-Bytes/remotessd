@@ -57,12 +57,13 @@ const DEV_OPS = new Set(["where", "cleanup"]);
 const WORKER_OPS = new Set(["chunkstored"]);
 // A re-key writes its re-encrypted copy of the drive here (see e2ee_rekey); clients hide it.
 export const REKEY_DIR = "/.rssd-rekey";
+const UL_TTL = 15 * 60_000; // an upload ticket's lifetime; each chunk uploaded with it starts the time again
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
 // clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
 // The label of the server's own envelope, as the CLI and web app write it.
 const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "ul_ticket", "ul_claim", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
   "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv", "e2ee_grant"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
@@ -285,7 +286,8 @@ export class AccountDrive extends BaseDrive {
   // Returns the key row for a valid auth, or an error.
   // watch: the change feed is opening, the one place a watch ticket is accepted.
   // dl: a download link is being read with ?ticket=, the one place a download ticket is accepted.
-  check(auth, watch, dl) {
+  // ul: an upload ticket is being redeemed (ul_claim).
+  check(auth, watch, dl, ul) {
     if (!auth) return err(401, "EAUTH", "missing key");
     if (auth.dev) return this.env.DEV === "1" ? { id: null, kind: "dev", scope: null, ro: 0 } : err(401, "EAUTH", "dev key not allowed");
     const k = this.keys.get(auth.h);
@@ -294,6 +296,7 @@ export class AccountDrive extends BaseDrive {
     if (k.expires && Date.now() >= k.expires) return err(401, "EAUTH", "key expired");
     if (k.kind === "ticket" && !watch) return err(401, "EAUTH", "a watch ticket only opens the change feed");
     if (k.kind === "dlticket" && !dl) return err(401, "EAUTH", "a download ticket only works in its download link");
+    if (k.kind === "ulticket" && !ul) return err(401, "EAUTH", "an upload ticket only works in its upload link");
     return k;
   }
   // Folder scope and read-only rules. May narrow a search to the key's folder. Returns an error or null.
@@ -785,8 +788,16 @@ export class AccountDrive extends BaseDrive {
       }
     }
     // The rest need a valid key; managing keys and usage needs the person's session.
-    const k = this.check(auth);
+    const k = this.check(auth, false, name === "e2ee_srv", name === "ul_claim"); // e2ee_srv: the Worker translating a download-link read on an encrypted drive
     if (k.status) return k;
+    if (name === "ul_claim") { // redeems an upload ticket once (a chunk upload only extends it, a=keep);  the Worker then writes as the key that asked for it, so scope, read-only and drive rules apply
+      if (k.kind !== "ulticket") return err(401, "EAUTH", "not an upload ticket");
+      if (a.keep) { k.expires = Date.now() + UL_TTL; this.sql.exec("UPDATE keys SET expires=? WHERE id=?", k.expires, k.id); } else this.deleteKey(k);
+      const [by, iv] = k.name.split("|");
+      const from = this.keysById.get(by), ok = from && this.check({ h: from.hash });
+      if (!ok || ok.status) return ok && ok.status ? ok : err(401, "EAUTH", "the key that made this upload link is gone");
+      return { status: 200, path: k.scope, ifVersion: iv === "" ? null : iv, h: from.hash };
+    }
     // Counted as one operation each; over the monthly limit still answered, up to a daily allowance.
     this.rollMonth();
     const lim = this.limits();
@@ -807,6 +818,18 @@ export class AccountDrive extends BaseDrive {
         scope: k.scope, ro: 1, expires: now + 60_000, revoked: null, created: now });
       return { status: 200, ticket: token, expires: now + 60_000 };
     }
+    if (name === "link_create" || name === "ul_ticket") { // a one-file ticket for the key that asks: download (5 minutes) or upload (15 minutes)
+      const up = name === "ul_ticket", path = norm(a.path), now = Date.now(), ttl = up ? UL_TTL : 5 * 60_000;
+      if (up && k.ro) return err(403, "EROFS", "this key is read-only");
+      if (!inScope(k.scope, path)) return err(403, "EACCES", `this key is limited to ${scopeLabel(k.scope)}`, { path });
+      // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
+      for (const x of [...this.keys.values()]) if ((x.kind === "dlticket" || x.kind === "ulticket" || x.kind === "link") && x.expires < now) this.deleteKey(x);
+      const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+      // An upload ticket's name is "<key id>|<ifVersion or empty>": the issuer and the version the write must start from.
+      this.insertKey({ id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: up ? "ulticket" : "dlticket",
+        name: up ? `${k.id}|${a.ifVersion == null ? "" : Number(a.ifVersion)}` : k.id, scope: path, ro: up ? 0 : 1, expires: now + ttl, revoked: null, created: now });
+      return { status: 200, ticket: token, drive: this.acct.drive, path, expires: now + ttl };
+    }
     if (name.startsWith("e2ee_")) return await this.e2eeOp(name, a, k);
     if (k.kind !== "session" && k.kind !== "dev") return err(403, "EACCES", "this needs a signed-in session, not an agent key");
     switch (name) {
@@ -818,18 +841,9 @@ export class AccountDrive extends BaseDrive {
           ...this.sqliteUse() }; // sqliteBytes/sqliteLimit: the drive's index size, for operators
       }
       case "keys_list": { // oldest first, a page of at most 1000 starting at offset; next is the offset of the following page
-        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket" && (!k.member || x.member === k.member)).sort((x, y) => x.created - y.created);
+        const all = [...this.keys.values()].filter((x) => x.kind !== "link" && x.kind !== "ticket" && x.kind !== "dlticket" && x.kind !== "ulticket" && (!k.member || x.member === k.member)).sort((x, y) => x.created - y.created);
         const off = Math.max(Number(a.offset) || 0, 0), n = Math.min(Math.max(Number(a.limit) || 1000, 1), 1000);
         return { status: 200, keys: all.slice(off, off + n).map(publicKey), next: off + n < all.length ? off + n : null };
-      }
-      case "link_create": { // ticket for one file, valid 5 minutes: a download link the web app opens in a browser
-        const now = Date.now(), path = norm(a.path);
-        // Download links once carried a read-only key ("link"); those rows are cleaned up here too.
-        for (const x of [...this.keys.values()]) if ((x.kind === "dlticket" || x.kind === "link") && x.expires < now) this.deleteKey(x);
-        const token = `rssd_${this.acct.drive}_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
-        this.insertKey({ id: hex(crypto.getRandomValues(new Uint8Array(6))), hash: await sha(token), kind: "dlticket", name: k.id,
-          scope: path, ro: 1, expires: now + 5 * 60 * 1000, revoked: null, created: now });
-        return { status: 200, ticket: token, drive: this.acct.drive, path, expires: now + 5 * 60 * 1000 };
       }
       case "keys_create": {
         const folder = norm(a.folder || "/");

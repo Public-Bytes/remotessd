@@ -110,7 +110,8 @@ const got = await viaLink(L1);
 ok(got.status === 200 && got.b.toString() === "download me" && /attachment/.test(got.h.get("content-disposition") || ""), "the download link reads its file; refused tries don't use it up", got.status);
 const ranged = await http("GET", new URL(L1.url).pathname + new URL(L1.url).search, { headers: { range: "bytes=3-6" } });
 ok(ranged.status === 206 && ranged.b.toString() === "nloa", "the same link answers a resumed Range read", ranged.status);
-ok((await http("POST", "/api/links", { key: K, body: { path: "/in/dl.txt" } })).status === 403, "an agent key can't make download links");
+ok((await http("POST", "/api/links", { key: K, body: { path: "/in/dl.txt" } })).status === 200, "an agent key makes a download link inside its folder");
+ok((await http("POST", "/api/links", { key: K, body: { path: "/other/secret.txt" } })).status === 403, "an agent key can't make a download link outside its folder");
 
 // --- clone URLs ---
 for (const url of ["https://127.0.0.1/x.git", "https://1.2.3.4/x.git", "https://git.internal/x.git", "http://example.com/x.git"]) {

@@ -129,7 +129,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("write_file", {
     title: "Write a file (last save wins)",
-    description: "Create or replace a whole file on the shared drive. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
+    description: "Create or replace a whole text file on the shared drive. For a binary file (an image, PDF, archive) or any large file, don't pass base64 here: call upload_link and upload it with curl from your sandbox. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
     inputSchema: { path: P, ...contentArgs },
     annotations: OVERWRITE,
   }, async ({ path, content, encoding }) => {
@@ -161,6 +161,42 @@ function buildServer(call, limits = "", identity = null, api = null) {
     }
     if (!r.ok) return fail(explain(r.status, b, path));
     return text(`Saved ${b.path}: version ${b.version}, ${b.size} bytes.`);
+  });
+
+  const NETWORK = "If the command fails with a network or DNS error (for example \"Could not resolve host\"), the sandbox blocks this address: tell the person to allow app.remotessd.com in their AI app's network settings (claude.ai: code execution network access; Claude Code on the web: the environment's network access), then run the command again.";
+  server.registerTool("upload_link", {
+    title: "Get a link to upload a file with curl",
+    description: "Use this for any binary or large file (an image, PDF, archive, video) instead of write_file with base64: you never type the bytes. It returns a one-time URL for exactly one path and a ready curl command. Run the command in your code sandbox where the file is; the file then lands on the drive like a normal save (versions, history and limits apply), and curl prints the path, version and size. The link works for one upload, lasts 15 minutes, and carries this connection's folder and read-only limits (a read-only connection gets no link). Any size works: for a file over 90 MB pass size_bytes and the answer gives a shell recipe that uploads it in parts. " + NETWORK,
+    inputSchema: {
+      path: P.describe("Where the file goes on the drive, for example /images/logo.png"),
+      if_version: z.number().int().min(0).optional().describe("Safe write: only save if the file is at this version (0: only if it does not exist yet). Otherwise the last save wins."),
+      size_bytes: z.number().int().min(0).optional().describe("The file's size in bytes, if it is over 90 MB (for example from wc -c). Leave it out for smaller files."),
+    },
+    annotations: ADD,
+  }, async ({ path, if_version, size_bytes }) => {
+    if (!api) return fail("This connection can't make upload links.");
+    const r = await api("POST", "/api/upload-links", { path, ifVersion: if_version });
+    if (!r.ok) return fail(explain(r.status, r, path));
+    const lines = [`Upload link for ${r.path}. It works for one upload and expires at ${new Date(r.expires).toISOString()}.`, `URL: ${r.url}`];
+    if (size_bytes > 90e6) {
+      lines.push("This file is over 90 MB, so upload it in 4 MB parts and then commit them. Run this in the sandbox, with FILE set to the file's path:",
+        `FILE=/path/to/file; U="${r.url}"; D=/tmp/rssd-parts; mkdir -p $D && split -b 4194304 -d -a 6 "$FILE" $D/p. && L=""; for f in $D/p.*; do h=$(sha256sum "$f" | cut -d' ' -f1); n=$(wc -c < "$f" | tr -d ' '); curl -fsS -T "$f" "$U&op=chunk" >/dev/null || break; L="$L[\\"${r.drive}/c/$h\\",$n],"; done; curl -fsS -X POST "$U&op=commit" -H 'content-type: application/json' -d "{\\"size\\":$(wc -c < "$FILE" | tr -d ' '),\\"chunks\\":[${"${L%,}"}]}"; rm -rf $D`,
+        "The link stays valid while parts keep arriving (each part restarts the 15 minutes). The last curl prints the path, version and size. If a part fails, run the command again.");
+    } else lines.push(`Run: curl -fsS -T FILE "${r.url}"`, "Replace FILE with the file's path in your sandbox. For a file over 90 MB, call upload_link again with size_bytes.");
+    lines.push(NETWORK);
+    return text(lines.join("\n"));
+  });
+
+  server.registerTool("download_link", {
+    title: "Get a link to download a file with curl",
+    description: "Use this to read a binary or large file (any size) without it passing through you: it returns a one-time URL for one file and a ready curl command, which you run in your code sandbox. The link lasts 5 minutes and carries this connection's folder limit. Pass -C - to curl to resume an interrupted download. " + NETWORK,
+    inputSchema: { path: P },
+    annotations: READ,
+  }, async ({ path }) => {
+    if (!api) return fail("This connection can't make download links.");
+    const r = await api("POST", "/api/links", { path });
+    if (!r.ok) return fail(explain(r.status, r, path));
+    return text(`Download link for ${path}. It expires at ${new Date(r.expires).toISOString()}.\nURL: ${r.url}\nRun: curl -fsS -o FILE "${r.url}"\nReplace FILE with where to save it in your sandbox. ${NETWORK}`);
   });
 
   server.registerTool("move", {
