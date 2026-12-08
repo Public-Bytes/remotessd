@@ -1,5 +1,12 @@
 # Release notes
 
+## December 7, 2026: numbered setup steps on the Connect page
+
+Each tab of the Connect page now lists numbered steps: install, create a key, log in or connect, and a message
+to paste to your agent that says what you set up. A Create key button makes the key in place and fills it into
+every command. The Node.js requirement and the nvm commands for a missing or old Node are in the install step,
+and `install.sh` prints them too.
+
 ## December 5, 2026: new drives start encrypted
 
 Every new drive is now encrypted from the start, with post-quantum encryption: AES-256 for your files, and
