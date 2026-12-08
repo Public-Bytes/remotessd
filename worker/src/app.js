@@ -345,8 +345,17 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
     if (!p.startsWith("/")) return J({ errno: "EINVAL", error: "path must start with /" }, 400);
     const r = await k.stub.op("link_create", { path: p }, k.auth);
     if (r.status !== 200) return out(r);
-    const url = `${u.origin}/d/-/read?path=${encodeURIComponent(r.path)}&dl=1&ticket=${encodeURIComponent(r.ticket)}`;
+    const url = `${publicUrl(env, u)}/d/-/read?path=${encodeURIComponent(r.path)}&dl=1&ticket=${encodeURIComponent(r.ticket)}`;
     return J({ url, expires: r.expires });
+  }
+  // An upload link: a one-time ticket, valid 15 minutes, that lets one PUT of raw bytes write exactly this path (docs/api.md).
+  if (path === "/api/upload-links" && req.method === "POST") {
+    const b = await body(), p = String(b.path || "");
+    if (!p.startsWith("/")) return J({ errno: "EINVAL", error: "path must start with /" }, 400);
+    if (b.ifVersion != null && !(Number.isInteger(b.ifVersion) && b.ifVersion >= 0)) return J({ errno: "EINVAL", error: "ifVersion must be a whole number, 0 or more" }, 400);
+    const r = await k.stub.op("ul_ticket", { path: p, ifVersion: b.ifVersion }, k.auth);
+    if (r.status !== 200) return out(r);
+    return J({ url: `${publicUrl(env, u)}/d/-/upload?ticket=${encodeURIComponent(r.ticket)}`, path: r.path, drive: r.drive, expires: r.expires });
   }
   return J({ errno: "ENOENT", error: "no such API" }, 404);
 }
@@ -494,7 +503,7 @@ export default {
     // Browsers and Node's WebSocket can't set headers, so the change feed takes ?ticket= (from
     // POST /api/watch-ticket) and download links take ?ticket= (from POST /api/links). Both still take
     // ?key= from older clients; neither query value is ever logged (src/obs.js logs paths only).
-    const qt = m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("ticket") : null;
+    const qt = m && (m[2] === "watch" || m[2] === "read" || m[2] === "upload") ? u.searchParams.get("ticket") : null;
     const qk = qt || (m && (m[2] === "watch" || m[2] === "read") ? u.searchParams.get("key") : null);
     const tok = bearer(req) || (TOKEN_RE.test(qk || "") ? qk : null);
     const ip = req.headers.get("cf-connecting-ip") || "";
@@ -510,6 +519,24 @@ export default {
       auth = { dev: true };
     } else {
       return J({ errno: "EAUTH", error: "missing key: send Authorization: Bearer <key>" }, 401);
+    }
+    // An upload link: one PUT or POST of raw bytes. The ticket is spent here, and the request then runs as an
+    // ordinary write of the ticket's one path by the key that asked for it, so scope, read-only, versions,
+    // quota, billing, the change feed and encryption rules are the write's own. A big file uses the chunked
+    // upload instead: op=chunk (PUT, the ticket stays valid and its time starts again) for each chunk, then
+    // op=commit (POST, the chunk list; spends the ticket) for the path the ticket names.
+    let ul = false;
+    if (m && m[2] === "upload") {
+      const step = { chunk: "chunk", commit: "commit" }[u.searchParams.get("op")] || "write";
+      const meth = step === "chunk" ? ["PUT"] : step === "commit" ? ["POST"] : ["PUT", "POST"];
+      if (!qt || tok !== qt || !meth.includes(req.method)) return J({ errno: "EINVAL", error: "PUT the file's bytes to the upload link (a big file: PUT each chunk with op=chunk, then POST the chunk list with op=commit)" }, 405);
+      auth.ul = true;
+      const c = await stubFor(env, drive).op("ul_claim", { keep: step === "chunk" }, auth);
+      if (c.status !== 200) { const r = out(c); return harden(c.status === 401 && ip ? await badKey(env, ip, drive, r) : r); }
+      auth = { h: c.h }; if (ip) auth.ip = ip;
+      u.searchParams.delete("ticket"); u.searchParams.delete("op");
+      if (step !== "chunk") { u.searchParams.set("path", c.path); if (c.ifVersion != null) u.searchParams.set("ifVersion", c.ifVersion); }
+      m[2] = step; ul = step === "write" ? "POST" : req.method;
     }
     const over = m && OVER_LIMIT.get(drive);
     if (over && over.n >= 20 && over.until > Date.now() && (over.all || !(READ_OPS.has(m[2]) || (m[2] === "chunk" && req.method === "GET")))) return J(over.body, 429);
@@ -530,6 +557,7 @@ export default {
     INNER = INNER || b64url(rand(24));
     const url = new URL(req.url);
     if (m) url.pathname = `/d/${drive}/${m[2]}`;
+    if (ul) url.search = u.search;
     url.searchParams.delete("key"); url.searchParams.delete("ticket");
     const headers = new Headers(req.headers);
     headers.delete("authorization"); headers.delete("x-rssd-auth"); headers.set("x-key", INNER);
@@ -543,7 +571,7 @@ export default {
     const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body;
     const cl = req.headers.get("content-length");
     const kept = mayProxy && hasBody && (known || (cl != null && Number(cl) <= 16 << 20)) ? new Uint8Array(await req.arrayBuffer()) : null;
-    const inner = new Request(url, { method: req.method, headers, body: kept || req.body, duplex: "half" });
+    const inner = new Request(url, { method: ul || req.method, headers, body: kept || req.body, duplex: "half" });
     const wrap = (s) => ({
       op: async (name, a) => {
         const r = await s.op(name, a, auth);

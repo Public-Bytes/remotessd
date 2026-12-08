@@ -50,6 +50,14 @@ If the person already made an agent key in the web app (Agent keys, New key), se
 To check the connection, call the `whoami` tool. It touches no files and answers like
 {"drive":"...","folder":"/","read_only":false,"expires":null}.
 
+## Move binary and big files with a connected agent
+
+Don't pass an image or other binary file through write_file as base64. Call the MCP tool upload_link with the
+path (and size_bytes for a file over 90 MB) and run the curl command it returns in the sandbox where the file
+is; download_link does the same for reading. Without MCP, the same links come from
+POST {{API_URL}}/api/upload-links {"path"} and POST {{API_URL}}/api/links {"path"} with a key. If curl can't
+reach the host from a sandbox, the person must allow app.remotessd.com in the AI app's network settings.
+
 ## Search with a connected agent
 
 The MCP search tool accepts {"query":"invoice_[0-9]+","in":"content","regex":true}.

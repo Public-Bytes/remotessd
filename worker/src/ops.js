@@ -68,10 +68,10 @@ export class RemotessdDrive extends AccountDrive {
     });
     try { this.ctx.waitUntil(p); } catch {}
   }
-  check(auth, watch, dl) {
+  check(auth, watch, dl, ul) {
     if (this.gone || this.acct.deleting) return err(410, "EGONE", "this account was deleted");
     if (this.acct.suspended === "1") return err(403, "ESUSPENDED", "this account is suspended; contact support");
-    return super.check(auth, watch, dl);
+    return super.check(auth, watch, dl, ul);
   }
   async op(name, a = {}, auth) {
     const no = this.badKeyOver(auth) || this.opened(auth);

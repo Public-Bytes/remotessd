@@ -71,7 +71,7 @@ const pass = (name) => { n++; console.log("PASS " + name); };
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
   assert.equal(r.status, 200, await r.clone().text());
   const tools = (await r.json()).result.tools;
-  assert.equal(tools.length, 20, tools.map((t) => t.name).join(","));
+  assert.equal(tools.length, 22, tools.map((t) => t.name).join(","));
   for (const t of tools) {
     assert.ok(t.title, `${t.name} has a title`);
     for (const h of ["readOnlyHint", "destructiveHint", "openWorldHint"]) assert.equal(typeof t.annotations?.[h], "boolean", `${t.name} sets ${h}`);
