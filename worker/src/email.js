@@ -134,8 +134,8 @@ export async function emailGuard(env, req, email, table, { captcha = null, needC
   const ipHash = await ipHashOf(ip);
   if (!env.DB) return { isNew: false, ipHash };
   const db = env.DB, now = Date.now();
-  const day = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE email=? AND created>?`).bind(email, now - 86400_000).first();
-  if (day.n >= PER_ADDRESS_DAILY) return refuse(429, "ERATE", "too many emails for this address today; try again tomorrow", day.first + 86400_000 - now);
+  const day = await db.prepare(`SELECT COUNT(*) AS n, MIN(created) AS first FROM ${table} WHERE email=? AND new_addr<2 AND created>?`).bind(email, now - 86400_000).first();
+  if (day.n >= PER_ADDRESS_DAILY) return refuse(429, "ERATE", "too many emails for this address today; try again tomorrow, or sign in with Google or GitHub", day.first + 86400_000 - now);
   if (await db.prepare("SELECT 1 FROM accounts WHERE email=?1 UNION ALL SELECT 1 FROM members WHERE email=?1 LIMIT 1").bind(email).first()) return { isNew: false, ipHash };
 
   const hour = now - 3600_000;

@@ -23,7 +23,7 @@ const add = async (email, ip) => {
   const g = await oauthGuard(env, req(ip), email);
   if (g.status) return g;
   sql.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash) VALUES(?,?,?,0,?,?,?)")
-    .run(email + ip + Math.random(), email, Date.now() + 9e5, Date.now(), g.isNew ? 2 : 0, g.ipHash);
+    .run(email + ip + Math.random(), email, Date.now() + 9e5, Date.now(), g.isNew ? 2 : 3, g.ipHash);
   return g;
 };
 
@@ -46,3 +46,16 @@ console.log("PASS Google and GitHub sign-ups don't use up the email limits for t
 
 assert.equal((await oauthGuard({ ...env, NEW_OAUTH_PER_IP_HOURLY: "0" }, req("1.1.1.1"), "n9@example.com")).isNew, true);
 console.log("PASS NEW_OAUTH_PER_IP_HOURLY=0 turns the limit off");
+
+// Google and GitHub sign-ins on an existing account (new_addr 3) are not emails sent, so they never lock out email sign-in.
+const insertLink = (email, na) => sql.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash) VALUES(?,?,?,0,?,?,?)")
+  .run(Math.random() + email, email, Date.now() + 9e5, Date.now(), na, "h");
+for (let i = 0; i < 7; i++) await add("old@example.com", "3.3.3.3");
+const ok = await emailGuard(env, req("3.3.3.3"), "old@example.com", "links");
+assert.equal(ok.status, undefined);
+console.log("PASS 7 Google sign-ins on an existing account don't block an emailed code");
+
+for (let i = 0; i < 5; i++) insertLink("sent@example.com", 0);
+const capped = await emailGuard(env, req("4.4.4.4"), "sent@example.com", "links");
+assert.equal(capped.status, 429); assert.match(capped.error, /too many emails.*or sign in with Google or GitHub/);
+console.log("PASS 5 emailed codes still reach the daily limit");
