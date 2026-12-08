@@ -57,7 +57,7 @@ const keyStub = async (env, token) => {
 // web app's delete dialog, since deleting needs a recent sign-in (DELETE /api/account in src/ops.js).
 async function emailLink(env, req, u, email, { next = null, then = null, captcha = null, useCode = false } = {}) {
   const db = env.DB, now = Date.now();
-  const recent = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE email=? AND created>?").bind(email, now - 3600_000).first();
+  const recent = await db.prepare("SELECT COUNT(*) AS n, MIN(created) AS first FROM links WHERE email=? AND new_addr<2 AND created>?").bind(email, now - 3600_000).first();
   if (recent.n >= 5) {
     const wait = Math.max(60, Math.ceil((recent.first + 3600_000 - now) / 1000));
     return refusal({ status: 429, errno: "ERATE", error: `too many sign-in links for this address; try again in about ${Math.ceil(wait / 60)} minutes`, retry_after: wait });
@@ -125,14 +125,15 @@ async function api(req, env, u) {
 
   // Sign in with Google or GitHub (src/oauth.js). A verified address gets the same one-time link (or, for the
   // desktop app, code) an email would carry. Nothing is emailed; new accounts are limited per network
-  // (oauthGuard), and those rows are marked new_addr=2 so the email limits don't count them.
+  // (oauthGuard). Every row minted here has new_addr 2 (new address) or 3 (existing account), and the
+  // email limits count only rows with new_addr below 2, so a sign-in never counts as an email sent.
   const g = await oauthSignIn(req, env, u, path, { safeEq,
     mintLink: async (email) => {
       const gd = await oauthGuard(env, req, email);
       if (gd.status) return gd;
       const token = b64url(rand(32)), now = Date.now();
       await db.prepare("INSERT INTO links(hash,email,expires,used,created,new_addr,ip_hash) VALUES(?,?,?,0,?,?,?)")
-        .bind(await sha(token), email, now + LINK_TTL, now, gd.isNew ? 2 : 0, gd.ipHash).run();
+        .bind(await sha(token), email, now + LINK_TTL, now, gd.isNew ? 2 : 3, gd.ipHash).run();
       return token;
     },
     mintCode: async (email, challenge) => {
@@ -143,7 +144,7 @@ async function api(req, env, u) {
       do { value = crypto.getRandomValues(new Uint32Array(1))[0]; } while (value >= 4294000000);
       const code = String(value % 1000000).padStart(6, "0"), now = Date.now();
       await db.prepare("INSERT OR REPLACE INTO links(hash,email,expires,used,created,new_addr,ip_hash,code_hash) VALUES(?,?,?,0,?,?,?,?)")
-        .bind(await sha(challenge), email, now + LINK_TTL, now, gd.isNew ? 2 : 0, gd.ipHash, await sha(challenge + ":" + code)).run();
+        .bind(await sha(challenge), email, now + LINK_TTL, now, gd.isNew ? 2 : 3, gd.ipHash, await sha(challenge + ":" + code)).run();
       return code;
     } });
   if (g) return g;
