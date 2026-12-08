@@ -18,6 +18,10 @@
 //     reading any file, and `git log`, `git pull` and commits work as in any clone.
 // A job doing this work in its own object keeps the drive free to serve requests meanwhile.
 //
+// The same job object also unpacks an archive of the drive (extractOp, runExtract): POST /d/<drive>/extract
+// starts a job whose cfg.src names the archive, and it uses the same job table, status, limits, quota checks,
+// blob storage, row writing and "subtree" event as a clone (the archive readers are in extract.js).
+//
 // Metering: a clone is charged like any other work of the drive, by what it costs (WEIGHT in
 // account-drive.js). The job counts what it uses itself (its R2 calls, the SQLite rows of its own object,
 // its alarm runs and its Durable Object duration) and reports it with every call it makes to the drive,
@@ -31,7 +35,8 @@ import { chunks as cdcChunks } from "./cdc.js";
 import { badName, goodBranch, OID } from "./gitnames.js";
 import { serverCrypt } from "./e2ee-server.js";
 import { inScope } from "./scope.js";
-import { sealLink, OVERHEAD } from "../../cli/e2ee.mjs";
+import { sealLink, OVERHEAD, plainSize } from "../../cli/e2ee.mjs";
+import { bad, detect, streamOf, Bytes, zipIndex, zipEntries, tarEntries, entryPath, linkInside } from "./extract.js";
 
 const INLINE = 64 * 1024; // as in drive.js: files up to this size are stored as small files
 const PIECE = 4 * 1024 * 1024; // pack pieces in R2 (the chunks of the .pack file)
@@ -40,6 +45,7 @@ const BATCH = 400; // rows per apply call
 const MAX_PACK = 2e9; // .idx v2 without the large-offset table; also bounds a job's run time
 const MAX_OBJECT = 64e6; // one object is held in memory whole
 const MAX_FILES = 500_000;
+const MAX_ARCHIVE = 2e9; // an archive's size; its chunk list is kept in the job's row
 const MAX_KEEP = 48e6; // bytes of commits and trees kept in memory during a job
 const CACHE_BYTES = 16e6; // recently resolved objects kept as delta bases
 const PUTS = 4; // R2 writes in flight
@@ -230,6 +236,10 @@ class GitError extends Error { constructor(m) { super(m); this.permanent = true;
 // A buffer that doesn't hold on to a much bigger one it was cut from.
 const tight = (b) => (b.byteLength * 2 < b.buffer.byteLength ? Buffer.from(b) : b);
 
+// The row of a file whose bytes storeBlob placed (loc): chunked, or small and packed with others.
+const fileRow = (p, mode, l) => l.chunks ? [p, "f", mode, l.n, JSON.stringify(l.chunks), null, 0, null]
+  : [p, "f", mode, l.n, l.n ? JSON.stringify([[l.key, l.n, l.at]]) : "[]", l.h, 1, l.n ? null : Buffer.alloc(0)];
+
 function applyDelta(base, d) {
   let p = 0;
   const varint = () => { let r = 0, s = 1, b; do { b = d[p++]; r += (b & 0x7f) * s; s *= 128; } while (b & 0x80); return r; };
@@ -252,13 +262,14 @@ function applyDelta(base, d) {
 
 // Random access to the pack stored in R2 pieces, with a few pieces cached.
 class PackStore {
-  constructor(bucket, pieces) { this.b = bucket; this.pieces = pieces; this.cache = new Map(); this.gets = 0; }
+  constructor(bucket, pieces, open) { this.b = bucket; this.pieces = pieces; this.open = open; this.cache = new Map(); this.gets = 0; }
   async piece(i) {
     let b = this.cache.get(i);
     if (b) { this.cache.delete(i); this.cache.set(i, b); return b; }
     const o = await this.b.get(this.pieces[i].key);
     if (!o) throw new Error("pack piece missing");
     b = Buffer.from(await o.arrayBuffer()); this.gets++;
+    if (this.open) b = Buffer.from(this.open(b)); // pieces sealed with a drive key
     this.cache.set(i, b);
     if (this.cache.size > 3) this.cache.delete(this.cache.keys().next().value);
     return b;
@@ -356,7 +367,7 @@ export class CloneJob extends DurableObject {
     const { token, ...rest } = cfg;
     this.cfg = rest; this.set("cfg", rest);
     if (token) this.set("token", token); // deleted when the job ends
-    this.st = { job: cfg.job, state: "queued", url: cfg.url, path: cfg.epath || cfg.path, ref: cfg.ref || null, depth: cfg.depth, created: Date.now(), attempts: 0 };
+    this.st = { job: cfg.job, kind: cfg.src ? "extract" : "clone", state: "queued", url: cfg.url, path: cfg.epath || cfg.path, ref: cfg.ref || null, depth: cfg.depth, created: Date.now(), attempts: 0 };
     this.save(true);
     await this.arm(Date.now());
     return this.status();
@@ -447,6 +458,7 @@ export class CloneJob extends DurableObject {
   async drain() { await Promise.all([...this.inflight]); }
 
   async run() {
+    if (this.cfg.src) return this.runExtract();
     const c = this.cfg;
     const remote = new GitRemote(c.url, this.get("token"));
     // 1. fetch the pack into R2 pieces (again from the start after a restart)
@@ -668,8 +680,7 @@ export class CloneJob extends DurableObject {
 
   async apply(ix, tip, store) {
     const c = this.cfg, drive = this.drive();
-    let T0 = this.get("t0"); // every row's mtime; .git/index is written later
-    if (!T0) { T0 = (Math.floor(Date.now() / 1000) - 2) * 1000; this.set("t0", T0); }
+    const T0 = this.stamp(); // every row's mtime; .git/index is written later
     const rows = [];
     let bytes = 0;
     for (const e of ix.entries) {
@@ -683,9 +694,7 @@ export class CloneJob extends DurableObject {
         rows.push([p, "l", 0o777, t.length, "[]", null, 1, t]); continue;
       }
       e.size = l.n; bytes += l.n;
-      const mode = e.mode === 0o100755 ? 0o755 : 0o644;
-      if (l.chunks) rows.push([p, "f", mode, l.n, JSON.stringify(l.chunks), null, 0, null]);
-      else rows.push([p, "f", mode, l.n, l.n ? JSON.stringify([[l.key, l.n, l.at]]) : "[]", l.h, 1, l.n ? null : Buffer.alloc(0)]);
+      rows.push(fileRow(p, e.mode === 0o100755 ? 0o755 : 0o644, l));
     }
     const files = rows.filter((r) => r[1] !== "d").length;
     this.st.phase = "writing"; this.st.files = files; this.st.filesDone = this.st.filesDone || 0; this.save(true);
@@ -695,13 +704,7 @@ export class CloneJob extends DurableObject {
     const estimate = { rows: rows.length - done + 30, calls: Math.ceil((rows.length - done) / BATCH) + 3 };
     for (let i = done; i < rows.length; i += BATCH) {
       if (Date.now() > this.deadline) return "more";
-      const plain = rows.slice(i, i + BATCH);
-      const e = c.enc ? await this.encRows(plain) : null;
-      const part = e ? e.rows : plain;
-      const r = await drive.op("clone_apply", { job: c.job, path: c.path, mtime: T0, rows: part, chunks: e ? e.chunks : undefined,
-        bytes: part.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), estimate: i === 0 ? estimate : null, used: this.take() }, { internal: true });
-      if (r.status !== 200) throw new GitError(r.error || r.errno || "the drive refused the files");
-      this.st.ops = (this.st.ops || 0) + r.ops;
+      const part = await this.write(rows.slice(i, i + BATCH), T0, i === 0 ? estimate : null);
       done = i + part.length; this.set("applied", done);
       this.st.filesDone = Math.min(files, (this.st.filesDone || 0) + part.filter((x) => x[1] !== "d").length); this.save();
     }
@@ -713,20 +716,114 @@ export class CloneJob extends DurableObject {
       bytes: git.rows.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), used: this.take() }, { internal: true });
     if (g.status !== 200) throw new GitError(g.error || g.errno || "the drive refused .git");
     this.st.ops = (this.st.ops || 0) + g.ops;
-    const e = await drive.op("clone_end", { job: c.job, ok: true, path: c.path, used: this.take(), files, ms: Date.now() - this.st.started }, { internal: true });
-    if (e.status !== 200) throw new GitError(e.error || "the drive could not finish the clone");
+    await this.finish(files, {}, () => store.pieces.map((p) => p.key).concat(git0.chunks.map((x) => x[0])));
+  }
+  // The time of every row the job writes, fixed at its first run so a restart writes the same.
+  stamp() {
+    let t = this.get("t0");
+    if (!t) { t = (Math.floor(Date.now() / 1000) - 2) * 1000; this.set("t0", t); }
+    return t;
+  }
+  // Sends rows (plaintext paths) to the drive; returns what it sent. estimate: what the job will write in all.
+  async write(plain, T0, estimate) {
+    const c = this.cfg, e = c.enc ? await this.encRows(plain) : null, part = e ? e.rows : plain;
+    const r = await this.drive().op("clone_apply", { job: c.job, path: c.path, mtime: T0, rows: part, chunks: e ? e.chunks : undefined,
+      bytes: part.reduce((t, x) => t + (x[1] === "f" ? x[3] : 0), 0), estimate: estimate || null, used: this.take() }, { internal: true });
+    if (r.status !== 200) throw new GitError(r.error || r.errno || "the drive refused the files");
+    this.st.ops = (this.st.ops || 0) + r.ops;
+    return part;
+  }
+  // The drive creates the folder (and takes the source archive away if asked: extra.drop); the job is done.
+  // plainKeys lists the R2 objects staged besides the job's own blobs.
+  async finish(files, extra, plainKeys) {
+    const e = await this.drive().op("clone_end", { job: this.cfg.job, ok: true, path: this.cfg.path, used: this.take(), files, ms: Date.now() - this.st.started, ...extra }, { internal: true });
+    if (e.status !== 200) throw new GitError(e.error || "the drive could not finish the job");
     this.st.ops += e.ops || 0;
     this.st.state = "done"; this.st.phase = "done"; this.st.ended = Date.now(); this.st.filesDone = files;
     this.sql.exec("DELETE FROM kv WHERE k='token'");
     this.sql.exec("DELETE FROM pieces");
     this.save(true);
     try { await this.env.CHUNKS.delete(this.ckKey()); } catch {}
-    // An encrypted drive: the plaintext the job staged in R2 (the pack, blobs, small-file packs, .git) is
-    // deleted now; only the encrypted copies the rows name stay.
-    if (c.enc) {
-      const plain = [...new Set([...(this.chunkRecs ? this.chunkRecs.keys() : []), ...store.pieces.map((p) => p.key), ...git0.chunks.map((x) => x[0]), ...(this.packs ? this.packs.keys() : [])])];
+    // An encrypted drive: the plaintext the job staged in R2 (blobs, small-file packs, and for a clone the
+    // pack and .git) is deleted now; only the encrypted copies the rows name stay.
+    if (this.cfg.enc) {
+      const plain = [...new Set([...(this.chunkRecs ? this.chunkRecs.keys() : []), ...plainKeys(), ...(this.packs ? this.packs.keys() : [])])];
       for (let i = 0; i < plain.length; i += 1000) { try { await this.env.CHUNKS.delete(plain.slice(i, i + 1000)); } catch {} }
     }
+  }
+
+  // Unpacks the archive cfg.src names into the destination folder. Zip is read by ranges through its central
+  // directory, tar by ranges from a saved offset, tar.gz as one stream (a restart reads it again from the
+  // start and skips the entries already written). Each entry's bytes are stored like a clone's blobs, and the
+  // rows go to the drive a batch at a time: a restart repeats at most one batch, and rows that exist are left
+  // as they are (so the job can't change files that were already there when merging). The folder is created
+  // last, by clone_end.
+  async runExtract() {
+    const c = this.cfg, s = c.src, open = c.enc ? (b) => this.crypt().openContent(b) : null;
+    let store;
+    if (s.data != null) { // a small archive, kept inline in the drive's row
+      const b = Buffer.from(s.data, "base64"), d = open ? Buffer.from(open(b)) : b;
+      store = { size: d.length, slice: async (o, n) => d.subarray(o, o + n) };
+    } else {
+      let start = 0;
+      const pieces = s.chunks.map(([key, n]) => { const size = open ? plainSize(n) : n, p = { key, size, start }; start += size; return p; });
+      store = Object.assign(new PackStore(this.env.CHUNKS, pieces, open), { size: start });
+    }
+    const kind = detect(await store.slice(0, 512));
+    if (!kind) throw bad("the file isn't a .zip, .tar or .tar.gz archive");
+    this.st.phase = "extracting"; this.save(true);
+    this.small = { parts: [], n: 0, pending: [] }; this.chunkRecs = new Map(); this.set("reg", 0);
+    const T0 = this.stamp(), x = this.get("x") || { n: 0, pos: 0, files: 0, skipped: 0 };
+    let zip = null, bytes = null, it;
+    if (kind === "zip") {
+      zip = await zipIndex(store);
+      if (zip.total > MAX_FILES) throw bad(`the archive has ${zip.total} entries; the most is ${MAX_FILES}`);
+      this.st.files = zip.total; this.save(true);
+      it = zipEntries(store, x.pos || zip.start, zip.end);
+    } else {
+      bytes = new Bytes(kind === "tar" ? streamOf(store, x.pos) : streamOf(store).pipeThrough(new DecompressionStream("gzip")), kind === "tar" ? x.pos : 0);
+      it = tarEntries(bytes);
+    }
+    const dirs = new Set(), dirRow = (p) => [p, "d", 0o755, 0, "[]", null, 0, null];
+    let rows = [], seen = kind === "tgz" ? 0 : x.n, last = { n: x.n, pos: x.pos }, estimate = zip && { rows: zip.total - x.n + 1, calls: Math.ceil((zip.total - x.n) / BATCH) + 2 };
+    const flush = async () => {
+      await this.flushSmall(); await this.drain(); await this.register();
+      const part = rows.map((r) => (typeof r === "function" ? r() : r));
+      rows = [];
+      if (part.length) await this.write(part, T0, estimate);
+      estimate = null;
+      Object.assign(x, last); this.set("x", x);
+      this.st.filesDone = x.files; this.save();
+    };
+    try {
+      for await (const e of it) {
+        if (kind === "tgz" && ++seen <= x.n) continue; // a restarted stream passes the entries already written
+        if (kind !== "tgz") seen++;
+        if (seen > MAX_FILES) throw bad(`the archive has more than ${MAX_FILES} entries`);
+        const rel = entryPath(e.name);
+        if (!rel || !e.type) { if (rel) x.skipped++; }
+        else {
+          const p = c.path + "/" + rel;
+          for (let d = e.type === "d" ? p : parentOf(p); d.length > c.path.length && !dirs.has(d); d = parentOf(d)) { dirs.add(d); rows.push(dirRow(d)); }
+          if (e.type === "f") {
+            if (e.size > MAX_OBJECT) throw bad(`${rel} is bigger than ${MAX_OBJECT / 1e6} MB, the most the drive unpacks in one file`);
+            const loc = await this.storeBlob(await e.read()), mode = e.exec ? 0o755 : 0o644;
+            rows.push(() => fileRow(p, mode, loc)); x.files++;
+          } else if (e.type === "l") {
+            const t = (await e.read()).toString();
+            if (linkInside(rel, t)) { rows.push([p, "l", 0o777, Buffer.byteLength(t), "[]", null, 1, Buffer.from(t)]); x.files++; } else x.skipped++;
+          }
+        }
+        last = { n: seen, pos: e.end };
+        if (rows.length >= BATCH) {
+          await flush();
+          if (kind !== "tgz" && Date.now() > this.deadline) return "more";
+        }
+      }
+    } finally { if (bytes) await bytes.close(); }
+    await flush();
+    this.st.files = x.files; this.st.skipped = x.skipped;
+    await this.finish(x.files, s.drop ? { drop: s.path } : {}, () => []);
   }
   // The drive key, for a clone into an encrypted drive whose key the server holds.
   crypt() { return (this.cr ||= serverCrypt(this.env, this.cfg.prefix, this.cfg.enc.epoch, this.cfg.enc.envelope)); }
@@ -875,44 +972,72 @@ export async function cloneOp(d, name, a, k) {
     const s = await jobStub(d, row.id).status();
     return { ...s, ops: Math.ceil(row.ops), status: 200 }; // the drive's count is the one charged
   }
+  if (name === "extract") return extractOp(d, a, k);
   const path = norm(a.path);
-  // An encrypted drive (only one whose key the server holds gets here): the path came encrypted. The job
-  // builds plaintext rows under the plaintext path and encrypts them before writing (CloneJob.encRows).
-  let plainPath = path, enc = null;
-  if (d.isE2EE()) {
-    const c = d.srvCrypt(), envelope = d.srvEnvelope();
-    if (!c || !envelope) return err(400, "EE2EE", "this drive is in end-to-end mode, so the server can't clone into it; clone on your device into the mounted drive");
-    try { plainPath = c.decPath(path); } catch { return err(400, "EINVAL", "bad path"); }
-    enc = { epoch: d.e2eeEpoch(), envelope };
-  }
-  const bad = checkUrl(a.url);
-  if (bad) return err(400, "EINVAL", bad);
+  const t = target(d, path, "clone");
+  if (t.status) return t;
+  const why = checkUrl(a.url);
+  if (why) return err(400, "EINVAL", why);
   const url = new URL(String(a.url)).href; // parsed: no line breaks or other raw input reach .git/config
   if (/[\s"\\]/.test(url)) return err(400, "EINVAL", "url has characters a Git URL can't have");
-  if (plainPath.split("/").some((s) => s === "." || s === "..")) return err(400, "EINVAL", "a path may not contain . or .. as a name");
-  if (path === "/") return err(400, "EINVAL", "path must be a new or empty folder, not the drive's top");
   const depth = a.depth == null || a.depth === "" ? 1 : Number(a.depth);
   if (!Number.isInteger(depth) || depth < 0 || depth > 100000) return err(400, "EINVAL", "depth must be a whole number (0 = full history)");
   if (a.ref != null && !/^[\w.\/-]{1,200}$/.test(String(a.ref))) return err(400, "EINVAL", "bad ref");
+  return launch(d, a, k, { path, ...t, url, cfg: { ref: a.ref || null, depth, token: a.token || null } });
+}
+
+// An encrypted drive (only one whose key the server holds gets here): the path came encrypted. The job
+// builds plaintext rows under the plaintext path and encrypts them before writing (CloneJob.encRows).
+function target(d, path, verb) {
+  if (!d.isE2EE()) return { plainPath: path, enc: null };
+  const c = d.srvCrypt(), envelope = d.srvEnvelope();
+  if (!c || !envelope) return err(400, "EE2EE", `this drive is in end-to-end mode, so the server can't ${verb} into it; ${verb} on your device into the mounted drive`);
+  try { return { plainPath: c.decPath(path), enc: { epoch: d.e2eeEpoch(), envelope } }; } catch { return err(400, "EINVAL", "bad path"); }
+}
+
+// "extract" (a: path = the archive, to = the folder, merge, drop): unpack an archive of the drive into a folder.
+async function extractOp(d, a, k) {
+  const path = norm(a.path), to = norm(a.to);
+  const t = target(d, to, "extract");
+  if (t.status) return t;
+  const f = d.q("SELECT kind,size,inline,chunks,data FROM files WHERE path=?", path)[0];
+  if (!f) return err(404, "ENOENT", "no such archive");
+  if (f.kind !== "f") return err(400, "EINVAL", "path must be the archive file");
+  if (f.size > MAX_ARCHIVE) return err(413, "E2BIG", `the archive is over ${MAX_ARCHIVE / 1e9} GB`);
+  const chunks = JSON.parse(f.chunks);
+  let data = null; // a small archive is held in the row, or packed with other small files
+  if (f.inline) {
+    const b = await d.bytesOf({ inline: true, size: f.size, data: f.data, chunks });
+    if (!b) return err(500, "EIO", "the archive's data is missing");
+    data = Buffer.from(b).toString("base64");
+  }
+  return launch(d, a, k, { path: to, ...t, url: null, merge: !!a.merge, cfg: { src: { path, size: f.size, chunks: data == null ? chunks : null, data, drop: !!a.drop } } });
+}
+
+// Starts a job writing a new tree at path (plainPath: as the job writes it): the checks every job needs (the
+// folder, the jobs the plan allows, the month's quota and the storage), then the job's Durable Object.
+async function launch(d, a, k, { path, plainPath, enc, url, merge, cfg }) {
+  if (plainPath.split("/").some((s) => s === "." || s === "..")) return err(400, "EINVAL", "a path may not contain . or .. as a name");
+  if (path === "/") return err(400, "EINVAL", "the folder must be a new or empty one, not the drive's top");
   const cur = d.q("SELECT kind FROM files WHERE path=?", path)[0];
   if (cur && cur.kind !== "d") return err(409, "EEXIST", "a file is in the way");
-  if (cur && d.q("SELECT 1 FROM files WHERE parent=? LIMIT 1", path).length) return err(409, "ENOTEMPTY", "the folder isn't empty");
+  if (cur && !merge && d.q("SELECT 1 FROM files WHERE parent=? LIMIT 1", path).length) return err(409, "ENOTEMPTY", "the folder isn't empty");
   for (let p = parentOf(path); p !== "/"; p = parentOf(p)) { const r = d.q("SELECT kind FROM files WHERE path=?", p)[0]; if (r) { if (r.kind !== "d") return err(400, "ENOTDIR", `${p} is a file`); break; } }
   const now = Date.now();
-  if (d.q("SELECT 1 FROM clone_jobs WHERE path=? AND state='running' AND created>?", path, now - STALE).length) return err(409, "EBUSY", "a clone into this folder is already running");
+  if (d.q("SELECT 1 FROM clone_jobs WHERE path=? AND state='running' AND created>?", path, now - STALE).length) return err(409, "EBUSY", "a job writing into this folder is already running");
   const plan = (d.acct && d.acct.plan) || "free", lim = LIMITS[plan] || LIMITS.free, seats = plan === "team" ? Number(d.acct.seats || 1) : 1;
   const running = d.q("SELECT COUNT(*) AS n FROM clone_jobs WHERE state='running' AND created>?", now - STALE)[0].n;
-  if (running >= lim.running * seats) return err(429, "EBUSY", `${running} clone job(s) already running; the ${plan} plan runs ${lim.running * seats} at a time`);
+  if (running >= lim.running * seats) return err(429, "EBUSY", `${running} clone or extract job(s) already running; the ${plan} plan runs ${lim.running * seats} at a time`);
   const m0 = Date.parse(month() + "-01T00:00:00Z");
   const used = d.q("SELECT COUNT(*) AS n FROM clone_jobs WHERE created>=?", m0)[0].n;
-  if (used >= lim.month * seats) return err(429, "EQUOTA", `monthly limit of ${lim.month * seats} clone jobs reached on the ${plan} plan`);
+  if (used >= lim.month * seats) return err(429, "EQUOTA", `monthly limit of ${lim.month * seats} clone and extract jobs reached on the ${plan} plan`);
   const lim0 = d.limits();
   if (d.bytes >= lim0.storage) return err(507, "ENOSPC", `storage limit reached on the ${lim0.planName} plan`);
   const job = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
   d.q("INSERT INTO clone_jobs(id,path,url,state,created) VALUES(?,?,?,'running',?)", job, path, url, now);
   const drive = a.drive || d.name;
   d.used.alarms++; // a Durable Object request to the job
-  const s = await jobStub(d, job).start({ job, drive, prefix: (d.acct && d.acct.drive) || drive, path: plainPath, ...(enc ? { epath: path, enc } : {}), url, ref: a.ref || null, depth, token: a.token || null, by: k.id || k.kind });
+  const s = await jobStub(d, job).start({ job, drive, prefix: (d.acct && d.acct.drive) || drive, path: plainPath, ...(enc ? { epath: path, enc } : {}), url, by: k.id || k.kind, ...cfg });
   return { ...s, status: 202 };
 }
 
@@ -1001,6 +1126,7 @@ export function cloneInternal(d, name, a, W) {
         return null;
       });
       if (r) { a.ok = false; a.error = r.error; }
+      else if (a.drop) d.remove(a.drop, null, cid); // extract_archive with delete_archive: the archive goes to history like any delete
     }
     if (!a.ok) { // take back what the job wrote
       let freed = 0, hot = 0;

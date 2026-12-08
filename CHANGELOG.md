@@ -1,5 +1,16 @@
 # Release notes
 
+## December 8, 2026: unpack an archive on the server
+
+An agent that can only upload one file per call can now put a whole folder on the drive in three calls. Pack
+the folder into one .zip, .tar or .tar.gz, upload it with `upload_link`, and call the new MCP tool
+`extract_archive` (HTTP: `POST /d/<drive>/extract?path=<archive>&to=<folder>`). The drive unpacks it on its own
+servers as a background job, like a server-side clone, and the folder appears all at once. It reads the format
+from the file's contents, refuses entries that would write outside the folder, keeps a key's folder and
+read-only limits, and works on encrypted drives whose key remoteSSD holds. A folder that already has files is
+refused unless `merge=1`, which keeps the files that exist. Limits: an archive up to 2 GB, 64 MB per file and
+500,000 files. See "extract" in docs/api.md.
+
 ## December 7, 2026: numbered setup steps on the Connect page
 
 Each tab of the Connect page now lists numbered steps: install, create a key, log in or connect, and a message

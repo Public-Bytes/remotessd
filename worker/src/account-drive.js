@@ -60,7 +60,7 @@ export const REKEY_DIR = "/.rssd-rekey";
 const UL_TTL = 15 * 60_000; // an upload ticket's lifetime; each chunk uploaded with it starts the time again
 const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ_OPS.has(name));
 // Account operations: called by the Worker. Internal ones are never counted; the rest count one each.
-// clone_apply, clone_end and clone_charge come from a clone job (src/clone.js), which reports its own usage.
+// clone_apply, clone_end and clone_charge come from a clone or extract job (src/clone.js), which reports its own usage.
 // The label of the server's own envelope, as the CLI and web app write it.
 const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
 const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "ul_ticket", "ul_claim", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
@@ -317,7 +317,7 @@ export class AccountDrive extends BaseDrive {
       case "restore": return err(403, "EACCES", "restoring the drive needs a key for the whole drive");
       case "readmany": { const bad = (a.paths || []).map(norm).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
       case "batch": { const bad = (a.items || []).map((it) => norm(it && it.path)).find((p) => !inScope(s, p)); return bad ? deny(bad) : null; }
-      case "mv": return !inScope(s, a.path) ? deny(a.path) : !inScope(s, a.to) ? deny(a.to) : null;
+      case "mv": case "extract": return !inScope(s, a.path) ? deny(a.path) : !inScope(s, a.to) ? deny(a.to) : null;
       case "stat": case "list": case "tree": return inScope(s, a.path) || ancestorOf(a.path, s) ? null : deny(a.path);
       case "search": case "deleted": { // from above the key's folders: searched in each of them (driveOp merges)
         const b = below(norm(a.path), s);
@@ -375,7 +375,7 @@ export class AccountDrive extends BaseDrive {
     const E = (m) => err(400, "EE2EE", m);
     // The drive searches its encrypted index only when it holds a copy of the key (src/search.js).
     if (name === "search" && this.searchCrypt() === false) return E("the server can't read this drive (end-to-end mode, or a re-key is running), so it doesn't search it; search on your device");
-    if (name === "clone" && !this.srvCrypt()) return E("this drive is in end-to-end mode, so the server can't clone into it; clone on your device into the mounted drive");
+    if ((name === "clone" || name === "extract") && !this.srvCrypt()) return E(`this drive is in end-to-end mode, so the server can't ${name} into it; ${name} on your device into the mounted drive`);
     if (a.serverSplit) return E("this drive is in end-to-end mode: upload big files with the remoteSSD app or CLI, which encrypt each chunk");
     // Reading a chunk (an opaque blob), stats and internal bookkeeping work without the header.
     if (["tick", "stats", "chunkstored", "clonestatus"].includes(name)) return null;
@@ -448,7 +448,7 @@ export class AccountDrive extends BaseDrive {
     const r = down && name === "tree" ? await this.treeDown(norm(a.path), k.scope, a)
       : down ? this.listDown(norm(a.path), k.scope)
       : a.each ? await this.eachFolder(name, a)
-      : name === "clone" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone: src/clone.js
+      : name === "clone" || name === "extract" || name === "clonestatus" ? await cloneOp(this, name, a, k) : await super.op(name, a); // clone and extract: src/clone.js
     this.extra(name, a, auth, r);
     const s = this.settle();
     this.lastCost = { ops: (a.uncounted ? 0 : 1) + s.ops, ...s.used };

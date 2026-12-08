@@ -173,6 +173,8 @@ export async function proxyRequest({ op, req, u, body, crypt: c, epoch, drive, a
         if (typeof b.path === "string") b.path = c.encPath(b.path);
         return relay(await call("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }));
       }
+      case "extract": // ?path=<archive>&to=<folder> (POST starts, GET ?job= reports): both paths are encrypted here; the job encrypts what it writes (src/clone.js)
+        return relay(await call("extract", E2.encodeQuery(c, q), { method }));
       case "batch":
         return relay(await call("batch", E2.encodeQuery(c, q), { method: "POST", body: await batchBody(c, body) }));
       default:

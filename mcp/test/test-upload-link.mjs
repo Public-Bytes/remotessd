@@ -12,7 +12,7 @@ function memoryKV() {
     async list({ prefix = "" } = {}) { return { keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }; },
   };
 }
-const files = new Map(), tickets = new Map();
+const files = new Map(), tickets = new Map(), extracts = [];
 let readOnly = false, folder = "/";
 const DRIVE = { async fetch(req) {
   const u = new URL(req.url), p = u.pathname;
@@ -25,6 +25,10 @@ const DRIVE = { async fetch(req) {
     tickets.set(t, { path: b.path, ifVersion: b.ifVersion });
     const url = up ? `https://app.example.test/d/-/upload?ticket=${t}` : `https://app.example.test/d/-/read?path=${encodeURIComponent(b.path)}&dl=1&ticket=${t}`;
     return Response.json({ url, path: b.path, drive: "d_test", expires: Date.now() + 900_000 });
+  }
+  if (p === "/d/-/extract" && req.method === "POST") { // a job that is done at the first look
+    extracts.push(Object.fromEntries(u.searchParams));
+    return u.searchParams.get("to") === "/full" ? Response.json({ errno: "ENOTEMPTY" }, { status: 409 }) : Response.json({ job: "j1", kind: "extract", state: "done", path: u.searchParams.get("to"), files: 3, skipped: 1, ms: 1500, ops: 42 }, { status: 202 });
   }
   return Response.json({ errno: "ENOENT" }, { status: 404 });
 } };
@@ -73,5 +77,14 @@ const pass = (m) => { n++; console.log("PASS " + m); };
   assert.match(tools.find((x) => x.name === "write_file").description, /upload_link/);
   assert.match(tools.find((x) => x.name === "upload_link").description, /binary or large file/);
   pass("write_file points to upload_link, and upload_link says when to use it");
+  assert.match(tools.find((x) => x.name === "upload_link").description, /extract_archive/);
+  assert.match(tools.find((x) => x.name === "extract_archive").description, /\.zip, \.tar, \.tar\.gz/);
+  const x = await tool("extract_archive", { path: "/up/site.zip", to: "/site", merge: true, delete_archive: true });
+  assert.deepEqual(extracts[0], { path: "/up/site.zip", to: "/site", merge: "1", delete_archive: "1" });
+  assert.match(x.content[0].text, /Unpacked the archive into \/site: 3 files, in 1\.5 s \(42 operations\)\. 1 entries were skipped/);
+  const full = await tool("extract_archive", { path: "/up/site.zip", to: "/full" });
+  assert.equal(full.isError, true);
+  assert.match(full.content[0].text, /merge: true/);
+  pass("extract_archive passes its arguments, reports the finished job, and tells how to unpack into a folder that has files");
 }
 console.log(`ALL PASSED (${n} checks)`);

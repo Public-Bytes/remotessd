@@ -129,7 +129,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
 
   server.registerTool("write_file", {
     title: "Write a file (last save wins)",
-    description: "Create or replace a whole text file on the shared drive. For a binary file (an image, PDF, archive) or any large file, don't pass base64 here: call upload_link and upload it with curl from your sandbox. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
+    description: "Create or replace a whole text file on the shared drive. For a binary file (an image, PDF, archive) or any large file, don't pass base64 here: call upload_link and upload it with curl from your sandbox. For many files, pack them into one .zip or .tar.gz, upload that with upload_link and call extract_archive. Missing parent folders are created. If someone else saved the file after you read it, their change is overwritten (the old version stays in the drive's history; see list_versions). To change a file that others may edit too, use safe_write_file instead.",
     inputSchema: { path: P, ...contentArgs },
     annotations: OVERWRITE,
   }, async ({ path, content, encoding }) => {
@@ -166,7 +166,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
   const NETWORK = "If the command fails with a network or DNS error (for example \"Could not resolve host\"), the sandbox blocks this address: tell the person to allow app.remotessd.com in their AI app's network settings (claude.ai: code execution network access; Claude Code on the web: the environment's network access), then run the command again.";
   server.registerTool("upload_link", {
     title: "Get a link to upload a file with curl",
-    description: "Use this for any binary or large file (an image, PDF, archive, video) instead of write_file with base64: you never type the bytes. It returns a one-time URL for exactly one path and a ready curl command. Run the command in your code sandbox where the file is; the file then lands on the drive like a normal save (versions, history and limits apply), and curl prints the path, version and size. The link works for one upload, lasts 15 minutes, and carries this connection's folder and read-only limits (a read-only connection gets no link). Any size works: for a file over 90 MB pass size_bytes and the answer gives a shell recipe that uploads it in parts. " + NETWORK,
+    description: "Use this for any binary or large file (an image, PDF, archive, video) instead of write_file with base64: you never type the bytes. It returns a one-time URL for exactly one path and a ready curl command. Run the command in your code sandbox where the file is; the file then lands on the drive like a normal save (versions, history and limits apply), and curl prints the path, version and size. The link works for one upload, lasts 15 minutes, and carries this connection's folder and read-only limits (a read-only connection gets no link). Any size works: for a file over 90 MB pass size_bytes and the answer gives a shell recipe that uploads it in parts. For a whole folder, upload one .zip or .tar.gz of it and call extract_archive, which unpacks it on the drive. " + NETWORK,
     inputSchema: {
       path: P.describe("Where the file goes on the drive, for example /images/logo.png"),
       if_version: z.number().int().min(0).optional().describe("Safe write: only save if the file is at this version (0: only if it does not exist yet). Otherwise the last save wins."),
@@ -247,6 +247,10 @@ function buildServer(call, limits = "", identity = null, api = null) {
     return text(`Folder ${path} is ready.`);
   });
 
+  const jobLine = (j) => j.kind === "extract" ? (j.state === "done"
+    ? `Unpacked the archive into ${j.path}: ${j.files} files, in ${(j.ms / 1000).toFixed(1)} s (${j.ops} operations).${j.skipped ? ` ${j.skipped} entries were skipped: links that point outside the folder, or kinds of file the drive can't hold.` : ""} The folder is on the drive now; list_files shows it.`
+    : j.state === "failed" ? `Extract failed: ${j.error}`
+    : `Extract job ${j.job} is ${j.state}${j.phase ? " (" + j.phase + ")" : ""}${j.filesDone ? `, ${j.filesDone} files so far` : ""}. Call clone_status with job "${j.job}" to follow it.`) : cloneLine(j);
   const cloneLine = (j) => j.state === "done"
     ? `Cloned ${j.url} into ${j.path}: ${j.files} files, commit ${j.commit}, in ${(j.ms / 1000).toFixed(1)} s (${j.ops} operations). It is a normal Git working tree with .git; file contents download when opened.`
     : j.state === "failed" ? `Clone failed: ${j.error}`
@@ -267,25 +271,49 @@ function buildServer(call, limits = "", identity = null, api = null) {
     const r = await call("clone", {}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, path, ref, depth, token }) });
     let j = await json(r);
     if (!r.ok) return fail(explain(r.status, j, path));
+    j = await follow(j);
+    return j.state === "failed" ? fail(cloneLine(j)) : text(cloneLine(j));
+  });
+
+  // Waits up to about 50 seconds for a clone or extract job to end, then returns its last state.
+  async function follow(j) {
     for (let t0 = Date.now(); j.state !== "done" && j.state !== "failed" && Date.now() - t0 < 50_000;) {
       await new Promise((res) => setTimeout(res, 2000));
       const s = await call("clone", { job: j.job });
       const b = await json(s);
       if (s.ok) j = b;
     }
-    return j.state === "failed" ? fail(cloneLine(j)) : text(cloneLine(j));
+    return j;
+  }
+
+  server.registerTool("extract_archive", {
+    title: "Unpack an archive into a folder",
+    description: "Unpack a .zip, .tar, .tar.gz or .tgz archive that is already on the drive into a folder, on the drive's servers, in one call. Use it to put a whole folder on the drive: in your sandbox pack the folder into one archive (zip -r site.zip site, or tar czf site.tgz site), upload that one file with upload_link, then call extract_archive with its path. A folder of hundreds of files takes three calls instead of hundreds. The format is detected from the file's contents, not its name. The folder tree appears all at once when the job ends. Waits up to about 50 seconds; a bigger archive keeps unpacking in the background (follow it with clone_status). The folder must be new or empty unless merge is true. Limits: 500,000 files, 64 MB per file, an archive up to 2 GB. An entry with an absolute path or a .. part makes the job fail and write nothing; links are kept only when they point inside the folder; device files are skipped.",
+    inputSchema: {
+      path: P.describe("The archive on the drive, for example /uploads/site.zip"),
+      to: P.describe("The folder to unpack into, for example /site. Created if it doesn't exist."),
+      merge: z.boolean().optional().describe("Unpack into a folder that already has files. Files that already exist are kept as they are, never overwritten. Default false: the folder must be new or empty."),
+      delete_archive: z.boolean().optional().describe("Delete the archive when the unpack succeeds. It stays in the drive's history like any deleted file. Default false."),
+    },
+    annotations: OVERWRITE,
+  }, async ({ path, to, merge, delete_archive }) => {
+    const r = await call("extract", { path, to, merge: merge ? 1 : undefined, delete_archive: delete_archive ? 1 : undefined }, { method: "POST" });
+    let j = await json(r);
+    if (!r.ok) return fail(r.status === 409 && j.errno === "ENOTEMPTY" ? `Folder ${to} is not empty. Pass merge: true to unpack into it anyway (files that exist are kept), or choose another folder.` : explain(r.status, j, r.status === 404 ? path : to));
+    j = await follow(j);
+    return j.state === "failed" ? fail(jobLine(j)) : text(jobLine(j));
   });
 
   server.registerTool("clone_status", {
     title: "Follow a clone",
-    description: "Report a clone job started with clone_repository: queued, running (with progress), done, or failed with the reason. Without a job id, lists the drive's recent clone jobs.",
-    inputSchema: { job: z.string().optional().describe("The job id clone_repository returned.") },
+    description: "Report a job started with clone_repository or extract_archive: queued, running (with progress), done, or failed with the reason. Without a job id, lists the drive's recent clone and extract jobs.",
+    inputSchema: { job: z.string().optional().describe("The job id clone_repository or extract_archive returned.") },
     annotations: READ,
   }, async ({ job }) => {
     const r = await call("clone", job ? { job } : {});
     const b = await json(r);
     if (!r.ok) return fail(explain(r.status, b, job || "/"));
-    return text(job ? cloneLine(b) : b.jobs.length ? b.jobs.map((j) => `${j.job}\t${j.state}\t${j.path}\t${j.url}${j.error ? "\t" + j.error : ""}`).join("\n") : "No clone jobs yet.");
+    return text(job ? jobLine(b) : b.jobs.length ? b.jobs.map((j) => `${j.job}\t${j.state}\t${j.path}\t${j.url || "(extract)"}${j.error ? "\t" + j.error : ""}`).join("\n") : "No clone or extract jobs yet.");
   });
 
   server.registerTool("search", {

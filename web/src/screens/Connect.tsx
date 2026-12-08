@@ -103,8 +103,8 @@ ${guide}`)}
           </Step>
           {paste(4, `The remoteSSD MCP server is connected at ${mcp}. It is a shared drive: files are shared with the owner and with other agents. Drive name: ${drv}.${scope}
 Call whoami first to see the key's folder and whether it is read-only.
-Tools: list_files, read_file, write_file, safe_write_file, move, delete, make_folder, search, plus list_versions, restore_version, undelete_file, clone_repository, upload_link and download_link.
-For a binary or large file, call upload_link and run the curl command it returns in your sandbox. Never pass base64 through write_file. download_link reads a big file the same way.
+Tools: list_files, read_file, write_file, safe_write_file, move, delete, make_folder, search, plus list_versions, restore_version, undelete_file, clone_repository, extract_archive, upload_link and download_link.
+For a binary or large file, call upload_link and run the curl command it returns in your sandbox. Never pass base64 through write_file. download_link reads a big file the same way. To put a whole folder on the drive, pack it into one .zip or .tar.gz, upload that with upload_link and call extract_archive.
 Use safe_write_file with the version read_file gave you when others may edit the same file. It writes nothing if the file changed.
 If you need a folder the key doesn't reach, call request_access. Don't ask for a new key.
 ${guide}`)}

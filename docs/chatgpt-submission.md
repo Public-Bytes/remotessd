@@ -54,6 +54,7 @@ The current code has 20 tools. Production ran 16 when this was written, because 
 | `move` | No | Yes | No | Moves or renames, and replaces a file already at the destination. |
 | `delete` | No | Yes | No | Deletes a file or empty folder. It can be brought back for 30 days, but deletion still counts as destructive. |
 | `restore_version` | No | Yes | No | Replaces the current content with an old version. The replaced content stays in history. |
+| `extract_archive` | No | Yes | No | Unpacks a .zip, .tar or .tar.gz that is already on the drive into a folder of the same drive. It never overwrites a file that exists; with `delete_archive` it deletes the archive, which stays in history for 30 days. |
 | `empty_deleted` | No | Yes | No | Permanently erases the 30-day history of deleted files. This can't be undone. |
 | `make_folder` | No | No | No | Creates folders only and never changes or removes anything that exists. |
 | `undelete_file` | No | No | No | Brings back a deleted file, and refuses if a file exists at that path. |
