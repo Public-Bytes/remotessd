@@ -788,7 +788,7 @@ export class AccountDrive extends BaseDrive {
       }
     }
     // The rest need a valid key; managing keys and usage needs the person's session.
-    const k = this.check(auth, false, false, name === "ul_claim");
+    const k = this.check(auth, false, name === "e2ee_srv", name === "ul_claim"); // e2ee_srv: the Worker translating a download-link read on an encrypted drive
     if (k.status) return k;
     if (name === "ul_claim") { // redeems an upload ticket once (a chunk upload only extends it, a=keep);  the Worker then writes as the key that asked for it, so scope, read-only and drive rules apply
       if (k.kind !== "ulticket") return err(401, "EAUTH", "not an upload ticket");

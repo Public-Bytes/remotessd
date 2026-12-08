@@ -180,7 +180,7 @@ function buildServer(call, limits = "", identity = null, api = null) {
     const lines = [`Upload link for ${r.path}. It works for one upload and expires at ${new Date(r.expires).toISOString()}.`, `URL: ${r.url}`];
     if (size_bytes > 90e6) {
       lines.push("This file is over 90 MB, so upload it in 4 MB parts and then commit them. Run this in the sandbox, with FILE set to the file's path:",
-        `FILE=/path/to/file; U="${r.url}"; D=/tmp/rssd-parts; mkdir -p $D && split -b 4194304 -d -a 6 "$FILE" $D/p. && L=""; for f in $D/p.*; do h=$(sha256sum "$f" | cut -d' ' -f1); n=$(wc -c < "$f" | tr -d ' '); curl -fsS -T "$f" "$U&op=chunk" >/dev/null || break; L="$L[\"${r.drive}/c/$h\",$n],"; done; curl -fsS -X POST "$U&op=commit" -H 'content-type: application/json' -d "{\"size\":$(wc -c < "$FILE" | tr -d ' '),\"chunks\":[${"${L%,}"}]}"; rm -rf $D`,
+        `FILE=/path/to/file; U="${r.url}"; D=/tmp/rssd-parts; mkdir -p $D && split -b 4194304 -d -a 6 "$FILE" $D/p. && L=""; for f in $D/p.*; do h=$(sha256sum "$f" | cut -d' ' -f1); n=$(wc -c < "$f" | tr -d ' '); curl -fsS -T "$f" "$U&op=chunk" >/dev/null || break; L="$L[\\"${r.drive}/c/$h\\",$n],"; done; curl -fsS -X POST "$U&op=commit" -H 'content-type: application/json' -d "{\\"size\\":$(wc -c < "$FILE" | tr -d ' '),\\"chunks\\":[${"${L%,}"}]}"; rm -rf $D`,
         "The link stays valid while parts keep arriving (each part restarts the 15 minutes). The last curl prints the path, version and size. If a part fails, run the command again.");
     } else lines.push(`Run: curl -fsS -T FILE "${r.url}"`, "Replace FILE with the file's path in your sandbox. For a file over 90 MB, call upload_link again with size_bytes.");
     lines.push(NETWORK);
