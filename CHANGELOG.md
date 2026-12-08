@@ -1,5 +1,12 @@
 # Release notes
 
+## December 7, 2026: numbered setup steps on the Connect page
+
+Each tab of the Connect page now lists numbered steps: install, create a key, log in or connect, and a message
+to paste to your agent that says what you set up. A Create key button makes the key in place and fills it into
+every command. The Node.js requirement and the nvm commands for a missing or old Node are in the install step,
+and `install.sh` prints them too.
+
 ## December 7, 2026: login ends when you press Enter
 
 `remotessd login` and `remotessd e2ee recover` now stop reading at Enter when you type or paste into a terminal.

@@ -117,8 +117,8 @@ export function CopyButton({ text, label = "Copy", className = "" }: { text: str
     </button>
   );
 }
-export function Snippet({ code }: { code: string }) {
-  return <div className="snippet"><pre><code>{code}</code></pre><CopyButton text={code} /></div>;
+export function Snippet({ code, wrap }: { code: string; wrap?: boolean }) {
+  return <div className={wrap ? "snippet wrap-text" : "snippet"}><pre><code>{code}</code></pre><CopyButton text={code} /></div>;
 }
 
 let toastSet: ((t: string | null) => void) | null = null;
