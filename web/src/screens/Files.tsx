@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Unlock, useCrypt } from "./Encryption";
 import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
@@ -12,6 +12,13 @@ const join = (dir: string, name: string) => (dir === "/" ? "" : dir) + "/" + nam
 const urlFor = (p: string) => "/files" + p.split("/").map(encodeURIComponent).join("/").replace(/\/$/, "");
 const IMG = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i;
 const TEXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|log|xml|html?|css|scss|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|fish|sql|env|gitignore|dockerfile|makefile|lock|r|lua|pl|vue|svelte)$/i;
+const PDF = /\.pdf$/i;
+const MEDIA: Record<string, string> = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", ogv: "video/ogg", mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/aac", wav: "audio/wav", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg", flac: "audio/flac" };
+const mediaType = (name: string) => MEDIA[name.slice(name.lastIndexOf(".") + 1).toLowerCase()];
+// The most a preview reads into memory: a PDF, or a video or audio file on an encrypted drive (which is opened in the browser).
+// Videos and audio on other drives stream from the drive, so they have no limit.
+const MEM = 100e6;
+const PdfView = lazy(() => import("../Pdf"));
 const errText = (e: unknown) => {
   if (e instanceof ApiError) {
     if (e.errno === "EQUOTA") return "Monthly operation limit reached. See Usage to upgrade.";
@@ -165,6 +172,7 @@ export function Files({ path }: { path: string }) {
   };
   const open = (e: Entry | SearchHit) => (e.kind === "d" ? navigate(urlFor(e.path)) : setDialog({ t: "preview", e }));
   const sorted = useMemo(() => (entries || []).slice().sort((a, b) => (a.kind === "d" ? 0 : 1) - (b.kind === "d" ? 0 : 1) || baseName(a.path).localeCompare(baseName(b.path))), [entries]);
+  const files = useMemo(() => sorted.filter((e) => e.kind === "f"), [sorted]);
   const crumbs = path === "/" ? [] : path.split("/").filter(Boolean);
 
   return (
@@ -289,7 +297,7 @@ export function Files({ path }: { path: string }) {
         </div></div>
       )}
 
-      {dialog?.t === "preview" && <Preview e={dialog.e} onClose={() => setDialog(null)} onDownload={() => download(dialog.e.path)} onVersions={() => setDialog({ t: "versions", path: dialog.e.path })} />}
+      {dialog?.t === "preview" && <Preview e={dialog.e} files={files} onOpen={(e) => setDialog({ t: "preview", e })} onClose={() => setDialog(null)} onDownload={() => download(dialog.e.path)} onVersions={() => setDialog({ t: "versions", path: dialog.e.path })} />}
       {dialog?.t === "versions" && <VersionsDialog path={dialog.path} onClose={() => setDialog(null)} onDone={() => load()} onDownload={() => download(dialog.path)} />}
       {dialog?.t === "deleted" && <DeletedDialog dir={path} onClose={() => setDialog(null)} onDone={() => load()} />}
       {dialog?.t === "mkdir" && (
@@ -423,41 +431,87 @@ function DeleteDialog({ e, onClose, onDone }: { e: Entry; onClose: () => void; o
   );
 }
 
-type Shown = { img?: string; text?: string; none?: string };
-// Loads what a preview shows: images and small text files inline, otherwise a reason there is none.
-// `id` names the content (path, or path plus old version), so switching versions reloads.
-function usePreview(name: string, size: number, id: string, read: () => Promise<Response>) {
+type Shown = { img?: string; text?: string; none?: string; pdf?: Uint8Array; media?: { url: string; audio: boolean; path?: string } };
+// Loads what a preview shows: images, small text files, PDFs, video and audio, otherwise a reason there is none.
+// `id` names the content (path, or path plus old version), so switching versions reloads. `streamPath` is the
+// file's path when `read` returns its current version: video and audio then play straight from the drive.
+function usePreview(name: string, size: number, id: string, read: () => Promise<Response>, streamPath?: string) {
   const [s, set] = useState<Shown | null>(null);
+  const encrypted = !!useCrypt();
   useEffect(() => {
     let url: string | undefined, live = true;
     set(null);
     if (!id) return;
+    const blobUrl = (b: Blob) => (url = URL.createObjectURL(b));
     (async () => {
-      const isImg = IMG.test(name), maybeText = TEXT.test(name) || !/\.[^/]+$/.test(name) || size < 4096;
+      const isImg = IMG.test(name), isPdf = PDF.test(name), mt = mediaType(name), maybeText = TEXT.test(name) || !/\.[^/]+$/.test(name) || size < 4096;
       if (isImg && size <= 25e6) {
         const b = await (await read()).blob();
-        url = URL.createObjectURL(name.toLowerCase().endsWith(".svg") ? new Blob([b], { type: "image/svg+xml" }) : b);
-        if (live) set({ img: url });
-      } else if (!isImg && maybeText && size <= 2e6) {
+        if (live) set({ img: blobUrl(name.toLowerCase().endsWith(".svg") ? new Blob([b], { type: "image/svg+xml" }) : b) });
+      } else if (mt && streamPath && !encrypted) {
+        const u = (await api.link(streamPath)).url;
+        if (live) set({ media: { url: u, audio: mt.startsWith("audio"), path: streamPath } });
+      } else if (isPdf && size <= MEM) {
+        const pdf = new Uint8Array(await (await read()).arrayBuffer());
+        if (live) set({ pdf });
+      } else if (mt && size <= MEM) {
+        const b = await (await read()).blob();
+        if (live) set({ media: { url: blobUrl(new Blob([b], { type: mt })), audio: mt.startsWith("audio") } });
+      } else if (!isImg && !isPdf && !mt && maybeText && size <= 2e6) {
         const buf = new Uint8Array(await (await read()).arrayBuffer());
         if (buf.subarray(0, 8000).includes(0)) { if (live) set({ none: "This looks like a binary file." }); return; }
         if (live) set({ text: new TextDecoder().decode(buf) });
-      } else if (live) set({ none: size > 2e6 ? "This file is too big to preview here." : "No preview for this kind of file." });
+      } else if (live) set({ none: isPdf || mt ? "This file is over 100 MB, too big to preview here." : size > 2e6 ? "This file is too big to preview here." : "No preview for this kind of file." });
     })().catch((x) => live && set({ none: errText(x) }));
     return () => { live = false; if (url) URL.revokeObjectURL(url); };
   }, [id]);
   return s;
 }
+
+// A streamed file's link lasts five minutes. When the player stops with an error after that long, it gets a new
+// link and carries on from the same spot; any other error means the browser can't play the file.
+function Media({ m }: { m: NonNullable<Shown["media"]> }) {
+  const [src, setSrc] = useState(m.url);
+  const [bad, setBad] = useState(false);
+  const since = useRef(Date.now()), at = useRef(0), el = useRef<HTMLMediaElement | null>(null);
+  const fail = async () => {
+    if (m.path && Date.now() - since.current > 30000) {
+      try { at.current = el.current?.currentTime || 0; setSrc((await api.link(m.path)).url); since.current = Date.now(); return; } catch { /* shown below */ }
+    }
+    setBad(true);
+  };
+  if (bad) return <div className="empty">Your browser can't play this file. Download it to play it elsewhere.</div>;
+  const props = { src, controls: true, preload: "metadata", className: "preview-media", "data-testid": "preview-media", onError: fail, onLoadedMetadata: () => { if (at.current) el.current!.currentTime = at.current; } };
+  const ref = (x: HTMLMediaElement | null) => { el.current = x; };
+  return m.audio ? <audio {...props} ref={ref} /> : <video {...props} ref={ref} playsInline />;
+}
 function PreviewBody({ s, name }: { s: Shown | null; name: string }) {
   return !s ? <div className="empty">Loading…</div> : s.img ? <img className="preview-img" src={s.img} alt={name} /> :
+    s.pdf ? <Suspense fallback={<div className="empty">Loading…</div>}><PdfView data={s.pdf} /></Suspense> :
+    s.media ? <Media m={s.media} /> :
     s.text != null ? <pre className="preview-text" data-testid="preview-text">{s.text}</pre> : <div className="empty">{s.none}</div>;
 }
 
-function Preview({ e, onClose, onDownload, onVersions }: { e: Entry | SearchHit; onClose: () => void; onDownload: () => void; onVersions: () => void }) {
-  const s = usePreview(baseName(e.path), e.size, e.path, () => drive.read(e.path));
+function Preview({ e, files, onOpen, onClose, onDownload, onVersions }: { e: Entry | SearchHit; files: (Entry | SearchHit)[]; onOpen: (e: Entry | SearchHit) => void; onClose: () => void; onDownload: () => void; onVersions: () => void }) {
+  const s = usePreview(baseName(e.path), e.size, e.path, () => drive.read(e.path), e.path);
+  const at = files.findIndex((f) => f.path === e.path);
+  const prev = at > 0 ? files[at - 1] : null, next = at >= 0 && at < files.length - 1 ? files[at + 1] : null;
+  useEffect(() => {
+    const k = (ev: KeyboardEvent) => {
+      const t = ev.target as HTMLElement | null;
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || t?.closest("audio,video,input,textarea")) return;
+      const to = ev.key === "ArrowLeft" ? prev : ev.key === "ArrowRight" ? next : null;
+      if (to) onOpen(to);
+    };
+    window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k);
+  }, [prev, next, onOpen]);
   return (
     <Modal title={baseName(e.path)} onClose={onClose} wide>
-      <div className="tiny">{fmtBytes(e.size)} · version {e.version} · {fmtDate(e.mtime)}</div>
+      <div className="row">
+        {at >= 0 && <button className="icon ghost" aria-label="Previous file" disabled={!prev} onClick={() => prev && onOpen(prev)}><Icon n="back" /></button>}
+        <div className="tiny grow">{fmtBytes(e.size)} · version {e.version} · {fmtDate(e.mtime)}</div>
+        {at >= 0 && <button className="icon ghost" aria-label="Next file" disabled={!next} onClick={() => next && onOpen(next)}><Icon n="next" /></button>}
+      </div>
       <PreviewBody s={s} name={baseName(e.path)} />
       <div className="acts"><button onClick={onVersions}><Icon n="history" />Versions</button><button className="primary" onClick={onDownload}><Icon n="download" />Download</button></div>
     </Modal>
@@ -483,7 +537,7 @@ function VersionsDialog({ path, onClose, onDone, onDownload }: { path: string; o
   useEffect(() => { load(); }, [path]);
   const rows = h ? [...(h.current ? [h.current] : []), ...h.versions] : [];
   const isCur = (v: Version | null) => !!v && v === h?.current;
-  const s = usePreview(name, sel?.size ?? 0, sel ? `${sel.vid ?? "cur"}-${sel.version}` : "", () => drive.read(path, isCur(sel) ? undefined : sel!.vid));
+  const s = usePreview(name, sel?.size ?? 0, sel ? `${sel.vid ?? "cur"}-${sel.version}` : "", () => drive.read(path, isCur(sel) ? undefined : sel!.vid), isCur(sel) ? path : undefined);
   const restore = async () => {
     if (!sel?.vid) return;
     setWorking(true);
