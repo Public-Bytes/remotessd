@@ -79,7 +79,7 @@ export default function PdfView({ data }: { data: Uint8Array }) {
         <span className="tiny grow">{doc.numPages} {doc.numPages === 1 ? "page" : "pages"}</span>
       </div>
       <div ref={setRoot} className="preview-pdf" data-testid="preview-pdf">
-        {Array.from({ length: doc.numPages }, (_, i) => <Page key={i} doc={doc} n={i + 1} w={w} r0={r0} root={root} />)}
+        {w > 0 && Array.from({ length: doc.numPages }, (_, i) => <Page key={i} doc={doc} n={i + 1} w={w} r0={r0} root={root} />)}
       </div>
     </>
   );

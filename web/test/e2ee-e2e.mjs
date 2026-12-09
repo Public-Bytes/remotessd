@@ -8,7 +8,7 @@
 // of the key (the default) works in a browser that has no key of its own.
 import { chromium } from "playwright";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -95,6 +95,27 @@ await shot(A, "e2ee-02-preview");
   ok(dl.suggestedFilename() === "secret notes.txt" && got === HELLO, "Download saves the decrypted file under its name");
 }
 await A.keyboard.press("Escape");
+
+// ---- a PDF and audio preview from bytes opened in the browser (an end-to-end drive can't stream them), then are removed again
+{
+  const fx = (n) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", n));
+  await A.getByTestId("file-input").setInputFiles([{ name: "doc.pdf", mimeType: "application/pdf", buffer: fx("sample.pdf") }, { name: "sound.mp3", mimeType: "audio/mpeg", buffer: fx("sample.mp3") }]);
+  ok(await poll(async () => (await row(A, "doc.pdf").count()) && (await row(A, "sound.mp3").count())), "a PDF and an MP3 upload");
+  await row(A, "doc.pdf").locator(".name").click();
+  ok(await poll(async () => (await A.locator(".pdf-page").count()) === 6 && await A.locator(".pdf-page canvas").first().evaluate((c) => c.width > 0)), "the preview shows every page of an encrypted PDF");
+  await shot(A, "e2ee-02b-pdf");
+  await A.getByRole("button", { name: "Next file" }).click(); // secret notes.txt
+  await A.getByTestId("preview-text").waitFor();
+  await A.getByRole("button", { name: "Next file" }).click();
+  ok(await poll(() => A.getByTestId("preview-media").evaluate((m) => m.src.startsWith("blob:") && m.readyState >= 1 && Math.abs(m.duration - 3) < 0.8)), "two arrows on, the MP3 plays from a copy read into the page");
+  await A.keyboard.press("Escape");
+  for (const n of ["doc.pdf", "sound.mp3"]) {
+    await row(A, n).getByRole("button", { name: /^Actions for/ }).click();
+    await A.getByRole("menuitem", { name: "Delete" }).click();
+    await A.locator(".modal").getByRole("button", { name: "Delete" }).click();
+    ok(await poll(async () => (await row(A, n).count()) === 0), `${n} is removed again`);
+  }
+}
 
 // ---- the CLI opens the drive with the recovery kit and reads what the browser wrote
 const cfg = mkdtempSync(join(tmpdir(), "e2ee-web-"));
