@@ -33,6 +33,8 @@ const P: Record<string, string> = {
   eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
   out: "M15 4h4v16h-4M10 17l5-5-5-5M15 12H3",
   back: "M15 6l-6 6 6 6",
+  next: "M9 6l6 6-6 6",
+  minus: "M5 12h14",
   history: "M3 12a9 9 0 1 0 2.6-6.4M3 4v5h5M12 8v4l3 2",
   undo: "M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-4",
 };
