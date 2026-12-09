@@ -188,6 +188,7 @@ The other tests run against a deployed drive (see below) and are configured with
 | `node worker/test/test-clone.mjs` | `DRIVE_URL`, `DRIVE_KEY`; optionally `REPO` |
 | `node worker/test/test-billing.mjs` | `BASE`, `TAIL`, `ADMIN_KEY` and Stripe sandbox keys (dev mode) |
 | `node web/test/e2e.mjs`, `node web/test/join-e2e.mjs` | `APP` or `BASE`, `TEST_KEY` (and Playwright) |
+| `node web/test/preview-e2e.mjs` | `APP`, `TEST_KEY` (and Playwright); `BROWSER=webkit`, `COMBO`, `ADMIN_KEY` optional |
 | `xvfb-run -a node desktop/test/e2e.mjs` | `APP`, `TEST_KEY` (dev mode), Playwright from `web/`, FUSE |
 | `mount/test/*` (crash, journal damage, network loss, git, SQLite, atomic saves, big files, pjdfstest, benchmarks; see `mount/test/README.md`) | `DRIVE_URL`, `DRIVE_KEY`, `DRIVE`, and two mount points `MOUNT_A`/`MOUNT_B` |
 
