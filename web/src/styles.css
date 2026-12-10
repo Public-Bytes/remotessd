@@ -232,7 +232,8 @@ audio.preview-media { background: none; }
 /* file versions and recently deleted */
 .pill.accent { background: var(--warn-bg); color: var(--accent-ink); } .pill.danger { background: var(--danger-bg); color: var(--danger); }
 .versions { display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
-.vlist { max-height: 62vh; overflow: auto; }
+/* .card.vlist outranks .card.flush (overflow: hidden), so a long version list scrolls instead of being cut off. */
+.card.vlist { max-height: 62vh; overflow: auto; }
 .vrow { display: flex; width: 100%; height: auto; gap: 8px; padding: 10px 14px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
   justify-content: flex-start; text-align: left; white-space: normal; font-weight: 400; box-shadow: inset 3px 0 0 transparent; }
 .vrow:last-child { border-bottom: 0; }
@@ -249,7 +250,7 @@ audio.preview-media { background: none; }
 .drow { padding: 12px 14px; flex-wrap: nowrap; }
 @media (max-width: 760px) {
   .versions { grid-template-columns: minmax(0, 1fr); }
-  .vlist { max-height: 34vh; }
+  .card.vlist { max-height: 34vh; }
   .vpane .preview-text, .vpane .preview-img, .vpane .preview-media { max-height: 40vh; }
   .vpane .preview-pdf { height: 40vh; }
   .drow > svg.i { display: none; }
