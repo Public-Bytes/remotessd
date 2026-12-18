@@ -810,6 +810,7 @@ type FS struct {
 	cnt   *Counters
 	cache *DiskCache
 	stage string
+	usage usageCache
 	uid   uint32
 	gid   uint32
 	root  *node
@@ -2766,9 +2767,86 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	return b, 0
 }
 
+// usageCache holds the drive's storage numbers for Statfs, which must never wait on the network. A
+// refresh runs in the background, at most one at a time and at most once per usageTTL, because each
+// usage call counts as one operation against the monthly limit.
+type usageCache struct {
+	mu           sync.Mutex
+	used, limit  uint64
+	have, denied bool
+	busy         bool
+	next         time.Time
+}
+
+const usageTTL = time.Minute
+
+// get returns the last known numbers and starts a refresh when they are old. A key that is refused
+// (an older Worker answers 403 or 404) is not asked again.
+func (c *usageCache) get(fetch func() (used, limit uint64, err error)) (used, limit uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.busy && !c.denied && !time.Now().Before(c.next) {
+		c.busy = true
+		go func() {
+			u, l, err := fetch()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.busy, c.next = false, time.Now().Add(usageTTL)
+			var ae *apiErr
+			if errors.As(err, &ae) && (ae.status == 403 || ae.status == 404) {
+				c.denied = true
+			} else if err == nil {
+				c.used, c.limit, c.have = u, l, true
+			}
+		}()
+	}
+	return c.used, c.limit, c.have
+}
+
+// fetchUsage reads the drive's stored bytes and its plan's storage limit (GET /api/size, which any key
+// that can read the drive may call). An older Worker answers 404 or 403, which the cache treats as unknown.
+func (a *API) fetchUsage() (used, limit uint64, err error) {
+	req, err := http.NewRequest("GET", a.base+"/api/size", nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	setAuth(req.Header, a.key)
+	res, err := a.hc.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return 0, 0, &apiErr{status: res.StatusCode}
+	}
+	var u struct {
+		StorageBytes float64 `json:"storageBytes"`
+		StorageLimit float64 `json:"storageLimit"`
+	}
+	if err = json.NewDecoder(res.Body).Decode(&u); err != nil {
+		return 0, 0, err
+	}
+	return uint64(u.StorageBytes), uint64(u.StorageLimit), nil
+}
+
+// statfsBlocks converts the drive's bytes to 4096-byte blocks. Before the numbers are known, or when
+// the key may not read them, the size is not known, so the drive reports 1 PiB with nothing used: a
+// size too big to be mistaken for a plan limit, which keeps programs that check for free space working.
+func statfsBlocks(used, limit uint64, ok bool) (total, free uint64) {
+	if !ok || limit == 0 {
+		return 1 << 38, 1 << 38
+	}
+	if used > limit {
+		used = limit
+	}
+	return limit / 4096, (limit - used) / 4096
+}
+
 func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	out.Bsize, out.Frsize = 4096, 4096
-	out.Blocks, out.Bfree, out.Bavail = 1<<30, 1<<29, 1<<29
+	used, limit, ok := n.f.usage.get(n.f.api.fetchUsage)
+	out.Blocks, out.Bfree = statfsBlocks(used, limit, ok)
+	out.Bavail = out.Bfree
 	out.Files, out.Ffree = 1<<30, 1<<29
 	out.NameLen = 255
 	return 0
