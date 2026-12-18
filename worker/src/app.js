@@ -235,6 +235,7 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   const call = async (op, a = {}) => out(await k.stub.op(op, a, k.auth));
   if (path === "/api/me" && req.method === "GET") return call("whoami");
   if (path === "/api/usage" && req.method === "GET") return call("usage");
+  if (path === "/api/size" && req.method === "GET") return call("size");
   if (path === "/api/keys" && req.method === "GET") return call("keys_list", { limit: u.searchParams.get("limit"), offset: u.searchParams.get("offset") });
   if (path === "/api/keys" && req.method === "POST") {
     const b = await body();

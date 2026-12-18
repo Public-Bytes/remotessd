@@ -429,6 +429,7 @@ These serve the mount and drive administration. They are metered like any other 
 | `GET tree?path=[&after=&limit=&data=1]` | Every entry under a folder, grouped by folder, up to 10,000 per page (`next` is the `after` of the next page). With `data=1`, files of 32 KB or less carry their bytes in `data` (base64), up to 4 MB per page. |
 | `POST restore?t=<ms>` or `restore?bookmark=<b>` | Restore the whole drive to a time, or to the `undo` bookmark of an earlier restore (see "Whole-drive restore" above). Needs a signed-in session key; agent keys get `403 EACCES`, even read-write keys for the whole drive. |
 | `GET stats` | Request counters. |
+| `GET /api/size` | The drive's stored bytes and its plan's storage limit: `{"storageBytes", "storageLimit"}`. Any key that can read the drive may call it (session, agent, folder-scoped, read-only, member); tickets can't. Counts as one operation, like `GET /api/usage`, and is answered over the monthly limit up to the same daily allowance. The mount uses it for the size `df` shows. |
 
 ## Connecting agents
 

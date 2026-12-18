@@ -221,5 +221,17 @@ ok(r.status === 403, "a folder key can't get a download link outside its folder"
   ok(c.status === 409 && c.errno === "ECONFLICT", "ifVersion applies to the chunked commit");
 }
 
+// The drive's size: any key that can read the drive gets the two numbers and nothing else; tickets get nothing.
+{
+  const u = await call("GET", "/api/usage", { key: O });
+  for (const [what, key] of [["agent", agent], ["read-only", ro], ["folder", inX], ["session", O]]) {
+    const z = await call("GET", "/api/size", { key });
+    ok(z.status === 200 && Object.keys(z).sort().join() === "status,storageBytes,storageLimit" && z.storageBytes === u.storageBytes && z.storageLimit === u.storageLimit, `a ${what} key gets only the drive's storageBytes and storageLimit`);
+  }
+  const t = ticketOf((await call("POST", "/api/upload-links", { key: agent, body: { path: "/sz.bin" } })).url);
+  ok((await call("GET", "/api/size", { key: t })).status === 401, "an upload ticket is refused the size");
+  ok((await call("GET", "/api/usage", { key: agent })).status === 403, "usage stays session-only");
+}
+
 print(fails ? `${fails} FAILED` : "all passed");
 process.exit(fails ? 1 : 0);

@@ -63,7 +63,7 @@ const isWrite = (name, auth) => (name === "tick" ? auth.method === "PUT" : !READ
 // clone_apply, clone_end and clone_charge come from a clone or extract job (src/clone.js), which reports its own usage.
 // The label of the server's own envelope, as the CLI and web app write it.
 const SERVER_LABEL = "remoteSSD (for web apps and AI connectors)";
-const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "ul_ticket", "ul_claim", "watch_ticket", "usage", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
+const ACCOUNT_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "keys_create", "keys_list", "keys_revoke", "link_create", "ul_ticket", "ul_claim", "watch_ticket", "usage", "size", "whoami", "logout", "clone_apply", "clone_end", "clone_charge",
   "e2ee_get", "e2ee_enable", "e2ee_put", "e2ee_del", "e2ee_request", "e2ee_requests", "e2ee_rekey", "e2ee_srv", "e2ee_grant"]);
 const INTERNAL_OPS = new Set(["signin", "set_plan", "reapply", "meter", "join_key", "widen_key", "member_revoke", "clone_apply", "clone_end", "clone_charge"]);
 // What one operation is worth: 0.5 millionths of a dollar, the Worker request and Durable Object request
@@ -808,6 +808,8 @@ export class AccountDrive extends BaseDrive {
     }
     this.monthOps += 1; this.scheduleFlush();
     this.lastCost = { ops: 1 };
+    // Only the drive's stored bytes and plan limit, for any key that can read the drive (the mount shows them as the drive's size).
+    if (name === "size") return k.kind === "link" ? err(403, "EACCES", "a link key can't read the drive's size") : { status: 200, storageBytes: this.bytes, storageLimit: lim.storage };
     if (name === "whoami") return { status: 200, drive: this.acct.drive, key: k.kind === "dev" ? { kind: "dev" } : publicKey(k) };
     if (name === "watch_ticket") { // one-time, 60-second ticket for opening the change feed without a key in the URL
       if (k.kind !== "session" && k.kind !== "agent") return err(403, "EACCES", "this key can't open the change feed");

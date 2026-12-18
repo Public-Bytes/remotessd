@@ -2781,7 +2781,7 @@ type usageCache struct {
 const usageTTL = time.Minute
 
 // get returns the last known numbers and starts a refresh when they are old. A key that is refused
-// (usage needs a signed-in session, so agent keys get 403) is not asked again.
+// (an older Worker answers 403 or 404) is not asked again.
 func (c *usageCache) get(fetch func() (used, limit uint64, err error)) (used, limit uint64, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2793,7 +2793,7 @@ func (c *usageCache) get(fetch func() (used, limit uint64, err error)) (used, li
 			defer c.mu.Unlock()
 			c.busy, c.next = false, time.Now().Add(usageTTL)
 			var ae *apiErr
-			if errors.As(err, &ae) && ae.status == 403 {
+			if errors.As(err, &ae) && (ae.status == 403 || ae.status == 404) {
 				c.denied = true
 			} else if err == nil {
 				c.used, c.limit, c.have = u, l, true
@@ -2803,17 +2803,27 @@ func (c *usageCache) get(fetch func() (used, limit uint64, err error)) (used, li
 	return c.used, c.limit, c.have
 }
 
-// fetchUsage reads the drive's stored bytes and its plan's storage limit.
+// fetchUsage reads the drive's stored bytes and its plan's storage limit (GET /api/size, which any key
+// that can read the drive may call). An older Worker answers 404 or 403, which the cache treats as unknown.
 func (a *API) fetchUsage() (used, limit uint64, err error) {
-	b, _, err := a.call("GET", "usage", nil, nil)
+	req, err := http.NewRequest("GET", a.base+"/api/size", nil)
 	if err != nil {
 		return 0, 0, err
+	}
+	setAuth(req.Header, a.key)
+	res, err := a.hc.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return 0, 0, &apiErr{status: res.StatusCode}
 	}
 	var u struct {
 		StorageBytes float64 `json:"storageBytes"`
 		StorageLimit float64 `json:"storageLimit"`
 	}
-	if err = json.Unmarshal(b, &u); err != nil {
+	if err = json.NewDecoder(res.Body).Decode(&u); err != nil {
 		return 0, 0, err
 	}
 	return uint64(u.StorageBytes), uint64(u.StorageLimit), nil
