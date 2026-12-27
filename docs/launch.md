@@ -26,7 +26,7 @@ the Apple developer account. Everything else is a command, run from the reposito
 
 The commands below use two settings. Set them once per shell:
 
-    export RELEASE_VERSION=0.2.2     # the mount version being published (CHANGELOG.md, release/build.sh)
+    export RELEASE_VERSION=0.2.4     # the mount version being published (CHANGELOG.md, release/build.sh)
     set -a; . ./.env; set +a          # RELEASE_SIGNING_KEY: the production key, never in the repository; see step 0.4
 
 ## 0. Before launch day
@@ -348,3 +348,7 @@ sign-in links in the API answer instead of emailing them):
 | Request meter | `curl -H "x-admin-key: $ADMIN_KEY" $APP/__stats` |
 
 Each address gets at most 5 sign-in links an hour, so use a fresh test address for each run.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

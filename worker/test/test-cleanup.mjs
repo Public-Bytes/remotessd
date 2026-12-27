@@ -26,6 +26,7 @@ const fake = {
     if (sql.startsWith("SELECT key FROM chunks")) return [];
     throw new Error("unexpected statement: " + sql);
   },
+  dropVersion: RemotessdDrive.prototype.dropVersion,
   billed(d) { this.billedTotal += d; },
   meterOf() { return 0; },
   setMeter() {},
@@ -61,7 +62,7 @@ async function markRun(report) {
   files[8999].chunks = JSON.stringify([[K, 10]]);
   const chunks = [{ key: K, at: old }, ...files.map((f) => ({ key: JSON.parse(f.chunks)[0][0], at: old })), { key: "d/c/unused", at: old }];
   const marked = new Set();
-  let slices = 0;
+  let slices = 0, keySlices = 0;
   const d = Object.assign(Object.create(RemotessdDrive.prototype), {
     retention: 86400_000, grace: 86400_000, sweepDelay: 600_000, env: {}, vpend: 0, gcScan: null,
     q(sql, ...a) {
@@ -69,7 +70,7 @@ async function markRun(report) {
       if (sql.startsWith("SELECT id AS i,inline,chunks FROM files")) { slices++; return files.filter((f) => f.i > a[0] && f.chunks !== "[]").slice(0, a[1]); }
       if (sql.startsWith("SELECT vid AS i")) return [];
       if (sql.startsWith("SELECT refs FROM vrefs")) return [];
-      if (sql.startsWith("SELECT key,at FROM chunks WHERE dead=0")) return chunks;
+      if (sql.startsWith("SELECT key,at FROM chunks WHERE dead=0")) { keySlices++; return chunks.filter((c) => c.key > a[0]).sort((x, y) => (x.key < y.key ? -1 : 1)).slice(0, a[1]); }
       if (sql.startsWith("UPDATE chunks SET dead=1")) { marked.add(a[1]); return []; }
       if (sql.startsWith("DELETE FROM packs") || sql.startsWith("SELECT key FROM chunks WHERE dead=1")) return [];
       throw new Error("unexpected statement: " + sql);
@@ -81,10 +82,11 @@ async function markRun(report) {
   const t = setInterval(() => { if (!moved && slices === 1) { moved = true; files[4].chunks = JSON.stringify([[K, 10]]); files[8999].chunks = "[]"; if (report) d.gcRef([K]); } }, 0);
   await d.cleanup();
   clearInterval(t);
-  return { moved, slices, marked };
+  return { moved, slices, keySlices, marked };
 }
 let m = await markRun(true);
 ok(m.moved && m.slices >= 3 && !m.marked.has(K0()) && m.marked.has("d/c/unused") && m.marked.size === 1, `the used-chunk scan yields (${m.slices} slices) and a chunk a commit started using meanwhile stays live`);
+ok(m.keySlices >= 3, `the chunk table is read in slices of keys, not all at once (${m.keySlices} slices)`);
 m = await markRun(false);
 ok(m.marked.has(K0()), "without that report the same chunk would be marked (the check above is not vacuous)");
 function K0() { return "d/c/" + "k".repeat(64); }

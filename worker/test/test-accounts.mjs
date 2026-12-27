@@ -162,19 +162,25 @@ const tests = {
     const a = state.a, s = a.session;
     const k = (await http("POST", "/api/keys", { key: s, body: { name: "ro-meter", folder: "reports", readOnly: true, ttl: 300 } })).j;
     await usage(s);
-    const u0 = (await usage(s)).ops;
-    ok((await write(k.key, "/reports/x.txt", "nope")).status === 403, "save with a read-only key: refused");
-    const u1 = (await usage(s)).ops;
-    // Deltas include the usage call itself (1); background work of the drive may add a little.
-    ok(u1 - u0 >= 2 && u1 - u0 <= 3, "a refused save (read-only) = 1 operation", { delta: u1 - u0 });
-    ok((await read(k.key, "/other/secret.txt")).status === 403, "read outside the key's folder: refused");
-    const u2 = (await usage(s)).ops;
-    ok(u2 - u1 >= 2 && u2 - u1 <= 3, "a refused read (scope) = 1 operation", { delta: u2 - u1 });
+    // Deltas include the usage call itself (1). A background alarm of the drive (the usage flush, about 7
+    // operations) can land inside a window; a refused request changes nothing, so it is measured again once.
+    const cost = async (fn) => {
+      for (let i = 0; ; i++) {
+        const u = (await usage(s)).ops, r = await fn(), delta = (await usage(s)).ops - u;
+        if (delta <= 3 || i) return { r, delta };
+      }
+    };
+    const w = await cost(() => write(k.key, "/reports/x.txt", "nope"));
+    ok(w.r.status === 403, "save with a read-only key: refused");
+    ok(w.delta >= 2 && w.delta <= 3, "a refused save (read-only) = 1 operation", { delta: w.delta });
+    const rd = await cost(() => read(k.key, "/other/secret.txt"));
+    ok(rd.r.status === 403, "read outside the key's folder: refused");
+    ok(rd.delta >= 2 && rd.delta <= 3, "a refused read (scope) = 1 operation", { delta: rd.delta });
     const items = [0, 1, 2, 3, 4].map((i) => ({ op: "mkdir", path: `/reports/b${i}` }));
     const hj = Buffer.from(JSON.stringify({ items })); const hb = Buffer.alloc(4); hb.writeUInt32BE(hj.length);
-    const b = await d(k.key, "batch", {}, { method: "POST", body: Buffer.concat([hb, hj]), raw: true });
+    const b = await cost(() => d(k.key, "batch", {}, { method: "POST", body: Buffer.concat([hb, hj]), raw: true }));
+    ok(b.r.status === 403 && b.delta >= 2 && b.delta <= 3, "a refused batch of 5 changes = 1 operation", { status: b.r.status, delta: b.delta });
     const u3 = (await usage(s)).ops;
-    ok(b.status === 403 && u3 - u2 >= 2 && u3 - u2 <= 3, "a refused batch of 5 changes = 1 operation", { status: b.status, delta: u3 - u2 });
     ok((await read("rssd_" + a.drive + "_" + "A".repeat(43), "/reports/q3.txt")).status === 401, "unknown key: refused");
     const rv = await http("DELETE", `/api/keys/${k.id}`, { key: s });
     ok((await read(k.key, "/reports/q3.txt")).status === 401, "turned-off key: refused", rv.j && rv.j.id);

@@ -13,7 +13,7 @@ function Meter({ label, used, limit, sub, note }: { label: string; used: number;
   const pct = pctOf(used, limit);
   return (
     <section className="card stack" aria-label={label}>
-      <div className="muted small">{label}</div>
+      <div className="label">{label}</div>
       <div className="row wrap" style={{ alignItems: "baseline" }}>
         <span className="stat">{pctText(pct, used)}%</span><span className="muted">used</span>
       </div>

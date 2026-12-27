@@ -4,7 +4,8 @@
 //   node scripts/wrangler-config.mjs <app|mcp> <template> <out> <settings.json>
 // settings.json holds: env, appName, mcpName, bucket, releasesBucket, db, dbId, kvId, appUrl, mcpUrl, customDomains,
 // and for the app optionally driveCap, maxAccounts, newEmailHourly, newEmailPerIpHourly, alertEmail,
-// rateLimitIds [auth, email, auth per network], and for both turnstileSiteKey (else the template's, which only
+// rateLimitIds [auth, email, auth per network], copyBucket (a second R2 bucket for a copy of file contents,
+// docs/operations.md), and for both turnstileSiteKey (else the template's, which only
 // works on the production hostnames).
 // The app keeps the template's entry (src/ops.js), cron trigger and alert thresholds.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -58,6 +59,7 @@ if (kind === "app") {
   if (s.alertEmail) c.vars.ALERT_EMAIL = s.alertEmail;
   if (s.rateLimitIds) c.ratelimits.forEach((r, i) => { r.namespace_id = String(s.rateLimitIds[i]); });
   for (const b of c.r2_buckets) b.bucket_name = b.binding === "RELEASES" && s.releasesBucket ? s.releasesBucket : s.bucket;
+  if (s.copyBucket) c.r2_buckets.push({ binding: "CHUNKS_COPY", bucket_name: s.copyBucket });
   // ENV=production makes the Worker ignore TEST_KEY, which test environments need.
   if (s.env !== "production") { delete c.vars.ENV; c.vars.MANAGED_PAYMENTS = "off"; }
   Object.assign(c.d1_databases[0], { database_name: s.db, database_id: s.dbId });

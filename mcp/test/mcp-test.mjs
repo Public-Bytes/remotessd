@@ -22,16 +22,19 @@ const call = async (name, args) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-ok(JSON.stringify(tools) === JSON.stringify(["clone_repository", "clone_status", "delete", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
-  "restore_version", "safe_write_file", "search", "undelete_file", "whoami", "write_file"]), "tools/list has the 16 tools", tools.join(","));
+ok(JSON.stringify(tools) === JSON.stringify(["add_team_members", "check_access_request", "clone_repository", "clone_status", "delete", "download_link", "empty_deleted", "extract_archive", "list_deleted", "list_files", "list_versions", "make_folder", "move", "read_file", "read_version",
+  "request_access", "restore_version", "safe_write_file", "search", "undelete_file", "upload_link", "whoami", "write_file"]), "tools/list has the 22 tools", tools.join(","));
 const listed = (await client.listTools()).tools;
+ok(listed.every((t) => t.title && ["readOnlyHint", "destructiveHint", "openWorldHint"].every((h) => typeof t.annotations?.[h] === "boolean")),
+  "every tool has a title and explicit readOnlyHint, destructiveHint and openWorldHint (ChatGPT directory review)");
 ok(["list_versions", "read_version", "list_deleted"].every((n) => listed.find((t) => t.name === n).annotations?.readOnlyHint), "history list/read tools are read-only");
 
-// ---- whoami: the drive and what the key allows, and nothing else.
+// ---- whoami: the key's permissions, never an internal drive identifier.
 const me = await call("whoami", {});
-const who = JSON.parse(me.text);
-ok(!me.isError && JSON.stringify(Object.keys(who).sort()) === '["drive","expires","folder","read_only"]' && who.folder === "/" && who.read_only === false,
-  "whoami reports drive, folder, read_only and expires only", me.text);
+const meJson = JSON.parse(me.text);
+ok(JSON.stringify(Object.keys(meJson).sort()) === JSON.stringify(["expires", "folder", "read_only"]) &&
+  typeof meJson.folder === "string" && typeof meJson.read_only === "boolean" &&
+  (meJson.expires === null || typeof meJson.expires === "string"), "whoami reports only folder, read_only and expires");
 ok(listed.find((t) => t.name === "whoami").annotations?.readOnlyHint, "whoami is read-only");
 
 // ---- The person writes notes.md (here through the CLI); an agent reads it over MCP and adds a line.
@@ -113,6 +116,10 @@ ok(/deleted now/.test((await call("list_versions", { path: h })).text), "list_ve
 const ud = await call("undelete_file", { path: h });
 ok(!ud.isError && cli("cat", h) === "one", "undelete_file brings the file back", ud.text);
 ok((await call("undelete_file", { path: `${dir}/never.txt` })).isError, "undelete_file with nothing to bring back fails");
+await call("delete", { path: h });
+const ed = await call("empty_deleted", { path: h });
+ok(!ed.isError && /Permanently removed \d+ saved version/.test(ed.text), "empty_deleted removes a deleted file's history", ed.text);
+ok(!(await call("list_deleted", { path: dir })).text.includes(`\t${h}`) && (await call("undelete_file", { path: h })).isError, "the emptied file can't be brought back");
 
 // ---- Server-side clone (CLONE_REPO, default a one-file repository).
 const repo = process.env.CLONE_REPO || "https://github.com/octocat/Hello-World";

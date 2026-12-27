@@ -1,5 +1,74 @@
 # Release notes
 
+## December 18, 2026: the mount shows the drive's real size
+
+`df` and Finder showed every mounted drive as 4 TB with half of it used, whatever the plan. Mount 0.2.6 shows the plan's storage limit as the size and the drive's stored bytes, including the file history kept for 30 days, as used. It reads them from the new `GET /api/size` call, which any key that can read the drive may use (see docs/api.md), and the size refreshes about once a minute. Until the first answer arrives, or on a server that doesn't have the call yet, the mount shows 1 PiB with nothing used.
+The Mac and Linux desktop apps 0.1.7 bundle mount 0.2.6, so they show the real size too.
+
+## December 8, 2026: unpack an archive on the server
+
+An agent that can only upload one file per call can now put a whole folder on the drive in three calls. Pack
+the folder into one .zip, .tar or .tar.gz, upload it with `upload_link`, and call the new MCP tool
+`extract_archive` (HTTP: `POST /d/<drive>/extract?path=<archive>&to=<folder>`). The drive unpacks it on its own
+servers as a background job, like a server-side clone, and the folder appears all at once. It reads the format
+from the file's contents, refuses entries that would write outside the folder, keeps a key's folder and
+read-only limits, and works on encrypted drives whose key remoteSSD holds. A folder that already has files is
+refused unless `merge=1`, which keeps the files that exist. Limits: an archive up to 2 GB, 64 MB per file and
+500,000 files. See "extract" in docs/api.md.
+
+## December 8, 2026: remotessd cp -r copies folders
+
+`remotessd cp -r ./dir :/dest` uploads a whole folder tree, and `remotessd cp -r :/dir ./local` downloads one (`-R` works too).
+Like `cp -r`, a destination that already exists as a folder receives the tree under the source's name. Files copy four at a
+time, empty files and empty folders are kept, symlinks are copied as symlinks, `-v` prints one line per file, and the command
+ends with a summary and exits 1 if any file failed (CLI 0.2.10).
+
+## December 7, 2026: numbered setup steps on the Connect page
+
+Each tab of the Connect page now lists numbered steps: install, create a key, log in or connect, and a message
+to paste to your agent that says what you set up. A Create key button makes the key in place and fills it into
+every command. The Node.js requirement and the nvm commands for a missing or old Node are in the install step,
+and `install.sh` prints them too.
+
+## December 7, 2026: login ends when you press Enter
+
+`remotessd login` and `remotessd e2ee recover` now stop reading at Enter when you type or paste into a terminal.
+Before, they waited for Ctrl+D (CLI 0.2.9). Piped input, such as `echo KEY | remotessd login`, works as before.
+
+## December 5, 2026: new drives start encrypted
+
+Every new drive is now encrypted from the start, with post-quantum encryption: AES-256 for your files, and
+ML-KEM with X25519 for every key exchange. remoteSSD holds the drive key, so the web app, AI connectors, the
+Python SDK, the mount, download links and search work as before, with nothing to set up. To keep a key on
+your own device as well, with a recovery kit, run `remotessd e2ee init` (CLI 0.2.8) or choose "Get a key"
+on the Encryption page. From there you can turn on end-to-end mode, which removes remoteSSD's copy. Drives
+created before today are unchanged.
+
+## December 5, 2026: fast search on encrypted drives
+
+Encrypted drives whose key remoteSSD holds (the default) now have the same search index as other drives, so
+keyword and regex search answer in under a second instead of reading every file: about 0.8 seconds for
+5,000 files, down from 30 to 54 seconds. Each file's index entry is stored encrypted with the drive key.
+The web app, AI connectors, the Python SDK and CLI 0.2.7 use it. In end-to-end mode the search still runs
+on your device, because the server can't read the files.
+
+## December 5, 2026: encrypted drives
+
+An empty drive can now be encrypted: post-quantum encryption, with AES-256 for your files and ML-KEM with
+X25519 for every key exchange. File names, contents and hashes are stored encrypted. Turn it on from the
+Encryption page in the web app, or with `remotessd e2ee init`, and keep the recovery kit it shows.
+
+- By default remoteSSD holds a copy of the drive key, so the web app, AI connectors (remote MCP), the
+  Python SDK, download links and server git clone keep working, including older CLI and mount versions.
+- End-to-end mode removes that copy, so only your devices can read the files: `remotessd e2ee end-to-end`,
+  or the switch on the Encryption page. In end-to-end mode AI connectors, the Python SDK and download links
+  can't read the drive, and each new device or browser needs your approval. `remotessd e2ee server-copy`
+  turns it off again.
+- Devices are added with `remotessd e2ee link` and `approve`, and removing one re-encrypts the drive with
+  a new key. Details: docs/e2ee.md.
+- CLI 0.2.6, mount 0.2.5 and desktop 0.1.6 encrypt on the device when they hold a key for the drive. The
+  desktop app keeps its key in the system key store.
+
 ## December 3, 2026 — server-side search
 
 All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0.2.5 and Python SDK 0.2.3 add regex and continuation cursors. Content matches include file paths and numbered lines within the key’s folder. [Examples and coverage](https://remotessd.com/docs#server-side-search)
@@ -10,6 +79,42 @@ All plans support keyword and regex search from the web, MCP and HTTP API. CLI 0
   minute (429 `ERATE` with `Retry-After`); other drives behind the same address keep working. Wrong keys
   for many different drives from one network still block the network for a minute.
 - A key with a made-up drive id is refused with 401 and leaves nothing stored on the service.
+
+## Desktop 0.1.5
+
+The desktop app is at 0.1.5 and still bundles mount 0.2.4; the CLI stays at 0.2.5 and the Python SDK at
+0.2.3.
+
+- "Check for updates" now says when a new version is available and downloading, instead of saying
+  nothing until the next start.
+- While an update downloads, the tray menu shows "Downloading update <version>… N%". When it is ready,
+  the menu offers "Restart to install", and a manual check asks whether to restart now or later.
+  Restarting handles pending uploads the same way quitting does.
+- The app keeps a log file at `~/Library/Logs/remoteSSD/main.log` on macOS (one older copy is kept as
+  `main.old.log`). Drive keys and tokens are blanked out of it.
+
+## Mount 0.2.4 and desktop 0.1.4
+
+The mount (`remotessd-mount`, from `install.sh`) is at 0.2.4 and the desktop app, which bundles it, at
+0.1.4; the CLI stays at 0.2.5 and the Python SDK at 0.2.3.
+
+- When the drive is over its monthly limit, rate limited, full or refuses the key for the moment, the
+  mount keeps the files it could not upload and tries again later, instead of setting them aside as
+  refused. The files stay visible in the folder, and a restarted mount tries again at once.
+- The desktop tray says why the mount is paused (monthly limit, drive full, key refused or rate limited)
+  and when it tries next.
+- `remotessd-mount -retry-refused -mount <folder>` sends the files kept in the cache's
+  `.remotessd-conflicts` folder again.
+- The mount lists folders in pages of 10,000 entries, so very large folders load reliably.
+
+## Mount 0.2.3 and desktop 0.1.3
+
+The mount (`remotessd-mount`, from `install.sh`) is at 0.2.3 and the desktop app, which bundles it, at
+0.1.3; the CLI stays at 0.2.5 and the Python SDK at 0.2.3.
+
+- The Mac mount now works when macOS connects from a kernel peer the mount did not list as local; before, the mount could be refused.
+- Finder shows the mount folder's name for the drive.
+- The Mac app icon has no white border.
 
 ## Mount 0.2.2 and desktop 0.1.2
 
@@ -103,7 +208,7 @@ version, writes can be conditional on it, and a WebSocket change feed reports ev
 can list versions, read an old one, restore it or undelete a file. Two saves of one text file that
 change different lines are merged; otherwise the last save wins and the other stays in history.
 
-**Server-side Git clone.** The drive can clone a Git repository on Cloudflare's side. The files and a
+**Server-side Git clone.** The drive can clone a Git repository on the server. The files and a
 real `.git` folder appear at once, and their contents download when something opens them. Clone jobs
 resume where they stopped and keep their memory bounded.
 
@@ -124,3 +229,7 @@ support history and clone.
 **Accounts and billing.** Sign-in by email link, session keys and agent keys that can be limited to one
 folder, made read-only and set to expire. Agents can sign a person up with `join.txt`. Plans meter
 operations by what they cost to serve, and paid plans use Stripe.
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

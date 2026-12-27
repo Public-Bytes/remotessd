@@ -171,9 +171,10 @@ def test_revert_brings_back_a_deleted_file(d, base):
 
 
 def test_big_file(d, base, tmp_path):
-    data = os.urandom(9 * 1024 * 1024 + 12345)  # 3 chunks
+    data = os.urandom(9 * 1024 * 1024 + 12345)
     e = d.write(f"{base}/big.bin", data)
-    assert e.size == len(data) and len(e.raw["chunks"]) == 3
+    # 3 fixed-size chunks on a plain drive; an encrypted drive cuts at content boundaries, so more.
+    assert e.size == len(data) and len(e.raw["chunks"]) >= 3
     assert d.read(f"{base}/big.bin") == data
     assert d.read(f"{base}/big.bin", offset=4 * 1024 * 1024 - 3, length=10) == data[4 * 1024 * 1024 - 3:4 * 1024 * 1024 + 7]
     src = tmp_path / "src.bin"

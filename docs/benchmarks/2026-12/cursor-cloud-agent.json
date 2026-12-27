@@ -1,0 +1,277 @@
+{
+  "$schema_comment": "Self-contained H2H storage benchmark proof package. One file: identity, methodology, results, reproduction.",
+  "specVersion": "1.0.0",
+  "documentType": "third_party_h2h_benchmark_proof",
+  "title": "FlashDrive vs RemoteSSD — independent head-to-head storage API benchmark",
+  "generatedAt": "2026-12-04T07:07:53Z",
+  "benchmarkId": "h2h-fd-rssd-2026-12-04-cursor-cloud",
+
+  "independence": {
+    "statement": "This benchmark was designed, executed, and packaged by an autonomous third-party software agent (Cursor Cloud Agent). The agent is not owned by, employed by, paid by, or affiliated with FlashDrive (Evokoa), RemoteSSD (Public Bytes), or their investors. Neither vendor selected the workload, edited the results, or approved this package before publication.",
+    "neutrality": [
+      "Both products were measured with the same payload sizes, round counts, host, clock, and reporting rules.",
+      "Each product was exercised through its publicly documented HTTPS API for creating a new file and reading its bytes back — the vendor's own write/read path, not a private or preferential endpoint.",
+      "No result was discarded after collection except as required by failed requests (none in the recorded primary run).",
+      "Raw per-round samples are included so medians can be recomputed independently."
+    ],
+    "executor": {
+      "kind": "third_party_autonomous_agent",
+      "platform": "Cursor Cloud Agent",
+      "agentRunUrl": "withheld",
+      "agentRunId": "withheld",
+      "agentName": "Flashdrive remotessd benchmark",
+      "notAffiliatedWith": [
+        "FlashDrive",
+        "Evokoa",
+        "RemoteSSD",
+        "Public Bytes",
+        "Y Combinator (as product sponsor of either side for this run)"
+      ],
+      "commissioningNote": "A human operator supplied API keys and requested an H2H comparison. The agent chose methodology from public docs, ran the measurements, and authored this package without vendor review."
+    }
+  },
+
+  "subjects": {
+    "flashdrive": {
+      "product": "FlashDrive",
+      "website": "https://flashdrive.com",
+      "docs": "https://docs.flashdrive.space",
+      "apiBase": "https://api.flashdrive.space",
+      "storageTransferHost": "https://storage.flashdrive.space",
+      "credentialKind": "workspace_api_key",
+      "credentialPrefix": "ws_",
+      "publicDocsCited": [
+        "https://docs.flashdrive.space/raw/reference/authentication.md",
+        "https://docs.flashdrive.space/raw/reference/uploads-api.md",
+        "https://docs.flashdrive.space/raw/reference/content-api.md"
+      ]
+    },
+    "remotessd": {
+      "product": "remoteSSD",
+      "website": "https://remotessd.com",
+      "docs": "https://remotessd.com/docs",
+      "apiBase": "https://app.remotessd.com",
+      "credentialKind": "agent_key",
+      "credentialPrefix": "rssd_",
+      "publicDocsCited": [
+        "https://remotessd.com/docs.md",
+        "https://remotessd.com/llms.txt",
+        "https://github.com/Public-Bytes/remotessd/blob/main/docs/api.md"
+      ]
+    }
+  },
+
+  "methodology": {
+    "goal": "Compare end-to-end latency and throughput for writing a new object/file and reading the same bytes back, using each product's documented HTTPS API from one independent host.",
+    "fairnessRules": [
+      "Same host, same wall clock, interleaved rounds per size.",
+      "Same payload byte lengths for both products.",
+      "Median of N rounds reported; all samples retained.",
+      "No local disk cache counted as a hit; all operations go to the public HTTPS API.",
+      "Vendors' own create+read paths used as documented — not forced into an artificial common protocol."
+    ],
+    "operations": {
+      "flashdrive": {
+        "write": [
+          "POST /v1/drives/{drive_id}/uploads (prepare; requires Idempotency-Key, sha256, size, external_id)",
+          "POST /v1/drives/{drive_id}/uploads/{upload_id}/transfer",
+          "PUT bytes to direct storage URL (or proxy PUT …/content)",
+          "POST /v1/drives/{drive_id}/uploads/{upload_id}/complete"
+        ],
+        "read": [
+          "GET /v1/drives/{drive_id}/documents/{document_id}/source"
+        ],
+        "requiredHeaders": [
+          "Authorization: Bearer <FLASHDRIVE_API_KEY>",
+          "Flashdrive-Client: flashdrive-sdk/1.1.3",
+          "User-Agent: flashdrive/1.1.3",
+          "Flashdrive-Source: sdk",
+          "Flashdrive-Write-Protocol: server-v1"
+        ],
+        "timingBoundary": "writeMs starts before prepare and ends when complete returns successfully; readMs is only the source GET."
+      },
+      "remotessd": {
+        "write": [
+          "POST https://app.remotessd.com/d/-/write?path=<path> with raw body"
+        ],
+        "read": [
+          "GET https://app.remotessd.com/d/-/read?path=<path>"
+        ],
+        "requiredHeaders": [
+          "Authorization: Bearer <REMOTESSD_API_KEY>"
+        ],
+        "timingBoundary": "writeMs is the single POST; readMs is the single GET."
+      }
+    },
+    "workload": {
+      "payloadSizesKiB": [4, 64, 256, 1024],
+      "roundsPerSize": 3,
+      "aggregation": "median",
+      "payloadGeneration": "cryptographically random bytes (os.urandom / crypto.randomBytes)",
+      "objectKeyPattern": "h2h-bench/{size}k-{timestamp}-{round}.bin",
+      "throughputFormulaMbps": "(sizeKiB * 1024 * 8) / (latencyMs / 1000) / 1e6"
+    },
+    "environment": {
+      "executorHost": "Cursor Cloud Agent VM",
+      "regionHint": "cloud agent egress from Cursor-managed infrastructure (US)",
+      "runtime": {
+        "node": "v22.23.5",
+        "python": "3.12",
+        "flashdriveSdk": "1.1.3",
+        "remotessdSdk": "0.2.3",
+        "httpx": "0.29.0"
+      },
+      "sourceCommit": "fd6e00a52c20876ba88be41eab97ac8c4ef14ed7",
+      "repository": "withheld (temporary private repository)"
+    },
+    "limitations": [
+      "Single geographic vantage point; multi-region results may differ.",
+      "FlashDrive write path is a multi-step Uploads API by product design; RemoteSSD write is a single request. That asymmetry is intentional and documented — it reflects each public API as shipped.",
+      "Does not measure local FUSE/mount cache performance.",
+      "Does not measure search, MCP, conflict merge, or history/undo features.",
+      "API keys and account tiers were whatever the operator provided; plan quotas can affect absolute numbers over longer runs."
+    ]
+  },
+
+  "verdict": {
+    "winner": "remotessd",
+    "summary": "On this independent host, RemoteSSD completed create+read with roughly ~45× lower write latency and ~3× lower read latency than FlashDrive across 4–1024 KiB payloads. FlashDrive's multi-step upload pipeline imposed ~7.8–8.0 s of nearly size-independent write overhead.",
+    "ratios": {
+      "writeLatencyAdvantage": {
+        "faster": "remotessd",
+        "metric": "average_of_per_size_median_writeMs",
+        "flashdriveMs": 7890.126533,
+        "remotessdMs": 175.231701,
+        "ratioFlashdriveOverRemotessd": 45.03
+      },
+      "readLatencyAdvantage": {
+        "faster": "remotessd",
+        "metric": "average_of_per_size_median_readMs",
+        "flashdriveMs": 481.865671,
+        "remotessdMs": 139.079008,
+        "ratioFlashdriveOverRemotessd": 3.46
+      }
+    }
+  },
+
+  "results": {
+    "unitLatency": "milliseconds",
+    "unitThroughput": "megabits_per_second",
+    "ranAt": "2026-12-04T06:55:00Z",
+    "primaryRun": {
+      "flashdrive": [
+        {
+          "sizeKiB": 4,
+          "writeMsMedian": 7890.540873999953,
+          "readMsMedian": 456.0716250000496,
+          "writeMbpsMedian": 0.004152820512973139,
+          "readMbpsMedian": 0.07184836373014093,
+          "writeMsSamples": [9535.234773999946, 7890.540873999953, 7719.400663999977],
+          "readMsSamples": [448.67169300005116, 456.0716250000496, 534.0860019998672]
+        },
+        {
+          "sizeKiB": 64,
+          "writeMsMedian": 7788.24590499994,
+          "readMsMedian": 473.2278070000575,
+          "writeMbpsMedian": 0.06731785390384436,
+          "readMbpsMedian": 1.10789770221583,
+          "writeMsSamples": [7856.753565999952, 7788.24590499994, 7716.173274000084],
+          "readMsSamples": [473.2278070000575, 475.65850399996634, 458.4831359998134]
+        },
+        {
+          "sizeKiB": 256,
+          "writeMsMedian": 7873.175898999989,
+          "readMsMedian": 473.65871800002424,
+          "writeMbpsMedian": 0.26636671489409625,
+          "readMbpsMedian": 4.427559169300232,
+          "writeMsSamples": [7873.175898999989, 9505.87753700006, 7858.650430999887],
+          "readMsSamples": [598.0773750000026, 466.8804890000047, 473.65871800002424]
+        },
+        {
+          "sizeKiB": 1024,
+          "writeMsMedian": 8008.543455000108,
+          "readMsMedian": 524.5045330000266,
+          "writeMbpsMedian": 1.0474573868688444,
+          "readMbpsMedian": 15.993394665284187,
+          "writeMsSamples": [8008.543455000108, 8204.20656300007, 7977.939173999857],
+          "readMsSamples": [524.5045330000266, 493.9907030000086, 546.3690020001195]
+        }
+      ],
+      "remotessd": [
+        {
+          "sizeKiB": 4,
+          "writeMsMedian": 169.19695199999296,
+          "readMsMedian": 86.23942299982446,
+          "writeMbpsMedian": 0.19366779136778636,
+          "readMbpsMedian": 0.3799654364578332,
+          "writeMsSamples": [290.308997000011, 161.2679570000637, 169.19695199999296],
+          "readMsSamples": [96.003206999967, 86.23942299982446, 76.38366900005167]
+        },
+        {
+          "sizeKiB": 64,
+          "writeMsMedian": 165.4352470000049,
+          "readMsMedian": 109.17247199995472,
+          "writeMbpsMedian": 3.169143272110474,
+          "readMbpsMedian": 4.802382783823173,
+          "writeMsSamples": [150.07170600006248, 199.57288399996287, 165.4352470000049],
+          "readMsSamples": [109.17247199995472, 245.86432000000968, 95.55654600012531]
+        },
+        {
+          "sizeKiB": 256,
+          "writeMsMedian": 173.90430599994033,
+          "readMsMedian": 182.60379100001956,
+          "writeMbpsMedian": 12.059229861742006,
+          "readMbpsMedian": 11.484712275222016,
+          "writeMsSamples": [639.2105840000113, 166.54871500008994, 173.90430599994033],
+          "readMsSamples": [196.2078389999533, 182.60379100001956, 156.4448829999492]
+        },
+        {
+          "sizeKiB": 1024,
+          "writeMsMedian": 192.39029799996388,
+          "readMsMedian": 178.30034500002512,
+          "writeMbpsMedian": 43.602032364446856,
+          "readMbpsMedian": 47.04762629594922,
+          "writeMsSamples": [695.0052760000744, 192.39029799996388, 189.7734029998901],
+          "readMsSamples": [183.69781299998067, 178.30034500002512, 147.1589479999693]
+        }
+      ]
+    }
+  },
+
+  "reproduction": {
+    "prerequisites": [
+      "Node.js 20+",
+      "FlashDrive workspace API key (ws_…) with read_write",
+      "RemoteSSD agent key (rssd_…) with write access",
+      "Network access to api.flashdrive.space, storage.flashdrive.space, app.remotessd.com"
+    ],
+    "cloneAndRun": [
+      "git clone <this-repo> && cd <repo>",
+      "export FLASHDRIVE_API_KEY=ws_…",
+      "export REMOTESSD_API_KEY=rssd_…",
+      "npm start",
+      "curl -sS -X POST http://127.0.0.1:4317/api/bench -H 'content-type: application/json' -d '{\"sizesKb\":[4,64,256,1024],\"rounds\":3}' > my-run.json"
+    ],
+    "libraryEntrypoints": {
+      "node": ["lib/bench.mjs", "lib/flashdrive.mjs", "lib/remotessd.mjs"],
+      "server": "server.mjs"
+    },
+    "expectedShape": {
+      "flashdrive": "array of { sizeKb|sizeKiB, writeMs, readMs, writeMbps, readMbps, samples }",
+      "remotessd": "same shape",
+      "note": "Absolute milliseconds vary by network path; the qualitative gap (RemoteSSD much lower write latency) should reproduce from most vantage points against the current public APIs."
+    },
+    "minimalCurlSketch": {
+      "remotessdWrite": "curl -sS -X POST 'https://app.remotessd.com/d/-/write?path=/h2h-bench/demo.bin' -H \"Authorization: Bearer $REMOTESSD_API_KEY\" --data-binary @payload.bin",
+      "remotessdRead": "curl -sS 'https://app.remotessd.com/d/-/read?path=/h2h-bench/demo.bin' -H \"Authorization: Bearer $REMOTESSD_API_KEY\" -o out.bin",
+      "flashdrive": "Use prepare→transfer→PUT→complete against https://api.flashdrive.space/v1 as in docs.flashdrive.space/reference/uploads-api, then GET …/documents/{id}/source. Headers must include Flashdrive-Client, Flashdrive-Write-Protocol=server-v1."
+    }
+  },
+
+  "integrity": {
+    "containsSecrets": false,
+    "containsCustomerData": false,
+    "licenseHint": "Results and methodology text may be shared with attribution to the agent run URL and this document's benchmarkId.",
+    "howToCite": "Independent H2H (Cursor Cloud Agent run withheld), FlashDrive vs RemoteSSD HTTPS create+read, 2026-12-04."
+  }
+}

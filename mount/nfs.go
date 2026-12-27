@@ -612,6 +612,7 @@ type nfsHandler struct {
 	fs   *nfsFS
 	ids  *nfsIDs
 	sess nfsSession
+	gate *mountGate
 	// lookup returns the file id at a path (see nfsFS.walk); a test sets its own.
 	lookup func(p string) (uint64, error)
 }
@@ -621,12 +622,30 @@ type nfsHandler struct {
 // its handles; each new mount makes a new one.
 type nfsSession struct {
 	secret []byte
-	export string // "/" + random hex
+	export string // "/" + random hex + "/" + display name
 	owner  uint32
 }
 
-func newNFSSession(owner uint32) nfsSession {
-	return nfsSession{secret: randToken(32), export: "/" + hex.EncodeToString(randToken(12)), owner: owner}
+// nfsExportName returns the final path component appended to the random NFS export path.
+// macOS Finder displays the basename of the NFS export path as the mounted volume's name, so
+// ending the export path with the mount folder's name (e.g. "remoteSSD") keeps the random secret
+// prefix while showing "remoteSSD" instead of a 24-character hex string in Finder.
+func nfsExportName(mnt string) string {
+	if mnt != "" {
+		base := strings.TrimSpace(filepath.Base(filepath.Clean(mnt)))
+		if base != "" && base != "." && base != ".." && base != "/" && !strings.ContainsAny(base, "/\r\n\x00") {
+			return base
+		}
+	}
+	return "remoteSSD"
+}
+
+func newNFSSession(owner uint32, label string) nfsSession {
+	return nfsSession{
+		secret: randToken(32),
+		export: "/" + hex.EncodeToString(randToken(12)) + "/" + nfsExportName(label),
+		owner:  owner,
+	}
 }
 
 func loadNFSSession(file string, owner uint32) (nfsSession, bool) {
@@ -679,11 +698,17 @@ func (l ownerListener) Accept() (net.Conn, error) {
 		r, _ := c.RemoteAddr().(*net.TCPAddr)
 		me, _ := c.LocalAddr().(*net.TCPAddr)
 		if r != nil && me != nil && r.IP.IsLoopback() {
-			if uid, ok := peerUID(r.Port, me.Port); ok && (uid == l.owner || uid == 0) {
+			scan := peerLookup(r.Port, me.Port)
+			accept, unlisted := peerVerdict(scan, l.owner)
+			if accept {
+				if unlisted {
+					log.Printf("mount-diag: accepted unlisted peer client=%d server=%d (%s)", r.Port, me.Port, scan)
+					return &peerConn{Conn: c, unlisted: true}, nil
+				}
 				return c, nil
-			} else {
-				log.Printf("nfs: refused a connection from port %d (uid %d, known %v)", r.Port, uid, ok)
 			}
+			log.Printf("mount-diag: refused peer client=%d server=%d (%s)", r.Port, me.Port, scan)
+			log.Printf("nfs: refused a connection from port %d (uid %d, known %v)", r.Port, scan.uid, scan.state == peerListed)
 		}
 		c.Close()
 	}
@@ -721,8 +746,8 @@ func (s nfsSession) check(fh []byte) ([]byte, bool) {
 
 const nfsMACLen = 16
 
-func newNFSHandler(x *nfsFS, sess nfsSession) *nfsHandler {
-	return &nfsHandler{fs: x, ids: x.ids, sess: sess, lookup: func(p string) (uint64, error) {
+func newNFSHandler(x *nfsFS, sess nfsSession, gate *mountGate) *nfsHandler {
+	return &nfsHandler{fs: x, ids: x.ids, sess: sess, gate: gate, lookup: func(p string) (uint64, error) {
 		id, a, err := x.walk(p)
 		if id == 1 {
 			return nfsRootID, err
@@ -731,10 +756,18 @@ func newNFSHandler(x *nfsFS, sess nfsSession) *nfsHandler {
 	}}
 }
 
-func (h *nfsHandler) Mount(_ context.Context, _ net.Conn, r nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
+func (h *nfsHandler) Mount(_ context.Context, c net.Conn, r nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
 	if !hmac.Equal(r.Dirpath, []byte(h.sess.export)) {
 		log.Printf("nfs: refused a mount of %q", r.Dirpath)
 		return nfs.MountStatusErrAcces, nil, nil
+	}
+	if isUnlisted(c) {
+		ok, why := h.gate.admit(c)
+		if !ok {
+			log.Printf("mount-diag: refused unlisted mount (%s)", why)
+			return nfs.MountStatusErrAcces, nil, nil
+		}
+		log.Printf("mount-diag: admitted unlisted mount (%s)", why)
 	}
 	return nfs.MountStatusOk, h.fs, []nfs.AuthFlavor{nfs.AuthFlavorUnix}
 }
@@ -776,7 +809,7 @@ func (h *nfsHandler) ToHandle(_ billy.Filesystem, parts []string) []byte {
 func (h *nfsHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
 	stale := &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
 	b, ok := h.sess.check(fh)
-	if !ok || len(fh) != nfsHandleLen || b[0] != 'i' {
+	if !ok || len(fh) != nfsHandleLen || b[0] != 'i' || h.gate.isBurned() {
 		return nil, nil, stale
 	}
 	id := binary.BigEndian.Uint64(b[4:])
@@ -820,7 +853,7 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 	sess, ok := loadNFSSession(sessFile, f.uid)
 	mounted := nfsMounted(mnt)
 	if !mounted || !ok {
-		sess = newNFSSession(f.uid)
+		sess = newNFSSession(f.uid, mnt)
 		if err := sess.save(sessFile); err != nil {
 			ln.Close()
 			return nil, nil, err
@@ -843,7 +876,8 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 		ln.Close()
 		return nil, nil, err
 	}
-	srv := &nfs.Server{Handler: newNFSHandler(x, sess), Authorize: sess.authorize}
+	gate := newMountGate()
+	srv := &nfs.Server{Handler: newNFSHandler(x, sess, gate), Authorize: sess.authorize}
 	done := make(chan struct{})
 	go func() { log.Printf("nfs server: %v", srv.Serve(ownerListener{ln, f.uid})); close(done) }()
 
@@ -860,10 +894,17 @@ func serveNFS(f *FS, mnt, cacheDir, name string, ttl time.Duration) (unmount fun
 		opts := "vers=3,tcp,port=" + strconv.Itoa(port) + ",mountport=" + strconv.Itoa(port) +
 			",noresvport,nodev,nosuid,locallocks,hard,intr,rsize=262144,wsize=1048576,readahead=2,dsize=65536" +
 			",acregmin=" + ac + ",acregmax=" + ac + ",acdirmin=" + ac + ",acdirmax=" + ac
+		gate.begin()
 		out, e := exec.Command("/sbin/mount_nfs", "-o", opts, "127.0.0.1:"+sess.export, mnt).CombinedOutput()
+		gate.end()
 		if e != nil {
 			ln.Close()
 			return nil, nil, fmt.Errorf("mount_nfs: %v: %s", e, strings.TrimSpace(string(out)))
+		}
+		if gate.isBurned() {
+			exec.Command("/sbin/umount", mnt).CombinedOutput()
+			ln.Close()
+			return nil, nil, errors.New("nfs mount aborted: " + raceMsg)
 		}
 	}
 	var stop sync.Once
@@ -949,4 +990,215 @@ func nfsMounted(mnt string) bool {
 		}
 	}
 	return false
+}
+
+// Who is on the other end of a connection to the NFS server (see the comment at the top).
+//
+// The server asks the kernel's table of TCP connections who owns the client end of each connection.
+// On most Macs any user can read the whole table, and the kernel NFS client's socket is listed with
+// uid 0 (pid 0). Some Macs give a program only its own sockets: the table lists the server's side of
+// the connection but not the kernel's client side, so the owner can't be read. Such a connection is
+// accepted as "unlisted", and an unlisted connection gets nothing it could use without a secret:
+//   - every NFS call needs a file handle, and handles carry an HMAC under the session secret;
+//   - the only call that hands out a handle without one, MOUNT, is answered for unlisted
+//     connections only while this program's own mount_nfs is running, and for only one
+//     connection: if a second unlisted connection asks to mount in the same attempt, someone else
+//     raced the kernel (the export path is visible in mount_nfs's arguments), and the whole
+//     session is burned: no handle it issued is honoured again and the mount fails (see mountGate).
+// A connection whose client end is listed with another user's uid is refused as before, and so is
+// one when the table can't be read or doesn't list the server's side either (nothing to trust).
+
+// peerState is what the table says about the client end of a connection.
+type peerState int
+
+const (
+	peerUnknown  peerState = iota // table unreadable, malformed, or not even the server's side listed
+	peerListed                    // the client end is listed; uid is its owner
+	peerUnlisted                  // the server's side is listed, the client end is not
+)
+
+func (s peerState) String() string {
+	switch s {
+	case peerListed:
+		return "listed"
+	case peerUnlisted:
+		return "unlisted"
+	}
+	return "unknown"
+}
+
+// pcbScan is the result of looking one connection up in the table, with counts for mount-diag logs.
+type pcbScan struct {
+	state      peerState
+	uid        uint32
+	bytes      int
+	endpoints  int // TCP endpoint (inpcb) records
+	owners     int // socket (owner) records
+	serverSide int // records of the server's side of this connection
+	badFrame   bool
+	err        error
+}
+
+func (s pcbScan) String() string {
+	if s.err != nil {
+		return fmt.Sprintf("state=%v list_error=%q", s.state, s.err.Error())
+	}
+	return fmt.Sprintf("state=%v bytes=%d endpoint_records=%d owner_records=%d server_side_pairs=%d framing_anomaly=%t",
+		s.state, s.bytes, s.endpoints, s.owners, s.serverSide, s.badFrame)
+}
+
+// Record kinds and offsets of the Darwin net.inet.tcp.pcblist_n format: a struct xinpgen header,
+// then for each connection a struct xinpcb_n followed by its struct xsocket_n (and buffer, stats and
+// tcpcb records), each record starting with its length and kind, aligned to 8 bytes.
+const (
+	xsoSocket  = 0x01
+	xsoInpcb   = 0x10
+	inpFport   = 16 // inp_fport in struct xinpcb_n, network order
+	inpLport   = 18 // inp_lport
+	xsoUIDOff  = 64 // so_uid in struct xsocket_n, which is packed to 4 bytes
+	minInpcbN  = inpLport + 2
+	minSocketN = xsoUIDOff + 4
+)
+
+// scanPCBList looks up the connection from local port lport (the client end) to fport (the server)
+// in a pcblist_n buffer.
+func scanPCBList(b []byte, lport, fport int) pcbScan {
+	s := pcbScan{bytes: len(b)}
+	if len(b) < 4 {
+		s.badFrame = true
+		return s
+	}
+	first := int(binary.LittleEndian.Uint32(b))
+	if first < 8 || first > len(b) {
+		s.badFrame = true
+		return s
+	}
+	match := false
+	for off := first; off+8 <= len(b); {
+		n := int(binary.LittleEndian.Uint32(b[off:]))
+		if n < 8 || off+n > len(b) {
+			s.badFrame = true
+			break
+		}
+		r := b[off : off+n]
+		switch binary.LittleEndian.Uint32(r[4:]) {
+		case xsoInpcb:
+			s.endpoints++
+			match = false
+			if n >= minInpcbN {
+				lp, fp := int(binary.BigEndian.Uint16(r[inpLport:])), int(binary.BigEndian.Uint16(r[inpFport:]))
+				match = lp == lport && fp == fport
+				if lp == fport && fp == lport {
+					s.serverSide++
+				}
+			}
+		case xsoSocket:
+			s.owners++
+			if match && n >= minSocketN {
+				s.state, s.uid = peerListed, binary.LittleEndian.Uint32(r[xsoUIDOff:])
+				return s
+			}
+			match = false
+		}
+		off += (n + 7) &^ 7
+	}
+	if s.serverSide > 0 && !s.badFrame {
+		s.state = peerUnlisted
+	}
+	return s
+}
+
+// peerVerdict decides what to do with a connection from the table's answer: accept it as the owner's
+// or root's, accept it as unlisted (MOUNT gated, see mountGate), or refuse it.
+func peerVerdict(s pcbScan, owner uint32) (accept, unlisted bool) {
+	switch s.state {
+	case peerListed:
+		return s.uid == owner || s.uid == 0, false
+	case peerUnlisted:
+		return true, true
+	}
+	return false, false
+}
+
+// peerConn marks a connection accepted as unlisted.
+type peerConn struct {
+	net.Conn
+	unlisted bool
+}
+
+func isUnlisted(c net.Conn) bool {
+	pc, ok := c.(*peerConn)
+	return ok && pc.unlisted
+}
+
+// mountGate decides MOUNT requests (of the right export path) from unlisted connections. It is open
+// only while this program's own mount_nfs runs. The first such request is held for a moment before
+// it is answered; if a request from another connection arrives in the same attempt, held or later,
+// the session is burned: every handle of this session is refused from then on and the mount fails,
+// so a program that raced the kernel for the export path gets nothing it can use (the next attempt
+// is a new process with a new secret and export path). Repeats on the first connection are the
+// same client and are answered.
+type mountGate struct {
+	mu     sync.Mutex
+	open   bool
+	first  net.Conn
+	burned bool
+	hold   time.Duration
+}
+
+func newMountGate() *mountGate { return &mountGate{hold: 500 * time.Millisecond} }
+
+func (g *mountGate) begin() {
+	g.mu.Lock()
+	g.open, g.first = true, nil
+	g.mu.Unlock()
+}
+
+func (g *mountGate) end() {
+	g.mu.Lock()
+	g.open = false
+	g.mu.Unlock()
+}
+
+// isBurned reports whether the session must no longer be honoured. A nil gate is never burned.
+func (g *mountGate) isBurned() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.burned
+}
+
+const raceMsg = "a second unlisted connection asked to mount in one attempt: session burned"
+
+// admit answers whether to grant a MOUNT from unlisted connection c, and why (for the log). A nil
+// gate grants nothing.
+func (g *mountGate) admit(c net.Conn) (bool, string) {
+	if g == nil {
+		return false, "no mount gate"
+	}
+	g.mu.Lock()
+	switch {
+	case g.burned:
+		g.mu.Unlock()
+		return false, "session burned"
+	case !g.open:
+		g.mu.Unlock()
+		return false, "no mount_nfs of ours is running"
+	case g.first == nil:
+		g.first = c
+	case g.first != c:
+		g.burned = true
+		g.mu.Unlock()
+		return false, raceMsg
+	}
+	g.mu.Unlock()
+	time.Sleep(g.hold)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.burned {
+		return false, raceMsg
+	}
+	return true, "first unlisted mount request of this attempt"
 }

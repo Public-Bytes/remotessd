@@ -71,7 +71,7 @@ const post = (path, body, { ip = "198.51.100.1", headers = {} } = {}) => new Req
 const call = async (req, env = baseEnv) => { const r = await worker.fetch(req, env, ctx); let j = {}; try { j = await r.clone().json(); } catch {} return { status: r.status, j, h: r.headers }; };
 const signin = (email, captcha, opts, env) => call(post("/api/auth/request", { email, captcha }, opts), env);
 const join = (email, opts, env) => call(post("/api/join", { email, agent: "Test agent" }, opts), env);
-const reset = () => sql.exec("DELETE FROM links; DELETE FROM joins;");
+const reset = () => sql.exec("DELETE FROM links; DELETE FROM joins; DELETE FROM signup_counts;");
 const now = Date.now();
 sql.prepare("INSERT INTO accounts(id,email,drive,plan,seats,created) VALUES(?,?,?,'free',1,?)").run("a1", "old@example.com", "d".repeat(20), now);
 
@@ -158,7 +158,7 @@ reset();
   r = await signin("b2@example.com", "pass", { ip: "192.0.2.11" }, env);
   okq(r.status === 200, "second new address within the budget");
   r = await signin("b3@example.com", "pass", { ip: "192.0.2.12" }, env);
-  okq(r.status === 429 && /sign-ups are busy/.test(r.j.error) && /minutes/.test(r.j.error) && r.h.get("retry-after"),
+  okq(r.status === 429 && /sign-ups are busy/.test(r.j.error) && /minute|hour/.test(r.j.error) && r.h.get("retry-after"),
     `budget spent: 429 with the wait (${r.j.error})`);
   r = await signin("old@example.com", undefined, { ip: "192.0.2.13" }, env);
   okq(r.status === 200, "budget spent: existing account still signs in");

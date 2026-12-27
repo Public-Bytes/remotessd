@@ -92,3 +92,27 @@ func checkInsert(t *testing.T, b []byte, mid int, rnd bool) {
 		t.Fatalf("too much to upload: %d", newBytes)
 	}
 }
+
+// Writes "offset,length,sha256" lines for the file CDC_SAMPLE to CDC_DUMP. scripts/test-cdc-cross-client.mjs
+// compares them with what the CLI, the Python SDK, the web app and the Worker cut from the same file.
+func TestDumpChunks(t *testing.T) {
+	f, out := os.Getenv("CDC_SAMPLE"), os.Getenv("CDC_DUMP")
+	if f == "" || out == "" {
+		t.Skip("set CDC_SAMPLE and CDC_DUMP")
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := cdcSplit(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	for _, p := range ps {
+		sb.WriteString(itoa(p.Off) + "," + itoa(p.Len) + "," + p.Hash + "\n")
+	}
+	if err := os.WriteFile(out, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

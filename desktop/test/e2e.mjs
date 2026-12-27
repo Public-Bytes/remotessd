@@ -124,7 +124,7 @@ try {
   check("window is sandboxed with context isolation and no node", prefs.sandbox === true && prefs.contextIsolation === true && !prefs.nodeIntegration, JSON.stringify(prefs));
   const page = await win.evaluate(() => ({ ua: navigator.userAgent, shell: Object.keys(window.remoteSSDShell || {}), req: typeof require, proc: typeof process, url: location.origin }));
   check("user agent carries remoteSSD-Desktop", /remoteSSD-Desktop\/\d/.test(page.ua), page.ua.match(/remoteSSD-Desktop\/\S+/)?.[0]);
-  check("preload exposes only openExternal", JSON.stringify(page.shell) === '["openExternal"]' && page.req === "undefined" && page.proc === "undefined", JSON.stringify(page));
+  check("preload exposes only openExternal and the device key calls", JSON.stringify(page.shell.sort()) === '["e2eeReady","e2eeSeed","openExternal"]' && page.req === "undefined" && page.proc === "undefined", JSON.stringify(page));
   check("window shows the configured origin", page.url === APP, page.url);
   // A link to another origin must not open in the window.
   await win.evaluate(() => { location.href = "https://example.com/"; }).catch(() => {});

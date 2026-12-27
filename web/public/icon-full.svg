@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Cloud drive app icon, full bleed</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#41465E"/>
+      <stop offset="0.55" stop-color="#1E2133"/>
+      <stop offset="1" stop-color="#0B0D16"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4E0FF"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE08A"/>
+      <stop offset="1" stop-color="#F2A93B"/>
+    </linearGradient>
+    <filter id="glyphShadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+    <mask id="speed" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <rect x="200" y="458" width="220" height="24" rx="12" fill="#000"/>
+      <rect x="200" y="518" width="175" height="24" rx="12" fill="#000"/>
+      <rect x="535" y="632" width="22" height="60" rx="11" fill="#000"/>
+    </mask>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#tile)"/>
+  <rect width="1024" height="1024" fill="url(#sheen)"/>
+
+  <g filter="url(#glyphShadow)">
+    <g mask="url(#speed)">
+      <path fill="url(#glyph)" transform="translate(512 512) scale(10) translate(-128.215 -33.967)"
+        d="M110 49 H144 A9 9 0 0 0 145 31 A13 13 0 0 0 120 27 A12 12 0 0 0 110 49 Z"/>
+    </g>
+    <g fill="url(#gold)">
+      <rect x="365.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="399.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="433.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="467.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="501.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="569.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="603.5" y="616" width="21" height="46" rx="6"/>
+      <rect x="637.5" y="616" width="21" height="46" rx="6"/>
+    </g>
+  </g>
+</svg>

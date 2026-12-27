@@ -66,9 +66,10 @@ class Mount {
     this.resourcesPath = resourcesPath; this.log = log;
     this.child = null; this.exit = null; this.cfg = null;
   }
-  configure({ origin, key, drive, dir }) {
+  // e2ee: the key file text for an end-to-end encrypted drive, passed to the mount on stdin (never on disk).
+  configure({ origin, key, drive, dir, e2ee = null }) {
     const cache = path.join(cacheBase(), `mount-${drive}`);
-    this.cfg = { origin, key, drive, dir, cache, logFile: path.join(cacheBase(), `mount-${drive}.log`) };
+    this.cfg = { origin, key, drive, dir, cache, e2ee, logFile: path.join(cacheBase(), `mount-${drive}.log`) };
   }
   get mounted() { return !!this.cfg && isMounted(this.cfg.dir); }
   get ours() { return !!this.child; }
@@ -90,7 +91,10 @@ class Mount {
     const out = fs.openSync(c.logFile, "a", 0o600);
     this.logStart = fs.fstatSync(out).size;
     const args = ["-drive", c.drive, "-mount", c.dir, "-cache", c.cache];
-    const child = spawn(bin, args, { env: { ...process.env, DRIVE_URL: c.origin, DRIVE_KEY: c.key }, stdio: ["ignore", out, out] });
+    const env = { ...process.env, DRIVE_URL: c.origin, DRIVE_KEY: c.key };
+    if (c.e2ee) env.DRIVE_E2EE_KEY_FILE = "-";
+    const child = spawn(bin, args, { env, stdio: [c.e2ee ? "pipe" : "ignore", out, out] });
+    if (c.e2ee) child.stdin.end(c.e2ee);
     fs.closeSync(out);
     this.child = child; this.exit = null;
     child.on("exit", (code, sig) => {
