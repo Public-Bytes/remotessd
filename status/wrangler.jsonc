@@ -10,8 +10,8 @@
   "routes": [{ "pattern": "status.remotessd.com", "custom_domain": true }],
   "observability": { "enabled": true },
   "vars": {
-    // Deployments to probe; each must answer GET /__health with {"ok":true}.
-    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com\"}]",
+    // Deployments to probe; each must answer GET /__health with {"ok":true}, or 2xx on its "path".
+    "TARGETS": "[{\"name\":\"App, API and drives\",\"url\":\"https://app.remotessd.com\",\"about\":\"Web app, sign-in, MCP server, file reads and writes\"}]",
     // Incidents shown on the page, newest first. Edit and redeploy to post one.
     "INCIDENTS": "[]",
     "CACHE_SECONDS": "60"

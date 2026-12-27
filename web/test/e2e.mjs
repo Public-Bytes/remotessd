@@ -47,7 +47,7 @@ const seatsFocused = () => document.activeElement?.closest("label")?.textContent
 
 async function run(combo) {
   const { name, width, height, scheme, mobileShell } = combo;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME, args: ["--no-sandbox"] } : {});
   const ctx = await browser.newContext({
     viewport: { width, height }, colorScheme: scheme, acceptDownloads: true, deviceScaleFactor: width < 500 ? 2 : 1,
     hasTouch: width < 500, isMobile: width < 500,
@@ -85,17 +85,17 @@ async function run(combo) {
   const email = `webapp-${name}-${Date.now().toString(36)}@example.com`;
 
   // ---- sign in: email -> check inbox -> link lands signed in
-  let testLink = null, captcha = null, failNext = null;
+  let testCode = null, captcha = null, failNext = null;
   await page.route("**/api/auth/request", async (route) => {
     captcha = (route.request().postDataJSON() || {}).captcha || null;
     if (failNext) { const f = failNext; failNext = null; return route.fulfill(f); }
     const r = await route.fetch({ headers: { ...route.request().headers(), "x-test-key": TEST_KEY } });
-    const body = await r.json(); testLink = body.testLink;
-    await route.fulfill({ response: r, json: body.ok ? { ok: body.ok, expiresIn: body.expiresIn } : body });
+    const body = await r.json(); testCode = body.testCode;
+    await route.fulfill({ response: r, json: body.ok ? { ok: body.ok, expiresIn: body.expiresIn, challenge: body.challenge } : body });
   });
   const cfg = await (await fetch(APP + "/api/config")).json();
   await page.goto(APP + "/");
-  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  await page.getByLabel("Email").waitFor();
   const dark = await page.evaluate(() => document.documentElement.dataset.theme);
   check(t("theme follows system"), dark === (scheme === "dark" ? "dark" : "light"), dark);
   if (cfg.turnstileSiteKey) {
@@ -116,8 +116,9 @@ async function run(combo) {
   check(t("check-your-inbox screen"), true);
   if (cfg.turnstileSiteKey) check(t("sign-in request carries the Turnstile token"), typeof captcha === "string" && captcha.length > 10, String(captcha).slice(0, 24));
   await shot("02-check-inbox");
-  check(t("dev-mode sign-in link returned"), !!testLink && testLink.startsWith(APP + "/signin?token="));
-  await page.goto(testLink);
+  check(t("six-digit code issued"), /^[0-9]{6}$/.test(testCode));
+  await page.getByLabel("Sign-in code").fill(testCode);
+  // Six digits submit by themselves.
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   check(t("link lands signed in on Files"), new URL(page.url()).pathname === "/files");
   await page.getByTestId("get-started").waitFor();
@@ -144,7 +145,7 @@ async function run(combo) {
     await page.route("**/api/account/delete-link", async (route) => {
       const r = await route.fetch({ headers: { ...route.request().headers(), "x-test-key": TEST_KEY } });
       const body = await r.json(); delLink = body.testLink;
-      await route.fulfill({ response: r, json: { ok: body.ok, expiresIn: body.expiresIn } });
+      await route.fulfill({ response: r, json: { ok: body.ok, expiresIn: body.expiresIn, challenge: body.challenge } });
     });
     await nav("Account");
     await page.getByRole("button", { name: "Delete account…" }).scrollIntoViewIfNeeded();
@@ -263,13 +264,23 @@ async function run(combo) {
     await ctx.request.post(`${APP}/d/-/rm?path=${F}`, { headers: H });
     await ctx.request.post(`${APP}/d/-/rmdir?path=/history`, { headers: H });
     await row("/history").waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Recently deleted" }).click();
+    const gone = page.locator(`.modal [data-deleted="${F}"]`);
+    await gone.waitFor();
+    await gone.getByRole("button", { name: "Delete forever" }).click(); // the first click asks, the second deletes
+    await gone.getByRole("button", { name: "Confirm delete forever" }).click();
+    await gone.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "Recently deleted" }).click();
+    check(t("recently deleted: delete forever removes the file's history"), await page.locator(".modal").getByText("Nothing deleted here lately.").isVisible());
+    await page.getByRole("button", { name: "Close" }).click();
     if (ONLY === "versions") {
       check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
       await browser.close(); return;
     }
   }
 
-  // ---- upload: small text, an image, and a 9 MB file that goes up in 4 MB parts
+  // ---- upload: small text, an image, and a 9 MB file that goes up as content-defined chunks
   await page.getByTestId("file-input").setInputFiles([
     { name: "hello.txt", mimeType: "text/plain", buffer: Buffer.from(HELLO) },
     { name: "picture.png", mimeType: "image/png", buffer: PNG },
@@ -482,28 +493,28 @@ async function run(combo) {
   await nav("Account");
   await shot("14-account");
   await page.getByRole("button", { name: "Sign out" }).click();
-  await page.getByRole("heading", { name: /Sign in/ }).waitFor();
+  await page.getByLabel("Email").waitFor();
   const after = await ctx.request.get(`${APP}/api/me`, { headers: { authorization: "Bearer " + token } });
   check(t("sign out ends the session"), after.status() === 401);
 
   // ---- sign in again from the website's ?plan=team link; the emailed link opens in a new tab and lands on
   // Billing with that plan picked. Then delete the account.
-  testLink = null;
+  testCode = null;
   await page.goto(APP + "/?plan=team");
   check(t("?plan is taken off the address"), !new URL(page.url()).search.includes("plan="));
   await page.getByLabel("Email").fill(email);
   await page.getByRole("button", { name: /Email me/ }).click();
   await page.getByTestId("check-inbox").waitFor();
-  const tab = await ctx.newPage();
-  await tab.goto(testLink);
-  await tab.getByRole("heading", { level: 1, name: "Billing" }).waitFor({ timeout: 15000 }).catch(() => {});
-  check(t("?plan=team survives the email link (new tab) and lands on Billing"), new URL(tab.url()).pathname === "/billing", tab.url());
+  await page.getByLabel("Sign-in code").fill(testCode);
+  // Six digits submit by themselves.
+  await page.getByRole("heading", { level: 1, name: "Billing" }).waitFor({ timeout: 15000 }).catch(() => {});
+  check(t("?plan=team survives the email code and lands on Billing"), new URL(page.url()).pathname === "/billing", page.url());
   if (billingOn) {
-    const focused = await pollPage(tab, seatsFocused);
+    const focused = await pollPage(page, seatsFocused);
     check(t("…with the Team seats field focused"), focused);
   }
-  await tab.screenshot({ path: `${SHOTS}/${name}-15-signin-plan-team.png` });
-  await tab.close();
+  await page.screenshot({ path: `${SHOTS}/${name}-15-signin-plan-team.png` });
+
   await page.goto(APP + "/files");
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   await deleteFlow();

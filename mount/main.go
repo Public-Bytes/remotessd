@@ -205,6 +205,11 @@ type API struct {
 	// Uploads a program is waiting for (a lock file's content). While there are any, background
 	// uploads start no new transfers, so the waiting one gets the upload link (see holdBulk).
 	urgent atomic.Int32
+	// Set for an end-to-end encrypted drive: requests and answers are translated (e2ee_api.go). Swapped for
+	// the new key when a re-key finishes; keyFile is kept to open the new envelope.
+	crypt   atomic.Pointer[driveCrypt]
+	keyFile []byte
+	reload  sync.Mutex
 }
 
 // chunkPrefix is the start of the drive's chunk keys: its own name. A key for one drive may name it "-"
@@ -242,13 +247,26 @@ func (a *API) holdBulk() {
 type apiErr struct {
 	status  int
 	errno   string
-	missing []string // chunk keys the drive lacks (EMISSING)
+	missing []string      // chunk keys the drive lacks (EMISSING)
+	retry   time.Duration // how long the drive asked us to wait (Retry-After, or retry_after in the body)
 }
 
 func (e *apiErr) Error() string { return fmt.Sprintf("drive: %d %s", e.status, e.errno) }
 
 var errnos = map[string]syscall.Errno{"ENOENT": syscall.ENOENT, "EEXIST": syscall.EEXIST, "ENOTEMPTY": syscall.ENOTEMPTY,
 	"EISDIR": syscall.EISDIR, "ENOTDIR": syscall.ENOTDIR, "EINVAL": syscall.EINVAL, "ECONFLICT": syscall.EBUSY, "EQUOTA": syscall.EDQUOT}
+
+// retryAfter reads the wait the drive asked for: the Retry-After header in seconds, else the body's
+// retry_after.
+func retryAfter(h http.Header, body *float64) time.Duration {
+	if n, err := strconv.ParseFloat(h.Get("Retry-After"), 64); err == nil && n > 0 {
+		return time.Duration(n * float64(time.Second))
+	}
+	if body != nil && *body > 0 {
+		return time.Duration(*body * float64(time.Second))
+	}
+	return 0
+}
 
 // netErr reports a failure to reach the drive (as opposed to an answer from it).
 func netErr(err error) bool {
@@ -280,6 +298,15 @@ func (a *API) call(method, op string, q url.Values, body []byte) ([]byte, http.H
 // callOn sends one request, on the bulk connections when bulk is set (big transfers, so that small
 // requests don't wait behind their bytes in one connection's send buffer).
 func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([]byte, http.Header, error) {
+	var post respFn
+	q0, body0 := q, body
+	cr := a.crypt.Load()
+	if cr != nil {
+		var err error
+		if q, body, post, err = cr.request(a.chunkPrefix, method, op, q, body); err != nil {
+			return nil, nil, err
+		}
+	}
 	a.sem <- struct{}{}
 	defer func() { <-a.sem }()
 	u := fmt.Sprintf("%s/d/%s/%s?%s", a.base, a.drive, op, q.Encode())
@@ -313,6 +340,9 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		if gz {
 			req.Header.Set("x-gz", "1")
 		}
+		if cr != nil {
+			req.Header.Set("x-e2ee", strconv.Itoa(cr.epoch))
+		}
 		t0 := time.Now()
 		hc := a.hc
 		if bulk && a.bulk != nil {
@@ -335,7 +365,7 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		a.cnt.misc("bytesDown", int64(len(b)))
 		a.cnt.misc("bytesUp", int64(len(body)))
 		if res.StatusCode >= 500 {
-			lastErr = &apiErr{status: res.StatusCode, errno: "EIO"}
+			lastErr = &apiErr{status: res.StatusCode, errno: "EIO", retry: retryAfter(res.Header, nil)}
 			log.Printf("%s %s: %d %s", op, q.Get("path"), res.StatusCode, string(b[:min(len(b), 200)]))
 			if res.StatusCode == 503 && bytes.Contains(b, []byte(`"EBUSY"`)) && busy < 5 {
 				// The drive turned the request away without running it: safe to send again, even a
@@ -349,18 +379,59 @@ func (a *API) callOn(bulk bool, method, op string, q url.Values, body []byte) ([
 		}
 		if res.StatusCode != 200 {
 			var m struct {
-				Errno string `json:"errno"`
+				Errno      string  `json:"errno"`
+				RetryAfter float64 `json:"retry_after"`
 			}
 			json.Unmarshal(b, &m)
 			if res.StatusCode == 429 {
 				log.Printf("drive refused request (429): cap reached")
 			}
-			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno}
+			// The drive key changed (a re-key finished): open the new envelope and send the request again.
+			if cr != nil && res.StatusCode == 409 && m.Errno == "EE2EEKEY" && a.reloadE2EE(cr) == nil {
+				<-a.sem
+				defer func() { a.sem <- struct{}{} }()
+				return a.callOn(bulk, method, op, q0, body0)
+			}
+			return b, res.Header, &apiErr{status: res.StatusCode, errno: m.Errno, retry: retryAfter(res.Header, &m.RetryAfter)}
+		}
+		if post != nil {
+			if b, err = post(b, res.Header); err != nil {
+				log.Printf("%s: %v", op, err)
+				return nil, nil, &apiErr{status: 200, errno: "EIO"}
+			}
 		}
 		return b, res.Header, nil
 	}
 	log.Printf("%s %s failed: %v", op, q.Get("path"), lastErr)
 	return nil, nil, lastErr
+}
+
+// listPage is the most entries one list request asks for (the drive's own maximum), so a long folder
+// comes in several answers of bounded size. A drive that doesn't page ignores limit and sends no next.
+const listPage = 10000
+
+// listDir fetches a folder's entries, with the bytes of its small files, following the drive's pages.
+func (a *API) listDir(dir string) ([]*Meta, error) {
+	q := url.Values{"path": {dir}, "data": {"1"}, "limit": {strconv.Itoa(listPage)}}
+	var all []*Meta
+	for {
+		b, _, err := a.call("GET", "list", q, nil)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Entries []*Meta `json:"entries"`
+			Next    string  `json:"next"`
+		}
+		if err := json.Unmarshal(b, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Entries...)
+		if res.Next == "" {
+			return all, nil
+		}
+		q.Set("cursor", res.Next)
+	}
 }
 
 func (a *API) meta(method, op string, q url.Values, body []byte) (*Meta, error) {
@@ -529,7 +600,7 @@ func (b *Batcher) send(items []*bItem, extra bool) {
 		if err == nil {
 			x := r.Results[i]
 			if x.Status != 200 {
-				res.err = &apiErr{x.Status, x.Errno, x.Missing}
+				res.err = &apiErr{status: x.Status, errno: x.Errno, missing: x.Missing}
 			} else {
 				m := x.Meta
 				res.m = &m
@@ -739,6 +810,7 @@ type FS struct {
 	cnt   *Counters
 	cache *DiskCache
 	stage string
+	usage usageCache
 	uid   uint32
 	gid   uint32
 	root  *node
@@ -847,17 +919,11 @@ func (f *FS) listing(dir string) (map[string]*Meta, syscall.Errno) {
 func (f *FS) loadDir(dir string, d *dirState) (map[string]*Meta, syscall.Errno) {
 	live := f.live.Load()
 	since := f.j.mark()
-	b, _, err := f.api.call("GET", "list", url.Values{"path": {dir}, "data": {"1"}}, nil)
+	list, err := f.api.listDir(dir)
 	f.cnt.misc("listFetch", 1)
-	var res struct {
-		Entries []*Meta `json:"entries"`
-	}
-	if err == nil {
-		err = json.Unmarshal(b, &res)
-	}
 	ents := map[string]*Meta{}
 	if err == nil {
-		for _, m := range res.Entries {
+		for _, m := range list {
 			if m.Kind == "f" && m.Data != nil {
 				f.cache.put(contentName(m, 0), m.Data)
 				m.Data = nil
@@ -1137,6 +1203,9 @@ func (f *FS) watchOnce() error {
 	wsu := strings.Replace(f.api.base, "http", "ws", 1) + "/d/" + f.api.drive + "/watch?batch=1"
 	f.cnt.net("watch")
 	wh := http.Header{"x-client": {f.api.cid}}
+	if cr := f.api.crypt.Load(); cr != nil {
+		wh.Set("x-e2ee", strconv.Itoa(cr.epoch)) // this mount decrypts: it gets the events as stored
+	}
 	setAuth(wh, f.api.key)
 	c, _, err := websocket.Dial(ctx, wsu, &websocket.DialOptions{HTTPHeader: wh})
 	if err != nil {
@@ -1205,6 +1274,14 @@ func (f *FS) watchOnce() error {
 			evs = []event{ev}
 		}
 		for _, ev := range evs {
+			if c := f.api.crypt.Load(); c != nil {
+				if ev.Type == "rekey" {
+					go f.api.reloadE2EE(c)
+				}
+				if !c.decEvent(&ev) {
+					continue
+				}
+			}
 			f.cnt.misc("feedEvents", 1)
 			if ev.C == f.api.cid {
 				continue // our own change, already applied
@@ -2690,9 +2767,86 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	return b, 0
 }
 
+// usageCache holds the drive's storage numbers for Statfs, which must never wait on the network. A
+// refresh runs in the background, at most one at a time and at most once per usageTTL, because each
+// usage call counts as one operation against the monthly limit.
+type usageCache struct {
+	mu           sync.Mutex
+	used, limit  uint64
+	have, denied bool
+	busy         bool
+	next         time.Time
+}
+
+const usageTTL = time.Minute
+
+// get returns the last known numbers and starts a refresh when they are old. A key that is refused
+// (an older Worker answers 403 or 404) is not asked again.
+func (c *usageCache) get(fetch func() (used, limit uint64, err error)) (used, limit uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.busy && !c.denied && !time.Now().Before(c.next) {
+		c.busy = true
+		go func() {
+			u, l, err := fetch()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.busy, c.next = false, time.Now().Add(usageTTL)
+			var ae *apiErr
+			if errors.As(err, &ae) && (ae.status == 403 || ae.status == 404) {
+				c.denied = true
+			} else if err == nil {
+				c.used, c.limit, c.have = u, l, true
+			}
+		}()
+	}
+	return c.used, c.limit, c.have
+}
+
+// fetchUsage reads the drive's stored bytes and its plan's storage limit (GET /api/size, which any key
+// that can read the drive may call). An older Worker answers 404 or 403, which the cache treats as unknown.
+func (a *API) fetchUsage() (used, limit uint64, err error) {
+	req, err := http.NewRequest("GET", a.base+"/api/size", nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	setAuth(req.Header, a.key)
+	res, err := a.hc.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return 0, 0, &apiErr{status: res.StatusCode}
+	}
+	var u struct {
+		StorageBytes float64 `json:"storageBytes"`
+		StorageLimit float64 `json:"storageLimit"`
+	}
+	if err = json.NewDecoder(res.Body).Decode(&u); err != nil {
+		return 0, 0, err
+	}
+	return uint64(u.StorageBytes), uint64(u.StorageLimit), nil
+}
+
+// statfsBlocks converts the drive's bytes to 4096-byte blocks. Before the numbers are known, or when
+// the key may not read them, the size is not known, so the drive reports 1 PiB with nothing used: a
+// size too big to be mistaken for a plan limit, which keeps programs that check for free space working.
+func statfsBlocks(used, limit uint64, ok bool) (total, free uint64) {
+	if !ok || limit == 0 {
+		return 1 << 38, 1 << 38
+	}
+	if used > limit {
+		used = limit
+	}
+	return limit / 4096, (limit - used) / 4096
+}
+
 func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	out.Bsize, out.Frsize = 4096, 4096
-	out.Blocks, out.Bfree, out.Bavail = 1<<30, 1<<29, 1<<29
+	used, limit, ok := n.f.usage.get(n.f.api.fetchUsage)
+	out.Blocks, out.Bfree = statfsBlocks(used, limit, ok)
+	out.Bavail = out.Bfree
 	out.Files, out.Ffree = 1<<30, 1<<29
 	out.NameLen = 255
 	return 0
@@ -3026,7 +3180,11 @@ func (f *FS) endUrgent() {
 // for it), each chunk waits while an urgent upload runs.
 func (f *FS) uploadChunked(p string, hdr map[string]any, r io.ReaderAt, size int64, urgent bool) (*Meta, error) {
 	t0 := time.Now()
-	pieces, err := cdcSplit(r, size)
+	g := &gear
+	if c := f.api.crypt.Load(); c != nil {
+		g = &c.gear
+	}
+	pieces, err := cdcSplitG(r, size, g)
 	if err != nil {
 		return nil, err
 	}
@@ -3339,6 +3497,7 @@ func main() {
 	drainWait := flag.Duration("drain-timeout", 2*time.Minute, "on unmount, how long to wait for pending uploads")
 	status := flag.Bool("status", false, "print the status of the mount using -cache, and exit")
 	syncNow := flag.Bool("sync", false, "wait (up to -drain-timeout) until the mount using -cache has uploaded everything, and exit")
+	retryKept := flag.Bool("retry-refused", false, "save the files kept in <cache>/.remotessd-conflicts again by writing them back under -mount (the mount must be running), and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	nfsMode := flag.Bool("nfs", runtime.GOOS == "darwin", "serve the drive over NFS on 127.0.0.1 and mount it with the system NFS client (the macOS route)")
 	flag.Parse()
@@ -3354,6 +3513,17 @@ func main() {
 	}
 	if *status || *syncNow {
 		os.Exit(statusCmd(*cacheDir, *syncNow, *drainWait))
+	}
+	if *retryKept {
+		if *mnt == "" {
+			log.Fatal("-retry-refused needs -mount")
+		}
+		sent, failed := retryRefused(*cacheDir, *mnt)
+		fmt.Printf("sent %d kept files again, %d could not be sent\n", sent, failed)
+		if failed > 0 {
+			os.Exit(1)
+		}
+		return
 	}
 	base, key := os.Getenv("DRIVE_URL"), os.Getenv("DRIVE_KEY")
 	if *mnt == "" || base == "" || key == "" {
@@ -3374,6 +3544,26 @@ func main() {
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}}
 	api := &API{base: strings.TrimRight(base, "/"), key: key, drive: *drive, cid: randHex(8),
 		hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}, sem: make(chan struct{}, 64), cnt: cnt}
+	// An end-to-end encrypted drive needs this device's key file; a plain drive must not get one.
+	var keyFile []byte
+	// "-": the key file comes on stdin (the desktop app passes it from the system keychain that way).
+	if kf := os.Getenv("DRIVE_E2EE_KEY_FILE"); kf != "" {
+		var err error
+		if kf == "-" {
+			keyFile, err = io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		} else {
+			keyFile, err = os.ReadFile(kf)
+		}
+		if err != nil {
+			log.Fatalf("e2ee key file: %v", err)
+		}
+	}
+	if err := api.loadE2EE(keyFile); err != nil {
+		log.Fatal(err)
+	}
+	if api.crypt.Load() != nil {
+		log.Printf("encrypted drive: names and contents are encrypted on this device")
+	}
 	// One mount per cache directory: a second client would wipe the first one's staging files and
 	// keep its own idea of the cache size. The lock is released by the kernel when the process dies.
 	os.MkdirAll(*cacheDir, 0o700)

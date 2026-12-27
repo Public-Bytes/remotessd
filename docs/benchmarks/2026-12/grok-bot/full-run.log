@@ -1,0 +1,59 @@
+22:30:39 folders created ['RSSD', 'FD']
+22:30:55 ping done
+22:31:05 write_4k -2
+22:31:16 write_4k -1
+22:31:26 write_4k 0
+22:31:35 write_4k 1
+22:31:45 write_4k 2
+22:31:54 write_4k 3
+22:32:03 write_4k 4
+22:32:13 write_4k 5
+22:32:24 write_4k 6
+22:32:33 write_4k 7
+22:32:43 write_4k 8
+22:32:52 write_4k 9
+22:33:02 write_4k 10
+22:33:12 write_4k 11
+22:33:21 write_4k 12
+22:33:31 write_4k 13
+22:33:41 write_4k 14
+22:33:50 write_4k 15
+22:33:59 write_4k 16
+22:34:11 write_4k 17
+22:34:20 write_4k 18
+22:34:30 write_4k 19
+22:35:42 read/stat done
+22:36:01 list done
+22:36:02 large RemoteSSD 1048576 0
+22:36:15 large FlashDrive 1048576 0
+22:36:16 large RemoteSSD 1048576 1
+22:36:26 large FlashDrive 1048576 1
+22:36:28 large RemoteSSD 1048576 2
+22:36:39 large FlashDrive 1048576 2
+22:36:40 large RemoteSSD 1048576 3
+22:36:51 large FlashDrive 1048576 3
+22:36:52 large RemoteSSD 1048576 4
+22:37:02 large FlashDrive 1048576 4
+22:37:07 large RemoteSSD 67108864 0
+22:37:17 large FlashDrive 67108864 0
+22:37:21 large RemoteSSD 67108864 1
+22:37:30 large FlashDrive 67108864 1
+22:37:34 large RemoteSSD 67108864 2
+22:37:43 large FlashDrive 67108864 2
+22:37:45 par_read RemoteSSD 1
+22:38:05 par_read FlashDrive 1
+22:38:06 par_write RemoteSSD 1
+22:39:21 par_write FlashDrive 1
+22:39:22 par_read RemoteSSD 8
+22:39:34 par_read FlashDrive 8
+22:39:34 par_write RemoteSSD 8
+22:40:12 par_write FlashDrive 8
+22:40:13 par_read RemoteSSD 32
+22:40:16 par_read FlashDrive 32
+22:40:17 par_write RemoteSSD 32
+22:40:42 par_write FlashDrive 32
+22:42:27 ERR FlashDrive delete SDKTimeoutError Operation deadline exceeded
+22:42:46 delete done
+22:42:55 cleaned RemoteSSD
+22:42:59 cleaned FlashDrive
+22:42:59 CSV raw-20261203-223035.csv

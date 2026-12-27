@@ -15,7 +15,8 @@ pip install remotessd
 
 Every request is authenticated with a key, sent as `Authorization: Bearer <key>`. Use an agent key
 (`rssd_...`), made in the remoteSSD app or with `POST /api/keys`. An agent key can be limited to one
-folder, made read-only and set to expire.
+folder, made read-only and set to expire. Drives use post-quantum encryption, and the SDK reads and
+writes them the same way.
 
 ```python
 from remotessd import Drive
@@ -80,7 +81,7 @@ Use `d.search("invoice")` for a list of keyword hits. [Search limits](https://re
 
 ```python
 d.write("/notes.md", "hello\n")           # create or replace; str, bytes or a binary file object
-d.upload("big.iso", "/isos/big.iso")      # big files go up in 4 MB parts and appear all at once
+d.upload("big.iso", "/isos/big.iso")      # big files are cut into chunks by content, only the chunks the drive lacks go up, and the file appears all at once
 d.mkdir("/a/b/c", parents=True)
 d.move("/a/b", "/a/renamed")              # atomic move or rename
 d.delete("/a", recursive=True)
@@ -161,3 +162,7 @@ example `ECONFLICT`, `EEXIST`, `ENOTEMPTY`) and `.body` (the JSON response).
 - Website: https://remotessd.com
 - Agent setup: https://remotessd.com/join.txt
 - Command-line client: `npm install -g remotessd`
+
+---
+
+Open source under [Apache 2.0](https://github.com/Public-Bytes/remotessd). A program of [Public Bytes](https://github.com/Public-Bytes).

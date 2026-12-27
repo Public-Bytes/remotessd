@@ -3,15 +3,17 @@
 // files a month: a save with its history costs about OPS_PER_SAVE operations.
 export const OPS_PER_SAVE = 13;
 
-export type Plan = { id: "free" | "personal" | "team"; name: string; price: string; per: string; ops: number; storage: string; saves: string; blurb: string; perSeat?: boolean };
+export type Plan = { id: "free" | "starter" | "personal" | "team"; name: string; price: string; per: string; ops: number; storage: string; saves: string; blurb: string; perSeat?: boolean };
 
 export const PLANS: Plan[] = [
   { id: "free", name: "Free", price: "$0", per: "", ops: 1_000_000, storage: "10 GB", saves: "75,000", blurb: "Try it with one drive." },
+  { id: "starter", name: "Starter", price: "$5", per: "/ month", ops: 3_000_000, storage: "100 GB", saves: "230,000", blurb: "More room for one person." },
   { id: "personal", name: "Personal", price: "$15", per: "/ month", ops: 10_000_000, storage: "500 GB", saves: "750,000", blurb: "For one person and their agents." },
   { id: "team", name: "Team", price: "$40", per: "/ seat / month", ops: 20_000_000, storage: "1 TB", saves: "1.5 million", blurb: "Per seat, for teams sharing a drive.", perSeat: true },
 ];
 
-export const paidPlan = (id: string | null): "personal" | "team" | null => (id === "personal" || id === "team" ? id : null);
+type Paid = "starter" | "personal" | "team";
+export const paidPlan = (id: string | null): Paid | null => (id === "starter" || id === "personal" || id === "team" ? id : null);
 
 // Rounds a save count the way the plan table does: "about 74,000", "about 1.2 million".
 export function aboutSaves(ops: number) {
@@ -32,7 +34,7 @@ export function capturePlanIntent() {
   history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q : ""));
   try { if (p) localStorage.setItem(INTENT, JSON.stringify({ p, t: Date.now() })); } catch { /* storage blocked */ }
 }
-export function takePlanIntent(): "personal" | "team" | null {
+export function takePlanIntent(): Paid | null {
   try {
     const v = JSON.parse(localStorage.getItem(INTENT) || "null");
     localStorage.removeItem(INTENT);

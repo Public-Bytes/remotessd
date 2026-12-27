@@ -7,6 +7,8 @@
 // Worker's McpBinding entrypoint, so deploy the drive Worker first. TURNSTILE_SITEKEY must be the drive
 // Worker's (it checks the tokens); the widget must list this server's hostname.
 // Changing PUBLIC_URL later signs every connected app out: OAuth tokens are bound to that URL.
+// ChatGPT plugin directory: the domain-verification token from OpenAI's portal is served as plain text at
+// /.well-known/openai-apps-challenge. Set it without a code change: npx wrangler secret put OPENAI_APPS_CHALLENGE
 // Deploy: npx wrangler deploy
 {
   "name": "remotessd-mcp",

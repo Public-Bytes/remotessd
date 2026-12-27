@@ -13,9 +13,10 @@
 // incomplete, incomplete_expired, paused) gives Free. A cancel from the portal takes effect at the period end,
 // when Stripe ends the subscription; a failed renewal keeps the plan while Stripe retries, then Stripe ends it.
 import { PLANS, limitsFor } from "./plans.js";
+import { card } from "./page.js";
 
 const VERSION = "2025-03-31.basil"; // keep in step with billing/stripe-setup.mjs
-const LOOKUP = { personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
+const LOOKUP = { starter: "remotessd_starter_monthly", personal: "remotessd_personal_monthly", team: "remotessd_team_seat_monthly" };
 const PLAN_OF = Object.fromEntries(Object.entries(LOOKUP).map(([p, k]) => [k, p]));
 const PAID = new Set(["active", "trialing", "past_due"]);
 const MAX_SEATS = 1000;
@@ -64,7 +65,15 @@ export async function setPlan(env, by, plan, seats, keepReads = false) {
   const acct = await env.DB.prepare(`UPDATE accounts SET plan=?, seats=? WHERE ${where} RETURNING *`)
     .bind(plan, seats, by.id || String(by.email || "").toLowerCase()).first();
   if (!acct) return { status: 404, errno: "ENOENT", error: "no such account" };
-  return env.DRIVE.get(env.DRIVE.idFromName(acct.drive)).op("set_plan", { plan, seats, keepReads }, { internal: true });
+  const stub = env.DRIVE.get(env.DRIVE.idFromName(acct.drive));
+  const r = await stub.op("set_plan", { plan, seats, keepReads }, { internal: true });
+  // Team members past the seats (all of them off the Team plan) lose their sessions and keys. Their rows
+  // stay, so they get access back when seats are added or the Team plan returns.
+  const room = PLANS[plan]?.perSeat ? seats - 1 : 0;
+  if (room === 0) await stub.op("member_revoke", { all: true }, { internal: true });
+  else for (const m of (await env.DB.prepare("SELECT email FROM members WHERE drive=? ORDER BY added, email LIMIT -1 OFFSET ?").bind(acct.drive, room).all()).results)
+    await stub.op("member_revoke", { email: m.email }, { internal: true });
+  return r;
 }
 
 const priceCache = new Map();
@@ -143,7 +152,8 @@ async function webhook(req, env) {
       break;
     }
   }
-  // Recorded after it worked: if it failed, Stripe sends it again and it is applied then.
+  // Recorded only after the plan change was applied: otherwise answer 500, so Stripe sends the event again.
+  if (result.applied === false) return J({ errno: "EIO", error: "the plan change was not applied", result }, 500);
   await db.prepare("INSERT OR IGNORE INTO stripe_events(id,type,received) VALUES(?,?,?)").bind(ev.id, ev.type, Date.now()).run();
   if (Math.random() < 0.01) await db.prepare("DELETE FROM stripe_events WHERE received<?").bind(Date.now() - 90 * 86400_000).run();
   console.log(JSON.stringify({ stripeEvent: ev.id, type: ev.type, result }));
@@ -154,9 +164,10 @@ async function webhook(req, env) {
 export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/webhook" && req.method === "POST") return webhook(req, env);
   if (path === "/api/billing/done" && req.method === "GET") {
-    return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>remoteSSD billing</title>
-<body style="font:16px system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h1>remoteSSD</h1><p>${u.searchParams.get("ok") ? "Thanks! Your plan is updated in a few seconds." : "No change was made."} You can close this tab.</p>`,
-      { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    const ok = u.searchParams.get("ok");
+    return card("remoteSSD billing", `<h1 class="center">${ok ? "Your plan is changing" : "No change was made"}</h1>
+<p class="muted center">${ok ? "Your plan updates within a few seconds." : "Your plan is the same as before."} You can close this tab.</p>
+<a class="btn primary" href="/">Open your drive</a>`);
   }
   const s = await session(req);
   if (s.error) return s.error;
@@ -177,7 +188,7 @@ export async function billingApi(req, env, u, path, session) {
   if (path === "/api/billing/checkout" && req.method === "POST") {
     let b = {}; try { b = await req.json(); } catch {}
     const plan = String(b.plan || "");
-    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be personal or team" }, 400);
+    if (!LOOKUP[plan]) return J({ errno: "EINVAL", error: "plan must be starter, personal or team" }, 400);
     const seats = PLANS[plan].perSeat ? Number(b.seats == null ? 1 : b.seats) : 1;
     if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS) return J({ errno: "EINVAL", error: `seats must be a whole number from 1 to ${MAX_SEATS}` }, 400);
     if (row && row.subscription && PAID.has(row.status)) {
@@ -198,7 +209,10 @@ export async function billingApi(req, env, u, path, session) {
       success_url: `${back}${back.includes("?") ? "&" : "?"}ok=1`, cancel_url: back,
       metadata: meta, subscription_data: { metadata: meta },
       managed_payments: env.MANAGED_PAYMENTS === "on" ? undefined : { enabled: false },
-    });
+    }, `remotessd-checkout-${acct.id}-${plan}-${seats}-${Math.floor(Date.now() / 600_000)}`);
+    // One checkout in progress per account: a repeat of the same request (same ten minutes) gets the same
+    // session back from Stripe, and any other open session of this customer is expired.
+    for (const o of (await stripe(env, "GET", "checkout/sessions", { customer, status: "open", limit: 100 })).data) if (o.id !== cs.id) await stripe(env, "POST", `checkout/sessions/${o.id}/expire`);
     return J({ url: cs.url, id: cs.id, plan, seats });
   }
 

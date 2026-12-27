@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { api, session, ApiError } from "../api";
+import { api, session, ApiError, type Drives } from "../api";
 import { BUILD_ID } from "../App";
 import { shellName } from "../shell";
 import { getThemePref, setThemePref, type ThemePref } from "../theme";
-import { Modal } from "../ui";
+import { Modal, toast } from "../ui";
 import { RestoreDrive } from "./RestoreDrive";
 
-export function Account({ onSignedOut, onDeleted }: { onSignedOut: () => void; onDeleted: () => void }) {
+export function Account({ drives, onSwitched, onSignedOut, onDeleted }: { drives: Drives | null; onSwitched: () => void; onSignedOut: () => void; onDeleted: () => void }) {
+  const member = drives?.role === "member";
   const [theme, setTheme] = useState<ThemePref>(getThemePref());
   const [working, setWorking] = useState(false);
   // Opened by the emailed confirmation link (/signin?then=delete signs in, then lands on /account?delete=1).
@@ -22,7 +23,9 @@ export function Account({ onSignedOut, onDeleted }: { onSignedOut: () => void; o
       <div className="page-head"><h1>Account</h1></div>
       <section className="card stack">
         <div><div className="muted small">Signed in as</div><div style={{ fontWeight: 500, overflowWrap: "anywhere" }}>{session.email}</div></div>
-        <div><div className="muted small">Drive</div><code>{session.drive}</code></div>
+        <div><div className="muted small">Drive</div><code>{session.drive}</code>
+          {member && <div className="tiny">Team drive of {drives?.drives.find((d) => d.drive === drives.current)?.owner}</div>}</div>
+        {drives && drives.drives.length > 1 && <SwitchDrive drives={drives} onSwitched={onSwitched} />}
         <div><button onClick={signOut} disabled={working}>{working ? "Signing out…" : "Sign out"}</button></div>
         <p className="tiny">Signing out ends this session only. Agent keys keep working until you turn them off.</p>
       </section>
@@ -36,15 +39,37 @@ export function Account({ onSignedOut, onDeleted }: { onSignedOut: () => void; o
           ))}
         </div>
       </section>
-      <RestoreDrive />
-      <section className="card stack danger-zone">
+      {!member && <RestoreDrive />}
+      {member ? (
+        <section className="card stack">
+          <h2>Delete account</h2>
+          <p className="muted small">This is a team drive, so only its owner can delete it.{drives && drives.drives.some((d) => d.role === "owner") ? " To delete your own account, switch to your own drive first." : ""}</p>
+        </section>
+      ) : <section className="card stack danger-zone">
         <h2>Delete account</h2>
         <p className="muted small">Deletes your drive with every file and its history, all agent keys, and your subscription, if you have one. This can't be undone.</p>
         <div><button className="danger" onClick={() => setDeleting(true)}>Delete account…</button></div>
-      </section>
+      </section>}
       <p className="tiny">remoteSSD web · build {BUILD_ID} · {shellName}</p>
       {deleting && <DeleteAccount onClose={closeDelete} onDeleted={onDeleted} />}
     </div>
+  );
+}
+
+// Someone with their own drive and team drives switches here: a new session in the other drive replaces this one.
+function SwitchDrive({ drives, onSwitched }: { drives: Drives; onSwitched: () => void }) {
+  const [working, setWorking] = useState(false);
+  const pick = async (drive: string) => {
+    setWorking(true);
+    try { const r = await api.switchDrive(drive); session.save(r.session, r.account.email); onSwitched(); }
+    catch (x) { toast(x instanceof ApiError ? x.message : "Couldn't switch drives"); setWorking(false); }
+  };
+  return (
+    <label className="field">Switch drive
+      <select value={drives.current} disabled={working} onChange={(e) => pick(e.target.value)} data-testid="drive-switch">
+        {drives.drives.map((d) => <option key={d.drive} value={d.drive}>{d.role === "owner" ? "Your own drive" : `Team drive of ${d.owner}`}</option>)}
+      </select>
+    </label>
   );
 }
 
