@@ -1,5 +1,12 @@
 # Release notes
 
+## December 27, 2026: compressed uploads work on encrypted drives
+
+The mount compresses requests of 1 KB or more. On an encrypted drive whose key remoteSSD holds, which is the default
+for new drives, the server did not unpack a compressed batch of small files and answered with an error. The mount
+kept those files on the computer and tried again, so they did not reach the drive. The server now unpacks every
+compressed request, and the waiting files upload on the next try. No update of the mount or the apps is needed.
+
 ## December 18, 2026: the mount shows the drive's real size
 
 `df` and Finder showed every mounted drive as 4 TB with half of it used, whatever the plan. Mount 0.2.6 shows the plan's storage limit as the size and the drive's stored bytes, including the file history kept for 30 days, as used. It reads them from the new `GET /api/size` call, which any key that can read the drive may use (see docs/api.md), and the size refreshes about once a minute. Until the first answer arrives, or on a server that doesn't have the call yet, the mount shows 1 PiB with nothing used.

@@ -126,13 +126,13 @@ export async function proxyRequest({ op, req, u, body, crypt: c, epoch, drive, a
   const method = req.method;
 
   try {
+    // A client may compress any body (x-gz: 1); the mount does so from 1 KB up.
+    if (req.headers.get("x-gz") === "1") body = await gunzip(body);
     switch (op) {
       case "write": {
-        let data = body;
-        if (req.headers.get("x-gz") === "1") data = await gunzip(data);
         // Encrypted drives can't merge text the server can't read, so a save from an older base replaces
         // the file (the older version stays in history), as on any encrypted drive.
-        return J(await cl.write(q.path, data, { ifVersion: q.ifVersion, mode: q.mode, mtime: q.mtime }));
+        return J(await cl.write(q.path, body, { ifVersion: q.ifVersion, mode: q.mode, mtime: q.mtime }));
       }
       case "commit": {
         const f = JSON.parse(td.decode(body));
@@ -141,14 +141,12 @@ export async function proxyRequest({ op, req, u, body, crypt: c, epoch, drive, a
       }
       case "chunk": {
         if (method === "PUT") {
-          let pt = body;
-          if (req.headers.get("x-gz") === "1") pt = await gunzip(pt);
-          const key = `${drive}/c/${await hexOf(pt)}`;
+          const key = `${drive}/c/${await hexOf(body)}`;
           if (q.k && q.k !== key) return J({ error: "bad key" }, 400);
-          const r = await call("chunk", { k: c.encChunkKey(key) }, { method: "PUT", body: await c.sealFast(pt) });
+          const r = await call("chunk", { k: c.encChunkKey(key) }, { method: "PUT", body: await c.sealFast(body) });
           if (!r.ok) return r;
           const v = await r.json();
-          return J({ ...v, key, size: pt.length });
+          return J({ ...v, key, size: body.length });
         }
         if (!q.k) return J({ error: "bad key" }, 400);
         let pt;

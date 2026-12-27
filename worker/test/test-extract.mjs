@@ -241,5 +241,13 @@ ok(Buffer.from(await eb.arrayBuffer()).equals(big) && (await readBack(E, "/pkg/p
 r = await extract(E, { path: "/up/site.zip", to: "/site" });
 ok(r.state === "done" && (await readBack(E, "/site/docs/b.txt")).text === "stored bytes", `a small zip unpacks on an encrypted drive (${r.state} ${r.error || ""})`);
 
+// The mount compresses request bodies from 1 KB up, so a batch of small files arrives with x-gz: 1.
+const inline = [...Array(40)].map((_, i) => [`/batch/f${i}.txt`, Buffer.from(`file ${i}`)]);
+const head = Buffer.from(JSON.stringify({ items: inline.map(([path, d]) => ({ op: "commit", path, f: { len: d.length } })) }));
+const headLen = Buffer.alloc(4); headLen.writeUInt32BE(head.length);
+const gzBatch = await raw("POST", "/d/-/batch", { key: E, body: zlib.gzipSync(Buffer.concat([headLen, head, ...inline.map((x) => x[1])])), headers: { "x-gz": "1" } });
+const gzResults = (await gzBatch.json()).results || [];
+ok(gzBatch.status === 200 && gzResults.length === 40 && gzResults.every((x) => x.status === 200) && (await readBack(E, "/batch/f39.txt")).text === "file 39", `a compressed batch is stored on an encrypted drive (HTTP ${gzBatch.status})`);
+
 print(fails ? `${fails} FAILED` : "all passed");
 process.exit(fails ? 1 : 0);
