@@ -2,6 +2,7 @@
 //   APP=https://... TEST_KEY=... SHOTS=/path/to/screens node test/e2e.mjs
 // WEB_DIST=dist tests a local build against the deployed API: pages and assets come from it, /api and /d stay live.
 // ONLY=<combo name> runs one width/theme; ONLY=versions runs just sign-in and the file-history section on all four;
+// ONLY=sort runs just sign-in, the file list's sorting and dates, and account deletion;
 // ONLY=delete runs just sign-in and account deletion on all four; ONLY=restore just sign-in and the
 // whole-drive restore and its undo (COMBO=<combo name> picks one).
 // TEST_KEY is the deployment's secret: with it, /api/auth/request returns the sign-in link instead of
@@ -213,6 +214,58 @@ async function run(combo) {
     await browser.close();
     return;
   }
+  // ---- the file list sorts by name, size and date both ways, shows the date, and remembers the choice
+  const sortFlow = async () => {
+    const day = (y, m, d) => new Date(y, m - 1, d, 14, 5).getTime();
+    const post = async (op, q, data) => { const r = await ctx.request.post(`${APP}/d/-/${op}?${new URLSearchParams(q)}`, { headers: H, data }); if (!r.ok()) throw new Error(`${op} ${r.status()} ${await r.text()}`); };
+    const long = "a-long-file-name-that-has-to-be-cut-off-in-a-narrow-window-2026-final.txt";
+    await post("mkdir", { path: "/sorting" });
+    await post("mkdir", { path: "/sorting/adir", mtime: day(2025, 5, 1) });
+    await post("mkdir", { path: "/sorting/zdir", mtime: day(2025, 6, 1) });
+    for (const [n, size, m] of [[long, 300, day(2023, 3, 9)], ["b.txt", 100, day(2025, 11, 2)], ["c.txt", 200, day(2024, 7, 4)]]) await post("write", { path: "/sorting/" + n, mtime: m }, "x".repeat(size));
+    await page.goto(APP + "/files/sorting");
+    await row("/sorting/c.txt").waitFor();
+    const order = () => page.locator("tr[data-path]").evaluateAll((rs) => rs.map((r) => r.dataset.path.split("/").pop()[0]).join(""));
+    const btn = (n) => page.locator("th").getByRole("button", { name: new RegExp("^" + n) });
+    const is = async (label, want, sorted) => { const got = await order(), b = await btn(sorted[0]).textContent();
+      check(t(`sort ${label}`), got === want && b.includes(sorted[1]), `${got} "${b}"`); };
+    await is("starts by name, A to Z", "azabc", ["Name", "A to Z"]);
+    await btn("Name").click(); await is("by name, Z to A", "zacba", ["Name", "Z to A"]);
+    await btn("Size").click(); await is("by size, largest first", "azacb", ["Size", "largest first"]);
+    await btn("Size").click(); await is("by size, smallest first", "azbca", ["Size", "smallest first"]);
+    await btn("Modified").click(); await is("by date, newest first", "zabca", ["Modified", "newest first"]);
+    await shot("16-sort-newest");
+    await btn("Modified").focus(); await page.keyboard.press("Enter"); await is("by date, oldest first, from the keyboard", "azacb", ["Modified", "oldest first"]);
+    check(t("the list says how it is sorted once"), await page.locator("th .sr", { hasText: "sorted" }).filter({ visible: true }).count() === 1);
+    await shot("17-sort-oldest");
+    const date = row("/sorting/c.txt").getByText(/2024/).filter({ visible: true });
+    check(t("date and time are visible"), await date.count() === 1 && /Jul 4, 2024.*2:05/.test(await date.textContent()), await date.first().textContent());
+    const fit = await page.evaluate(() => { const c = document.querySelector(".card.flush"), n = document.querySelector("tr[data-path] .name span");
+      return { page: document.documentElement.scrollWidth - innerWidth, card: c.scrollWidth - c.clientWidth, name: n.parentElement.clientWidth }; });
+    check(t("the list fits its width"), fit.page <= 0 && fit.card <= 0 && fit.name >= 120, JSON.stringify(fit));
+    await page.reload(); await row("/sorting/c.txt").waitFor(); await is("is kept after a reload", "azacb", ["Modified", "oldest first"]);
+    await row("/sorting/c.txt").locator(".name").click();
+    await page.getByTestId("preview-text").waitFor();
+    await page.keyboard.press("ArrowRight");
+    check(t("preview steps in the sorted order"), await page.locator(".modal h2", { hasText: "b.txt" }).waitFor({ timeout: 5000 }).then(() => true, () => false));
+    await page.getByRole("button", { name: "Close" }).click();
+    await btn("Modified").click();
+    await post("write", { path: "/sorting/d.txt" }, "new");
+    await row("/sorting/d.txt").waitFor({ timeout: 10000 });
+    await is("puts a live update in its place", "zadbca", ["Modified", "newest first"]);
+    await page.locator(".crumbs button", { hasText: "My drive" }).click();
+    await row("/sorting").waitFor();
+    check(t("sort is kept in another folder"), /newest first/.test(await btn("Modified").textContent()));
+    await btn("Name").click();
+    await post("rmtree", { path: "/sorting" }).catch(() => {});
+  };
+  if (ONLY === "sort") {
+    await sortFlow();
+    await deleteFlow();
+    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await browser.close();
+    return;
+  }
   if (ONLY === "delete") {
     await deleteFlow();
     check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
@@ -355,6 +408,8 @@ async function run(combo) {
   await ctx.request.post(`${APP}/d/-/write?path=/from-agent.md`, { headers: H, data: "written by an agent\n" });
   await row("/from-agent.md").waitFor({ timeout: 10000 });
   check(t("live update from another client"), true, `${Date.now() - t0} ms`);
+
+  await sortFlow();
 
   // ---- search: by name and by content
   await page.getByRole("searchbox", { name: "Search" }).fill("greeting");
@@ -531,7 +586,7 @@ const COMBOS = [
   { name: "phone-dark", width: 390, height: 844, scheme: "dark", mobileShell: true },
 ];
 for (const c of COMBOS) {
-  if (ONLY && !["versions", "delete", "restore"].includes(ONLY) && c.name !== ONLY) continue;
+  if (ONLY && !["versions", "delete", "restore", "sort"].includes(ONLY) && c.name !== ONLY) continue;
   if (process.env.COMBO && c.name !== process.env.COMBO) continue;
   try { await run(c); } catch (e) { check(`[${c.name}] flow finished`, false, String(e.message || e).split("\n")[0]); }
 }

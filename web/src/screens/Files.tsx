@@ -4,7 +4,7 @@ import { Unlock, useCrypt } from "./Encryption";
 import { api, drive, watch, ApiError, CLIENT_ID, type Entry, type SearchHit, type FeedEvent, type Version, type Deleted, type CloneJob } from "../api";
 import { navigate, busy, Link } from "../App";
 import { startDownload } from "../shell";
-import { Icon, Modal, fmtBytes, fmtDate, fmtWhen, toast } from "../ui";
+import { Icon, Modal, fmtBytes, fmtDate, fmtModified, fmtWhen, toast } from "../ui";
 
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
 const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -30,6 +30,36 @@ const errText = (e: unknown) => {
   return "Couldn't reach remoteSSD. Check your connection.";
 };
 const validName = (n: string) => !!n && !n.includes("/") && n !== "." && n !== "..";
+
+// The order of the file list. Each column starts in the direction people want first, and the choice is kept in this browser.
+type SortKey = "name" | "size" | "mtime";
+type Sort = { key: SortKey; desc: boolean };
+const SORTS: Record<SortKey, { label: string; title: string; desc: boolean; asc: string; dsc: string }> = {
+  name: { label: "Name", title: "Sort by name", desc: false, asc: "A to Z", dsc: "Z to A" },
+  size: { label: "Size", title: "Sort by size", desc: true, asc: "smallest first", dsc: "largest first" },
+  mtime: { label: "Modified", title: "Sort by date modified", desc: true, asc: "oldest first", dsc: "newest first" },
+};
+const SORT = "remotessd_files_sort";
+const loadSort = (): Sort => {
+  try { const m = /^(name|size|mtime):(asc|desc)$/.exec(localStorage.getItem(SORT) || ""); if (m) return { key: m[1] as SortKey, desc: m[2] === "desc" }; } catch { /* storage blocked */ }
+  return { key: "name", desc: false };
+};
+const byName = (a: Entry, b: Entry) => baseName(a.path).localeCompare(baseName(b.path));
+const sizeOf = (e: Entry) => (e.kind === "f" ? e.size : 0); // folders and links show no size
+// Folders stay first in every order. Entries that tie on size or date go by name, A to Z.
+const compare = ({ key, desc }: Sort) => (a: Entry, b: Entry) =>
+  (a.kind === "d" ? 0 : 1) - (b.kind === "d" ? 0 : 1)
+  || (desc ? -1 : 1) * (key === "name" ? byName(a, b) : key === "size" ? sizeOf(a) - sizeOf(b) : a.mtime - b.mtime)
+  || byName(a, b);
+
+function SortButton({ k, sort, onSort, className = "" }: { k: SortKey; sort: Sort; onSort: (k: SortKey) => void; className?: string }) {
+  const s = SORTS[k], on = sort.key === k;
+  return (
+    <button className={`sort ${on ? "on" : ""} ${on && sort.desc ? "desc" : ""} ${className}`} title={s.title} onClick={() => onSort(k)}>
+      {s.label}{on && <span className="sr">, sorted {sort.desc ? s.dsc : s.asc}</span>}<Icon n="up" />
+    </button>
+  );
+}
 
 type Upload = { id: number; name: string; size: number; sent: number; state: "up" | "done" | "error"; error?: string };
 type Dialog =
@@ -171,7 +201,14 @@ export function Files({ path }: { path: string }) {
     } catch (e) { toast(errText(e)); }
   };
   const open = (e: Entry | SearchHit) => (e.kind === "d" ? navigate(urlFor(e.path)) : setDialog({ t: "preview", e }));
-  const sorted = useMemo(() => (entries || []).slice().sort((a, b) => (a.kind === "d" ? 0 : 1) - (b.kind === "d" ? 0 : 1) || baseName(a.path).localeCompare(baseName(b.path))), [entries]);
+  const [sort, setSort] = useState(loadSort);
+  const sortBy = (key: SortKey) => {
+    const next = { key, desc: sort.key === key ? !sort.desc : SORTS[key].desc };
+    setSort(next);
+    try { localStorage.setItem(SORT, `${key}:${next.desc ? "desc" : "asc"}`); } catch { /* storage blocked */ }
+  };
+  const ariaSort = (key: SortKey) => (sort.key !== key ? undefined : sort.desc ? "descending" : "ascending");
+  const sorted = useMemo(() => (entries || []).slice().sort(compare(sort)), [entries, sort]);
   const files = useMemo(() => sorted.filter((e) => e.kind === "f"), [sorted]);
   const crumbs = path === "/" ? [] : path.split("/").filter(Boolean);
 
@@ -235,18 +272,24 @@ export function Files({ path }: { path: string }) {
             </div>
           ) : (
             <table className="files">
-              <thead><tr><th>Name</th><th className="num">Size</th><th className="num col-date">Modified</th><th className="acts"><span className="sr">Actions</span></th></tr></thead>
+              <thead><tr>
+                {/* In a narrow window the date moves under the name, and its sort button moves with it. */}
+                <th aria-sort={ariaSort("name")}><SortButton k="name" sort={sort} onSort={sortBy} /><SortButton k="mtime" sort={sort} onSort={sortBy} className="date-under" /></th>
+                <th className="num" aria-sort={ariaSort("size")}><SortButton k="size" sort={sort} onSort={sortBy} /></th>
+                <th className="num col-date" aria-sort={ariaSort("mtime")}><SortButton k="mtime" sort={sort} onSort={sortBy} /></th>
+                <th className="acts"><span className="sr">Actions</span></th>
+              </tr></thead>
               <tbody>
                 {sorted.map((e) => (
                   <tr key={e.path} className={flash.has(e.path) ? "flash" : ""} data-path={e.path}>
                     <td style={{ maxWidth: 0, width: "100%" }}>
                       <div className="name" onClick={() => open(e)} role="button" tabIndex={0} onKeyDown={(k) => k.key === "Enter" && open(e)}>
                         <Icon n={e.kind === "d" ? "folder" : e.kind === "l" ? "link" : IMG.test(e.path) ? "image" : "file"} className={e.kind === "d" ? "folder" : ""} />
-                        <span>{baseName(e.path)}</span>
+                        <div className="grow"><span>{baseName(e.path)}</span><small className="date-under">{fmtModified(e.mtime)}</small></div>
                       </div>
                     </td>
                     <td className="num">{e.kind === "f" ? fmtBytes(e.size) : ""}</td>
-                    <td className="num col-date">{fmtDate(e.mtime)}</td>
+                    <td className="num col-date">{fmtModified(e.mtime)}</td>
                     <td className="acts">
                       <div className="menu" onClick={(x) => x.stopPropagation()}>
                         <button
