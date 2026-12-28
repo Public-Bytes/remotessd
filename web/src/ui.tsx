@@ -35,6 +35,7 @@ const P: Record<string, string> = {
   back: "M15 6l-6 6 6 6",
   next: "M9 6l6 6-6 6",
   minus: "M5 12h14",
+  up: "M12 19V5M6 11l6-6 6 6",
   history: "M3 12a9 9 0 1 0 2.6-6.4M3 4v5h5M12 8v4l3 2",
   undo: "M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-4",
 };
@@ -144,6 +145,9 @@ export const fmtDate = (ms: number) => {
   return d.toDateString() === now.toDateString() ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
     : d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
 };
+// Always the day and the time, for the Modified column.
+export const fmtModified = (ms: number) => new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  year: new Date(ms).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
 export const fmtWhen = (ms: number) => new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 export function useAsync<T>(f: () => Promise<T>, deps: unknown[] = []) {
