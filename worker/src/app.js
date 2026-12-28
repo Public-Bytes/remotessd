@@ -339,7 +339,8 @@ fetch("/api/auth/verify",{method:"POST",headers:{"content-type":"application/jso
   }
   // A one-time ticket, valid 60 s, for opening the change feed (watch?ticket=) without putting the key in a URL.
   if (path === "/api/watch-ticket" && req.method === "POST") return call("watch_ticket");
-  // A download link: a one-time ticket for one file that expires in 5 minutes, so no key is put in a URL.
+  // A download link: a ticket for one file that expires in 5 minutes, so no key is put in a URL. It can be read
+  // more than once until then, so a resumed Range download works.
   // The native shells open it in the system browser; the browser app uses it too, so big files stream
   // straight to disk.
   if (path === "/api/links" && req.method === "POST") {

@@ -12,6 +12,7 @@
 import { chromium } from "playwright";
 import { deflateSync } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { chunks as cdcChunks } from "../../worker/src/cdc.js";
 
 const APP = process.env.APP, TEST_KEY = process.env.TEST_KEY, SHOTS = process.env.SHOTS || "screens";
 const ONLY = process.env.ONLY, DIST = process.env.WEB_DIST;
@@ -66,7 +67,15 @@ async function run(combo) {
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
-  page.on("console", (m) => m.type() === "error" && !/status of 404|status of 401|status of 503/.test(m.text()) && errors.push(m.text()));
+  // A big upload first asks to commit and is answered 409 EMISSING with the parts to send, and the browser logs that
+  // answer as an error. Only that answer is expected: any other 409 is reported below with its address.
+  const conflicts = [];
+  page.on("response", (r) => { if (r.status() === 409) conflicts.push(r.json().catch(() => ({})).then((b) => ({ path: new URL(r.url()).pathname, errno: b.errno }))); });
+  page.on("console", (m) => m.type() === "error" && !/status of 404|status of 401|status of 503|status of 409/.test(m.text()) && errors.push(m.text()));
+  const noErrors = async () => {
+    for (const c of await Promise.all(conflicts)) if (c.path !== "/d/-/commit" || c.errno !== "EMISSING") errors.push(`409 ${c.errno} from ${c.path}`);
+    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+  };
   const shot = (s) => page.screenshot({ path: `${SHOTS}/${name}-${s}.png`, fullPage: false });
   const phone = width < 760;
   const nav = async (label) => {
@@ -210,7 +219,7 @@ async function run(combo) {
     await page.waitForTimeout(1500);
     await shot("33-restore-undone");
     check(t("undo restore brings the later file back"), await exists("/restore/b.txt"));
-    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await noErrors();
     await browser.close();
     return;
   }
@@ -262,13 +271,13 @@ async function run(combo) {
   if (ONLY === "sort") {
     await sortFlow();
     await deleteFlow();
-    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await noErrors();
     await browser.close();
     return;
   }
   if (ONLY === "delete") {
     await deleteFlow();
-    check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+    await noErrors();
     await browser.close();
     return;
   }
@@ -324,11 +333,18 @@ async function run(combo) {
     await gone.getByRole("button", { name: "Confirm delete forever" }).click();
     await gone.waitFor({ state: "detached" });
     await page.getByRole("button", { name: "Close" }).click();
+    // Reopened, the dialog shows "Loading…" first and then asks the server again, so this waits for the answer.
     await page.getByRole("button", { name: "Recently deleted" }).click();
-    check(t("recently deleted: delete forever removes the file's history"), await page.locator(".modal").getByText("Nothing deleted here lately.").isVisible());
+    const none = await page.locator(".modal").getByText("Nothing deleted here lately.").waitFor({ timeout: 10000 }).then(() => true, () => false);
+    check(t("recently deleted: a file deleted forever is not listed again"), none && (await gone.count()) === 0);
+    const left = await (await ctx.request.get(`${APP}/d/-/deleted?path=/`, { headers: H })).json();
+    const vers = await ctx.request.get(`${APP}/d/-/versions?path=${F}`, { headers: H });
+    const back = await ctx.request.post(`${APP}/d/-/undelete?path=${F}`, { headers: H });
+    check(t("delete forever removes the file's history from the server"), Array.isArray(left.files) && left.files.length === 0 && vers.status() === 404 && back.status() === 404,
+      `deleted list ${left.files?.length}, versions ${vers.status()}, undelete ${back.status()}`);
     await page.getByRole("button", { name: "Close" }).click();
     if (ONLY === "versions") {
-      check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+      await noErrors();
       await browser.close(); return;
     }
   }
@@ -342,7 +358,11 @@ async function run(combo) {
   await row("/big.bin").waitFor({ timeout: 90000 });
   await row("/hello.txt").waitFor(); await row("/picture.png").waitFor();
   const st = await (await ctx.request.get(`${APP}/d/-/stat?path=/big.bin`, { headers: H })).json();
-  check(t("upload in parts (9 MB, 3 chunks)"), st.size === BIG.length && st.chunks?.length === 3, `size ${st.size}, chunks ${st.chunks?.length}`);
+  // The content decides where a big file is cut, so the expected parts come from the same cutter the server uses.
+  const parts = cdcChunks(BIG).length;
+  const bigBack = await ctx.request.get(`${APP}/d/-/read?path=/big.bin`, { headers: H });
+  check(t("upload in parts (9 MB, cut by content)"), parts > 1 && st.size === BIG.length && st.chunks?.length === parts, `size ${st.size}, chunks ${st.chunks?.length} of ${parts}`);
+  check(t("the 9 MB file reads back byte for byte"), bigBack.ok() && Buffer.compare(await bigBack.body(), BIG) === 0);
   await page.waitForTimeout(400);
   await shot("04-files-uploaded");
 
@@ -379,10 +399,16 @@ async function run(combo) {
     await page.getByRole("button", { name: "Download" }).click();
     for (let i = 0; i < 50 && !(await page.evaluate(() => window.__opened.length)); i++) await page.waitForTimeout(100);
     const u = await page.evaluate(() => window.__opened[0]);
-    check(t("shell download opens a one-time link outside the app, with no key in it"), u.includes("/d/-/read?") && u.includes("dl=1") && /[?&]ticket=/.test(u) && !/[?&]key=/.test(u), u.replace(/(key|ticket)=[^&]+/g, "$1=…"));
+    check(t("shell download opens a ticket link outside the app, with no key in it"), u.includes("/d/-/read?") && u.includes("dl=1") && /[?&]ticket=/.test(u) && !/[?&]key=/.test(u), u.replace(/(key|ticket)=[^&]+/g, "$1=…"));
     const r = await ctx.request.get(u);
     check(t("download link bytes"), Buffer.compare(await r.body(), PNG) === 0 && /attachment/.test(r.headers()["content-disposition"] || ""));
-    check(t("download link works only once"), (await ctx.request.get(u)).status() === 401);
+    // docs/api.md, POST /api/links: the ticket reads its one file as often as needed for 5 minutes, and nothing else.
+    const part = await ctx.request.get(u, { headers: { range: "bytes=100-" } });
+    check(t("download link can resume a download"), part.status() === 206 && Buffer.compare(await part.body(), PNG.subarray(100)) === 0, String(part.status()));
+    const other = new URL(u); other.searchParams.set("path", "/hello.txt");
+    const asKey = await ctx.request.get(`${APP}/d/-/read?path=/picture.png`, { headers: { authorization: "Bearer " + other.searchParams.get("ticket") } });
+    const refused = await ctx.request.get(other.href);
+    check(t("download link is refused for another file and as a key"), refused.status() === 403 && asKey.status() === 401, `other file ${refused.status()}, as key ${asKey.status()}`);
   } else {
     const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download" }).click()]);
     const bytes = readFileSync(await dl.path());
@@ -451,10 +477,13 @@ async function run(combo) {
   check(t("no horizontal scroll"), sw <= 0, `overflow ${sw}px`);
 
   // ---- agent keys: create (folder, read-only, expiry), shown once with copy, then turn off
+  await ctx.request.post(`${APP}/d/-/mkdir?path=/reports`, { headers: H });
   await nav("Agent keys");
   await page.getByRole("button", { name: "New key" }).click();
   await page.getByLabel("Name").fill("report bot");
-  await page.getByLabel("Folder").fill("/reports");
+  await page.getByLabel(/^One folder/).check();
+  await page.getByTestId("key-picker").getByRole("button", { name: "reports" }).click();
+  check(t("the new key's folder is picked from a list"), (await page.getByTestId("key-picker").locator(".where code").textContent()) === "/reports");
   await page.getByLabel(/Read-only/).check();
   await page.getByLabel("Expires").selectOption("300");
   await page.getByRole("button", { name: "Create key" }).click();
@@ -479,7 +508,7 @@ async function run(combo) {
   // ---- usage
   await nav("Usage");
   await page.getByRole("progressbar").first().waitFor();
-  const usageText = await page.locator(".page").textContent();
+  const usageText = await page.locator("div.page").textContent();
   check(t("usage shows operations and storage against the plan"), /Operations in/.test(usageText) && /of 1,000,000/.test(usageText) && /Storage/.test(usageText));
   await shot("10-usage");
 
@@ -489,7 +518,7 @@ async function run(combo) {
   await nav("Billing");
   if (!billingOn) await page.getByTestId("billing-unavailable").waitFor();
   await page.getByText("Current plan").waitFor();
-  const billText = await page.locator(".page").textContent();
+  const billText = await page.locator("div.page").textContent();
   const co = await ctx.request.post(`${APP}/api/billing/checkout`, { headers: { authorization: "Bearer " + token }, data: { plan: "personal", seats: 1 } });
   const coOk = billingOn ? co.status() === 200 && /^https:\/\/checkout\.stripe\.com\//.test((await co.json()).url || "") : co.status() === 503;
   check(t(`billing shows plan from GET /api/billing; checkout ${billingOn ? "opens Stripe Checkout" : "unavailable (503) without Stripe"}`), /Current plan/.test(billText) && /Free/.test(billText) && coOk, `checkout ${co.status()}`);
@@ -522,14 +551,14 @@ async function run(combo) {
   // ---- connect
   await nav("Connect");
   const drv = token.split("_")[1];
-  const mountText = await page.locator(".page").textContent();
+  const mountText = await page.locator("div.page").textContent();
   check(t("connect mount tab gives the CLI flow and the Mac app"), /npm install -g remotessd/.test(mountText) && /remotessd mount --enable/.test(mountText)
-    && /remotessd\.com\/download/.test(await page.locator(".page").innerHTML()) && !/not released/.test(mountText));
+    && /remotessd\.com\/download/.test(await page.locator("div.page").innerHTML()) && !/not released/.test(mountText));
   await shot("12-connect");
   await page.getByRole("tab", { name: "CLI" }).click();
-  check(t("connect snippets include the drive"), (await page.locator(".page").textContent()).includes(drv));
+  check(t("connect snippets include the drive"), (await page.locator("div.page").textContent()).includes(drv));
   await page.getByRole("tab", { name: "Python" }).click();
-  const py = await page.locator(".page").textContent();
+  const py = await page.locator("div.page").textContent();
   check(t("connect python reads the key from REMOTESSD_KEY"), /export REMOTESSD_KEY=/.test(py) && /d = Drive\(\)/.test(py) && !/key="/.test(py));
   await page.getByRole("tab", { name: "MCP" }).click();
   await shot("13-connect-mcp");
@@ -574,7 +603,7 @@ async function run(combo) {
   await page.getByRole("heading", { level: 1, name: "Files" }).waitFor();
   await deleteFlow();
 
-  check(t("no page errors"), errors.length === 0, errors.slice(0, 3).join(" | "));
+  await noErrors();
   await browser.close();
   }
 }
