@@ -1,5 +1,11 @@
 # Release notes
 
+## December 28, 2026: sort files, and see when they changed
+
+The Files list in the web app can be sorted by name, size or date modified. Click a column heading to sort by it, and
+click it again to reverse the order. Folders stay first, and the browser remembers the choice. The date and time a file
+was modified now show at every window size, under the file name on phones and in narrow windows.
+
 ## December 27, 2026: compressed uploads work on encrypted drives
 
 The mount compresses requests of 1 KB or more. On an encrypted drive whose key remoteSSD holds, which is the default
